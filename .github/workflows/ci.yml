@@ -20,7 +20,7 @@ jobs:
     timeout-minutes: 90
     steps:
       - name: Check out
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -84,3 +84,93 @@ jobs:
         run: |
           unset DISPLAY WAYLAND_DISPLAY
           cargo test --workspace --locked
+
+  build-and-test-macos:
+    name: build-and-test-macos
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Select stable Rust
+        shell: bash
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+
+      - name: Select the hosted Git and Node test runtimes
+        shell: bash
+        run: |
+          git_bin="$(command -v git || true)"
+          if [ -z "$git_bin" ] || [ ! -x "$git_bin" ]; then
+            echo "expected an executable Git on PATH" >&2
+            exit 1
+          fi
+          case "$git_bin" in
+            /*) ;;
+            *)
+              echo "expected an absolute Git path, found $git_bin" >&2
+              exit 1
+              ;;
+          esac
+          git_version="$("$git_bin" version | awk '{print $3}')"
+          git_major="${git_version%%.*}"
+          git_rest="${git_version#*.}"
+          git_minor="${git_rest%%.*}"
+          if ! [[ "$git_major" =~ ^[0-9]+$ && "$git_minor" =~ ^[0-9]+$ ]]; then
+            echo "expected a numeric Git version, found $git_version" >&2
+            exit 1
+          fi
+          if [ "$git_major" -lt 2 ] || { [ "$git_major" -eq 2 ] && [ "$git_minor" -lt 47 ]; }; then
+            echo "expected $git_bin 2.47 or newer, found $git_version" >&2
+            exit 1
+          fi
+          node_bin="$(command -v node || command -v nodejs || true)"
+          if [ -z "$node_bin" ]; then
+            echo "expected a Node.js executable on PATH" >&2
+            exit 1
+          fi
+          case "$node_bin" in
+            /*) ;;
+            *)
+              echo "expected an absolute Node.js path, found $node_bin" >&2
+              exit 1
+              ;;
+          esac
+          echo "TEST_GIT=$git_bin" >> "$GITHUB_ENV"
+          echo "TEST_NODE=$node_bin" >> "$GITHUB_ENV"
+          "$git_bin" --version
+          "$node_bin" --version
+          cargo --version
+          rustc --version
+
+      - name: Build workspace
+        shell: bash
+        run: cargo build --workspace --locked
+
+      - name: Test workspace
+        shell: bash
+        run: |
+          unset DISPLAY WAYLAND_DISPLAY
+          cargo test --workspace --locked
+
+  cargo-deny:
+    name: cargo-deny
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check advisories, licenses and sources
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          rust-version: stable
+          arguments: --locked --config deny.toml
+          command: check
+          command-arguments: advisories licenses sources
