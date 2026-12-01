@@ -1,0 +1,1138 @@
+//! The commit graph view. It owns scrolling, focus, loading/error presentation
+//! and bounded painting, and reads/writes selection only through `AppState`.
+
+mod render;
+
+use std::sync::Arc;
+
+use treering_core::exec::CancelToken;
+use gpui::{
+    Context, Entity, FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent, Point, Pixels, Render,
+    ScrollDelta, ScrollWheelEvent, Window, div, prelude::*, px, rgb,
+};
+
+use crate::app_state::AppState;
+use crate::data::{DEFAULT_COMMIT_LIMIT, GraphQuery, RepoGraph, load_query_cancellable};
+use crate::jobs::{JobError, JobSlot};
+use crate::perf_trace;
+use render::{
+    centered_body, footer_view, header_view, render_ready,
+};
+
+pub const ROW_HEIGHT: f32 = 24.0;
+/// The graph list height with no occupied toolbar. Window layout may shrink it
+/// by exactly the occupied toolbar height.
+pub const LIST_HEIGHT: f32 = 680.0;
+pub const HEADER_HEIGHT: f32 = 52.0;
+pub const FOOTER_HEIGHT: f32 = 28.0;
+pub const OVERSCAN: f64 = 4.0;
+/// Hard cap on row elements materialised in one frame.
+pub const ROW_CAP: usize = 64;
+/// Hard cap on painted graph paths in one frame.
+pub const EDGE_CAP: usize = 1024;
+/// The graph gutter shows at most this many lanes; later lanes are clipped.
+pub const MAX_VISIBLE_LANES: usize = 14;
+
+pub(crate) const GRID: treering_graph::GraphGrid = treering_graph::GraphGrid {
+    x: 16.0,
+    y: ROW_HEIGHT as f64,
+    offset_x: 12.0,
+    offset_y: (ROW_HEIGHT / 2.0) as f64,
+};
+pub(crate) const ROW_STEP: f32 = 16.0;
+pub(crate) const NODE_SIZE: f32 = 7.0;
+
+pub(crate) const APP_BG: u32 = 0x17191c;
+pub(crate) const PANEL_BG: u32 = 0x1e2126;
+pub(crate) const LIST_BG: u32 = 0x141619;
+pub(crate) const SELECTED_BG: u32 = 0x2b3037;
+pub(crate) const TEXT: u32 = 0xe5e7eb;
+pub(crate) const DIM: u32 = 0x9ca3af;
+pub(crate) const ERROR: u32 = 0xfca5a5;
+pub(crate) const ACCENT: u32 = 0x60a5fa;
+
+pub(crate) const LANE_COLOURS: [u32; 8] = [
+    0x4ea1ff, 0xf472b6, 0x6ee7b7, 0xfbbf24, 0xc084fc, 0xfb7185, 0x22d3ee, 0xa3e635,
+];
+
+type GraphLoader =
+    Arc<dyn Fn(&std::path::Path, &GraphQuery, CancelToken) -> Result<RepoGraph, String> + Send + Sync>;
+
+#[derive(Clone, Debug)]
+pub struct RenderReport {
+    pub frame: u64,
+    pub total_rows: usize,
+    pub first: usize,
+    pub last: usize,
+    pub rows: usize,
+    pub offset: f32,
+    pub selected: usize,
+    pub row_texts: Vec<String>,
+    pub edge_paths: usize,
+    pub node_dots: usize,
+}
+
+impl Default for RenderReport {
+    fn default() -> Self {
+        Self {
+            frame: 0,
+            total_rows: 0,
+            first: 0,
+            last: 0,
+            rows: 0,
+            offset: 0.0,
+            selected: 0,
+            row_texts: Vec::new(),
+            edge_paths: 0,
+            node_dots: 0,
+        }
+    }
+}
+
+enum LoadState {
+    Loading { path: String },
+    Ready(Arc<RepoGraph>),
+    Failed { path: String, error: String },
+}
+
+pub struct GraphView {
+    app: Entity<AppState>,
+    state: LoadState,
+    focus: FocusHandle,
+    offset: f32,
+    /// Derived from `AppState`; never a second selected OID.
+    selected: usize,
+    last_render: RenderReport,
+    frame_count: u64,
+    trace_frames: bool,
+    load: JobSlot,
+    list_height: f32,
+    graph_revision: u64,
+    selection_epoch: u64,
+    display_epoch: u64,
+    load_generation: u64,
+    loader: GraphLoader,
+    _state_observer: Option<gpui::Subscription>,
+}
+
+impl GraphView {
+    /// Create the graph entity for one window. A preloaded `AppState` snapshot
+    /// is adopted without launching Git; otherwise the initial query starts here.
+    pub fn for_state(
+        state: Entity<AppState>,
+        list_height: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::for_state_with_loader(
+            state,
+            list_height,
+            window,
+            cx,
+            Arc::new(|path, query, cancel| {
+                load_query_cancellable(path, query, DEFAULT_COMMIT_LIMIT, cancel)
+            }),
+        )
+    }
+
+    fn for_state_with_loader(
+        state: Entity<AppState>,
+        list_height: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        loader: GraphLoader,
+    ) -> Self {
+        let focus = cx.focus_handle();
+        focus.focus(window);
+        let path = state.read_with(cx, |state, _| state.requested_path().display().to_string());
+        let revision = state.read_with(cx, |state, _| state.graph_revision());
+        let selection_epoch = state.read_with(cx, |state, _| state.selection_epoch());
+        let display_epoch = state.read_with(cx, |state, _| state.display_epoch());
+        let mut view = Self {
+            app: state.clone(),
+            state: LoadState::Loading { path },
+            focus,
+            offset: 0.0,
+            selected: 0,
+            last_render: RenderReport::default(),
+            frame_count: 0,
+            trace_frames: perf_trace::enabled(),
+            load: JobSlot::default(),
+            list_height,
+            graph_revision: revision,
+            selection_epoch,
+            display_epoch,
+            load_generation: 0,
+            loader,
+            _state_observer: None,
+        };
+        view._state_observer = Some(cx.observe(&state, |view, state, cx| {
+            view.sync_from_state(state, cx);
+        }));
+        if let Some(graph) = state.read_with(cx, |state, _| state.graph()) {
+            view.adopt_snapshot(graph, cx);
+        } else {
+            view.start_load(revision, cx);
+        }
+        view
+    }
+
+    fn start_load(&mut self, revision: u64, cx: &mut Context<Self>) {
+        self.load.invalidate();
+        self.load_generation = self.load_generation.wrapping_add(1);
+        let (path, query, label) = self.app.read_with(cx, |state, _| {
+            (
+                state.requested_path().to_path_buf(),
+                state.graph_query().clone(),
+                state.requested_path().display().to_string(),
+            )
+        });
+        self.state = LoadState::Loading { path: label.clone() };
+        let loader = self.loader.clone();
+        let state = self.app.clone();
+        let jobs = self.app.read_with(cx, |state, _| state.jobs());
+        self.load.start(
+            &jobs,
+            cx,
+            move |cancel| loader(&path, &query, cancel),
+            move |view, result, cx| {
+                // Recheck against live shared state before any perf, selection
+                // or error effect: a replacement may have been requested while
+                // this worker was in flight.
+                let live_revision = state.read_with(cx, |state, _| state.graph_revision());
+                if live_revision != revision {
+                    return;
+                }
+                match result {
+                    Ok(Ok(graph)) => {
+                        perf_trace::content_ready(graph.commits.len());
+                        let graph = Arc::new(graph);
+                        state.update(cx, |state, cx| {
+                            state.publish_graph(revision, graph, cx);
+                        });
+                        view.sync_from_state(state.clone(), cx);
+                        view.start_perf_scroll_if_requested(cx);
+                    }
+                    Ok(Err(error)) => view.fail_load(label.clone(), error, cx),
+                    Err(JobError::Spawn(error)) => view.fail_load(label.clone(), error, cx),
+                    Err(JobError::Disconnected) => {
+                        view.fail_load(label.clone(), "background graph worker disconnected".into(), cx)
+                    }
+                    Err(JobError::Shutdown) => {}
+                }
+            },
+        );
+    }
+
+    fn fail_load(&mut self, path: String, error: String, cx: &mut Context<Self>) {
+        self.state = LoadState::Failed { path, error };
+        cx.notify();
+    }
+
+    fn sync_from_state(&mut self, state: Entity<AppState>, cx: &mut Context<Self>) {
+        let (revision, selection_epoch, display_epoch, snapshot) =
+            state.read_with(cx, |state, _| {
+                (
+                    state.graph_revision(),
+                    state.selection_epoch(),
+                    state.display_epoch(),
+                    state.graph(),
+                )
+            });
+        let mut changed = false;
+        if display_epoch != self.display_epoch {
+            self.display_epoch = display_epoch;
+            changed = true;
+        }
+        if revision != self.graph_revision {
+            self.graph_revision = revision;
+            self.load.invalidate();
+            if let Some(graph) = snapshot {
+                self.adopt_snapshot(graph, cx);
+            } else {
+                self.start_load(revision, cx);
+            }
+            changed = true;
+        } else if let Some(graph) = snapshot {
+            if !matches!(self.state, LoadState::Ready(_)) {
+                self.adopt_snapshot(graph, cx);
+                changed = true;
+            }
+        }
+
+        if selection_epoch != self.selection_epoch {
+            self.selection_epoch = selection_epoch;
+            // Resolve the externally changed OID at most once per update, never
+            // during Render or by traversing all commits there.
+            let index = {
+                let oid = state.read_with(cx, |state, _| state.selected_oid().map(str::to_string));
+                match (&self.state, oid) {
+                    (LoadState::Ready(graph), Some(oid)) => {
+                        graph.commits.iter().position(|commit| commit.hash == oid)
+                    }
+                    _ => None,
+                }
+            };
+            if let Some(index) = index {
+                if index != self.selected {
+                    self.selected = index;
+                    self.ensure_visible(index);
+                    changed = true;
+                }
+            }
+        }
+
+        if changed {
+            cx.notify();
+        }
+    }
+
+    fn adopt_snapshot(&mut self, graph: Arc<RepoGraph>, cx: &mut Context<Self>) {
+        let was_ready = matches!(self.state, LoadState::Ready(_));
+        let oid = self.app.read_with(cx, |state, _| state.selected_oid().map(str::to_string));
+        self.selected = oid
+            .as_deref()
+            .and_then(|oid| graph.commits.iter().position(|commit| commit.hash == oid))
+            .unwrap_or(0);
+        self.state = LoadState::Ready(graph);
+        if !was_ready {
+            self.offset = 0.0;
+        }
+        if self.total_rows() > 0 {
+            self.ensure_visible(self.selected);
+        }
+        self.offset = self.offset.clamp(0.0, self.max_offset());
+        self.selection_epoch = self.app.read_with(cx, |state, _| state.selection_epoch());
+    }
+
+    pub fn last_render(&self) -> &RenderReport {
+        &self.last_render
+    }
+
+    pub fn selected(&self) -> usize {
+        self.selected
+    }
+
+    pub fn offset(&self) -> f32 {
+        self.offset
+    }
+
+    pub fn total_rows(&self) -> usize {
+        match &self.state {
+            LoadState::Ready(graph) => graph.commits.len(),
+            _ => 0,
+        }
+    }
+
+    pub fn load_error(&self) -> Option<&str> {
+        match &self.state {
+            LoadState::Failed { error, .. } => Some(error),
+            _ => None,
+        }
+    }
+
+    pub fn graph_revision(&self) -> u64 {
+        self.graph_revision
+    }
+
+    fn max_offset(&self) -> f32 {
+        let total = self.total_rows() as f32;
+        (total * ROW_HEIGHT - self.list_height).max(0.0)
+    }
+
+    fn ensure_visible(&mut self, index: usize) {
+        let top = index as f32 * ROW_HEIGHT;
+        let bottom = top + ROW_HEIGHT;
+        if top < self.offset {
+            self.offset = top;
+        } else if bottom > self.offset + self.list_height {
+            self.offset = bottom - self.list_height;
+        }
+        self.offset = self.offset.clamp(0.0, self.max_offset());
+    }
+
+    /// Select a row from a frame drawn at `drawn_revision`. A row index and its
+    /// revision travel together: if the live graph has moved on, shared state
+    /// rejects the click instead of resolving the old index against new rows.
+    fn select_index(&mut self, drawn_revision: u64, index: usize, cx: &mut Context<Self>) {
+        let total = self.total_rows();
+        if total == 0 {
+            return;
+        }
+        let index = index.min(total - 1);
+        let accepted = self.app.update(cx, |state, cx| {
+            state.select_row(drawn_revision, index, cx)
+        });
+        if !accepted {
+            return;
+        }
+        self.selected = index;
+        self.selection_epoch = self.app.read_with(cx, |state, _| state.selection_epoch());
+        self.ensure_visible(index);
+        // Shared state notifies only when the OID changes. A click that merely
+        // scrolls the same OID into view still has to redraw this entity.
+        cx.notify();
+    }
+
+    fn move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let total = self.total_rows();
+        if total == 0 {
+            return;
+        }
+        let next = (self.selected as isize + delta).clamp(0, total as isize - 1) as usize;
+        // Keyboard input is evaluated against the current rendered snapshot.
+        self.select_index(self.graph_revision, next, cx);
+    }
+
+    fn scroll_by(&mut self, delta: f32, cx: &mut Context<Self>) {
+        if self.total_rows() == 0 || delta == 0.0 {
+            return;
+        }
+        self.offset = (self.offset + delta).clamp(0.0, self.max_offset());
+        perf_trace::scroll_request(self.offset);
+        cx.notify();
+    }
+
+    fn on_scroll_wheel(
+        &mut self,
+        event: &ScrollWheelEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Native wheel deltas use the platform convention where a downward
+        // wheel is negative Y. The list offset grows downward, so subtract.
+        let delta = match event.delta {
+            ScrollDelta::Pixels(p) => f32::from(p.y),
+            ScrollDelta::Lines(p) => p.y * ROW_HEIGHT,
+        };
+        self.scroll_by(-delta, cx);
+    }
+
+    fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        let total = self.total_rows();
+        if total == 0 {
+            return;
+        }
+        let page = (self.list_height / ROW_HEIGHT) as isize;
+        let revision = self.graph_revision;
+        match event.keystroke.key.as_str() {
+            "down" => self.move_selection(1, cx),
+            "up" => self.move_selection(-1, cx),
+            "pagedown" => self.move_selection(page, cx),
+            "pageup" => self.move_selection(-page, cx),
+            "home" => self.select_index(revision, 0, cx),
+            "end" => self.select_index(revision, total - 1, cx),
+            _ => {}
+        }
+    }
+
+    fn emit_context(
+        &mut self,
+        commit_oid: String,
+        raw_ref: Option<Vec<u8>>,
+        revision: u64,
+        position: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        self.app.update(cx, |state, cx| {
+            state.emit_context_target(revision, &commit_oid, raw_ref, position, cx);
+        });
+    }
+
+    fn on_frame_boundary(&mut self) {
+        perf_trace::frame_boundary(self.selected);
+    }
+
+    /// Opt-in benchmark driver: `TREERING_PERF_SCROLL_STEPS` scrolls through the same
+    /// entry point as the wheel, avoiding synthetic HID events in a VM. Inert
+    /// unless `TREERING_PERF_TRACE` is installed and the step count is positive.
+    fn start_perf_scroll_if_requested(&mut self, cx: &mut Context<Self>) {
+        if !perf_trace::enabled() {
+            return;
+        }
+        let steps = std::env::var("TREERING_PERF_SCROLL_STEPS")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(0);
+        if steps == 0 {
+            return;
+        }
+        let interval = std::env::var("TREERING_PERF_SCROLL_INTERVAL_MS")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(33)
+            .max(1);
+        let generation = self.load_generation;
+        cx.spawn(async move |this, cx| {
+            // Give the first content frame time to present before driving input.
+            gpui::Timer::after(std::time::Duration::from_millis(1200)).await;
+            for _ in 0..steps {
+                let current = this
+                    .update(cx, |view, cx| {
+                        if view.load_generation != generation {
+                            return false;
+                        }
+                        view.scroll_by(ROW_HEIGHT * 5.0, cx);
+                        true
+                    })
+                    .unwrap_or(false);
+                if !current {
+                    break;
+                }
+                gpui::Timer::after(std::time::Duration::from_millis(interval)).await;
+            }
+        })
+        .detach();
+    }
+}
+
+impl Render for GraphView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.frame_count += 1;
+        if self.trace_frames {
+            let handle = cx.entity().downgrade();
+            window.on_next_frame(move |_, cx| {
+                let _ = handle.update(cx, |view, _| view.on_frame_boundary());
+            });
+        }
+
+        let display = self.app.read_with(cx, |state, _| state.display());
+        let (header, footer, body, report) = match &self.state {
+            LoadState::Loading { path } => {
+                let body = centered_body(format!("Loading {path}…"), DIM, self.list_height)
+                    .into_any_element();
+                let report = RenderReport {
+                    frame: self.frame_count,
+                    offset: self.offset,
+                    selected: self.selected,
+                    ..RenderReport::default()
+                };
+                (
+                    header_view("Loading…", path, false),
+                    footer_view("No commits loaded", ""),
+                    body,
+                    report,
+                )
+            }
+            LoadState::Failed { path, error } => {
+                let body = centered_body(
+                    format!("Failed to load repository:\n{error}"),
+                    ERROR,
+                    self.list_height,
+                )
+                .into_any_element();
+                let report = RenderReport {
+                    frame: self.frame_count,
+                    offset: self.offset,
+                    selected: self.selected,
+                    ..RenderReport::default()
+                };
+                (
+                    header_view("Load failed", path, false),
+                    footer_view("", ""),
+                    body,
+                    report,
+                )
+            }
+            LoadState::Ready(graph) => {
+                let (body, report) = render_ready(
+                    graph,
+                    self.offset,
+                    self.selected,
+                    self.frame_count,
+                    self.list_height,
+                    display,
+                    self.graph_revision,
+                    cx,
+                );
+                let more = if graph.more_commits_available {
+                    " · more available"
+                } else {
+                    ""
+                };
+                let subtitle = format!(
+                    "{} · {} commits · {} lanes{}",
+                    graph.repo_label,
+                    graph.commits.len(),
+                    graph.lanes,
+                    more
+                );
+                let selected_short = graph
+                    .commits
+                    .get(self.selected)
+                    .map(|row| row.hash.chars().take(10).collect::<String>())
+                    .unwrap_or_default();
+                let footer_left = format!(
+                    "{} · row {}/{} · {} px",
+                    selected_short,
+                    self.selected + 1,
+                    graph.commits.len(),
+                    self.offset as i64
+                );
+                (
+                    header_view(&subtitle, &graph.path, true),
+                    footer_view(&footer_left, "scroll or ↑/↓"),
+                    body,
+                    report,
+                )
+            }
+        };
+
+        perf_trace::set_rows_drawn(report.rows);
+        self.last_render = report;
+
+        div()
+            .id("treering-root")
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::on_key_down))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this: &mut Self, _: &MouseDownEvent, window, _| {
+                    this.focus.focus(window);
+                }),
+            )
+            .on_scroll_wheel(cx.listener(Self::on_scroll_wheel))
+            .w_full()
+            .h(px(HEADER_HEIGHT + self.list_height + FOOTER_HEIGHT))
+            .flex()
+            .flex_col()
+            .bg(rgb(APP_BG))
+            .text_color(rgb(TEXT))
+            .child(header)
+            .child(body)
+            .child(footer)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::data::{CommitRow, RefLabel, read_repo};
+    use crate::jobs::Jobs;
+    use treering_core::git::DiscoveryEnv;
+    use treering_graph::{LayoutCommit, build_graph_layout};
+    use gpui::TestAppContext;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::{Mutex, mpsc};
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+    fn fixture_graph(label: &str, rows: &[(&str, &str)]) -> RepoGraph {
+        let commits: Vec<(String, String)> = rows
+            .iter()
+            .map(|(oid, subject)| ((*oid).to_string(), (*subject).to_string()))
+            .collect();
+        let layout_commits: Vec<LayoutCommit> = commits
+            .iter()
+            .enumerate()
+            .map(|(index, (hash, _))| LayoutCommit {
+                hash: hash.clone(),
+                parent_hashes: commits
+                    .get(index + 1)
+                    .map(|(parent, _)| vec![parent.clone()])
+                    .unwrap_or_default(),
+            })
+            .collect();
+        let layout = build_graph_layout(&layout_commits, commits.first().map(|(hash, _)| hash.as_str()));
+        RepoGraph {
+            repo_label: label.to_string(),
+            path: label.to_string(),
+            head: commits.first().map(|(hash, _)| hash.clone()),
+            commits: commits
+                .into_iter()
+                .map(|(hash, subject)| CommitRow {
+                    hash,
+                    parents: Vec::new(),
+                    subject,
+                    author: "Fixture".into(),
+                    date: 1_700_000_000,
+                    refs: Vec::<RefLabel>::new(),
+                })
+                .collect(),
+            layout,
+            lanes: 1,
+            more_commits_available: false,
+            refs: Vec::new(),
+        }
+    }
+
+    struct Pending {
+        path: String,
+        cancel: CancelToken,
+        reply: mpsc::Sender<Result<RepoGraph, String>>,
+    }
+
+    fn controlled_loader() -> (GraphLoader, mpsc::Receiver<Pending>) {
+        let (request_tx, request_rx) = mpsc::channel();
+        let request_tx = Mutex::new(request_tx);
+        let loader: GraphLoader = Arc::new(move |path, _query, cancel| {
+            let (reply_tx, reply_rx) = mpsc::channel();
+            request_tx
+                .lock()
+                .unwrap()
+                .send(Pending {
+                    path: path.display().to_string(),
+                    cancel,
+                    reply: reply_tx,
+                })
+                .unwrap();
+            reply_rx.recv().unwrap()
+        });
+        (loader, request_rx)
+    }
+
+    fn pump_until(cx: &mut TestAppContext, mut done: impl FnMut(&TestAppContext) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !done(cx) {
+            assert!(
+                Instant::now() < deadline,
+                "timed out pumping the GPUI executor"
+            );
+            cx.executor().advance_clock(Duration::from_millis(20));
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Release/terminate superseded workers before asserting that their late
+    /// result had no effect. Fake-clock pumping alone can finish before the OS
+    /// worker has even returned from the loader, so this also waits on the
+    /// real worker handles and then drains one final foreground delivery.
+    fn drain_workers(cx: &mut TestAppContext, jobs: &Jobs) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !jobs.is_finished() {
+            assert!(
+                Instant::now() < deadline,
+                "superseded workers did not terminate within 2 s"
+            );
+            cx.executor().advance_clock(Duration::from_millis(20));
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        cx.executor().advance_clock(Duration::from_millis(20));
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn current_loader_failure_leaves_the_error_state(cx: &mut TestAppContext) {
+        let jobs = Jobs::default();
+        let state = cx.new(|cx| AppState::new("fixture-repo".into(), jobs.clone(), cx));
+        let loader: GraphLoader = Arc::new(|_, _, _| Err("fixture load failed".into()));
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            GraphView::for_state_with_loader(
+                state.clone(),
+                LIST_HEIGHT,
+                window,
+                cx,
+                loader.clone(),
+            )
+        });
+        pump_until(cx, |cx| {
+            view.read_with(cx, |view, _| view.load_error().is_some())
+        });
+        assert_eq!(
+            view.read_with(cx, |view, _| view.load_error().map(str::to_string)),
+            Some("fixture load failed".to_string())
+        );
+        assert_eq!(view.read_with(cx, |view, _| view.total_rows()), 0);
+    }
+
+    #[gpui::test]
+    fn stale_success_after_repo_switch_is_harmless(cx: &mut TestAppContext) {
+        let (loader, requests) = controlled_loader();
+        let jobs = Jobs::default();
+        let state = cx.new(|cx| AppState::new("repo-a".into(), jobs.clone(), cx));
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            GraphView::for_state_with_loader(
+                state.clone(),
+                LIST_HEIGHT,
+                window,
+                cx,
+                loader.clone(),
+            )
+        });
+
+        let a = requests
+            .recv_timeout(Duration::from_secs(2))
+            .expect("load A must start");
+        assert_eq!(a.path, "repo-a");
+        assert!(!a.cancel.is_cancelled());
+
+        state.update(cx, |state, cx| state.open_repo("repo-b".into(), cx));
+        let b = requests
+            .recv_timeout(Duration::from_secs(2))
+            .expect("load B must replace A");
+        assert_eq!(b.path, "repo-b");
+        assert!(a.cancel.is_cancelled(), "replacement must signal the old worker");
+
+        b.reply
+            .send(Ok(fixture_graph("repo-b", &[("b" , "b-first"), ("b2", "b-second")])))
+            .unwrap();
+        pump_until(cx, |cx| {
+            state.read_with(cx, |state, _| {
+                state
+                    .graph()
+                    .is_some_and(|graph| graph.repo_label == "repo-b")
+            })
+        });
+        assert_eq!(
+            state.read_with(cx, |state, _| state.selected_oid().map(str::to_string)),
+            Some("b".to_string())
+        );
+
+        // A late success must not overwrite B, its selection or the error slot.
+        // Release the blocked worker, prove it actually terminated, and only
+        // then drain/deliver so the assertion covers the real stale attempt.
+        a.reply
+            .send(Ok(fixture_graph("repo-a", &[("a", "stale")])))
+            .unwrap();
+        drain_workers(cx, &jobs);
+        assert!(jobs.is_finished(), "stale success worker must have terminated");
+        assert_eq!(
+            state.read_with(cx, |state, _| {
+                state
+                    .graph()
+                    .map(|graph| (graph.repo_label.clone(), graph.commits.len()))
+            }),
+            Some(("repo-b".to_string(), 2))
+        );
+        assert_eq!(
+            state.read_with(cx, |state, _| state.selected_oid().map(str::to_string)),
+            Some("b".to_string())
+        );
+        assert_eq!(
+            view.read_with(cx, |view, _| view.load_error().map(str::to_string)),
+            None
+        );
+    }
+
+    #[gpui::test]
+    fn refresh_keeps_the_selected_oid_when_it_moves_rows(cx: &mut TestAppContext) {
+        let (loader, requests) = controlled_loader();
+        let jobs = Jobs::default();
+        let state = cx.new(|cx| AppState::new("repo-a".into(), jobs.clone(), cx));
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            GraphView::for_state_with_loader(
+                state.clone(),
+                LIST_HEIGHT,
+                window,
+                cx,
+                loader.clone(),
+            )
+        });
+
+        let first = requests
+            .recv_timeout(Duration::from_secs(2))
+            .expect("initial load must start");
+        first
+            .reply
+            .send(Ok(fixture_graph(
+                "repo-a",
+                &[("a", "first"), ("b", "second")],
+            )))
+            .unwrap();
+        pump_until(cx, |cx| {
+            state.read_with(cx, |state, _| {
+                state.graph().is_some_and(|graph| graph.commits.len() == 2)
+            })
+        });
+        assert_eq!(view.read_with(cx, |view, _| view.selected()), 0);
+        assert_eq!(
+            state.read_with(cx, |state, _| state.selected_oid().map(str::to_string)),
+            Some("a".to_string())
+        );
+
+        state.update(cx, |state, cx| state.refresh_graph(cx));
+        let second = requests
+            .recv_timeout(Duration::from_secs(2))
+            .expect("refresh must start a replacement");
+        second
+            .reply
+            .send(Ok(fixture_graph(
+                "repo-a",
+                &[("b", "second"), ("a", "first")],
+            )))
+            .unwrap();
+        pump_until(cx, |cx| {
+            state.read_with(cx, |state, _| {
+                state.graph().is_some_and(|graph| {
+                    graph.commits.first().is_some_and(|commit| commit.hash == "b")
+                })
+            })
+        });
+        assert_eq!(
+            state.read_with(cx, |state, _| state.selected_oid().map(str::to_string)),
+            Some("a".to_string())
+        );
+        pump_until(cx, |cx| view.read_with(cx, |view, _| view.selected()) == 1);
+        assert_eq!(view.read_with(cx, |view, _| view.last_render().selected), 1);
+    }
+
+    #[gpui::test]
+    fn click_from_a_stale_frame_is_rejected_by_its_drawn_revision(cx: &mut TestAppContext) {
+        let (loader, requests) = controlled_loader();
+        let jobs = Jobs::default();
+        let state = cx.new(|cx| AppState::new("repo-a".into(), jobs.clone(), cx));
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            GraphView::for_state_with_loader(
+                state.clone(),
+                LIST_HEIGHT,
+                window,
+                cx,
+                loader.clone(),
+            )
+        });
+
+        let first = requests
+            .recv_timeout(Duration::from_secs(2))
+            .expect("initial load must start");
+        first
+            .reply
+            .send(Ok(fixture_graph(
+                "repo-a",
+                &[("a", "first"), ("b", "second")],
+            )))
+            .unwrap();
+        pump_until(cx, |cx| {
+            state.read_with(cx, |state, _| {
+                state.graph().is_some_and(|graph| graph.commits.len() == 2)
+            })
+        });
+
+        state.update(cx, |state, cx| state.refresh_graph(cx));
+        let second = requests
+            .recv_timeout(Duration::from_secs(2))
+            .expect("refresh must start a replacement");
+        second
+            .reply
+            .send(Ok(fixture_graph(
+                "repo-a",
+                &[("b", "second"), ("a", "first")],
+            )))
+            .unwrap();
+        pump_until(cx, |cx| {
+            state.read_with(cx, |state, _| {
+                state.graph().is_some_and(|graph| {
+                    graph.commits.first().is_some_and(|commit| commit.hash == "b")
+                })
+            })
+        });
+
+        let revision = state.read_with(cx, |state, _| state.graph_revision());
+        assert_eq!(revision, 2);
+        let epoch = state.read_with(cx, |state, _| state.selection_epoch());
+        // Revision 1 drew row 0 as "a"; revision 2 drew it as "b". The stale
+        // hook must be rejected rather than stamping row 0 with revision 2.
+        view.update(cx, |view, cx| view.select_index(1, 0, cx));
+        assert_eq!(
+            state.read_with(cx, |state, _| state.selected_oid().map(str::to_string)),
+            Some("a".to_string())
+        );
+        assert_eq!(
+            state.read_with(cx, |state, _| state.selection_epoch()),
+            epoch,
+            "a stale click must not change selection"
+        );
+        assert_eq!(view.read_with(cx, |view, _| view.selected()), 1);
+
+        // Keyboard/current-frame selection still uses the live revision.
+        view.update(cx, |view, cx| view.select_index(revision, 0, cx));
+        assert_eq!(
+            state.read_with(cx, |state, _| state.selected_oid().map(str::to_string)),
+            Some("b".to_string())
+        );
+        assert_eq!(view.read_with(cx, |view, _| view.selected()), 0);
+    }
+
+    #[gpui::test]
+    fn stale_failure_after_same_path_refresh_is_harmless(cx: &mut TestAppContext) {
+        let (loader, requests) = controlled_loader();
+        let jobs = Jobs::default();
+        let state = cx.new(|cx| AppState::new("repo-a".into(), jobs.clone(), cx));
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            GraphView::for_state_with_loader(
+                state.clone(),
+                LIST_HEIGHT,
+                window,
+                cx,
+                loader.clone(),
+            )
+        });
+
+        let a = requests
+            .recv_timeout(Duration::from_secs(2))
+            .expect("initial load must start");
+        state.update(cx, |state, cx| state.refresh_graph(cx));
+        let b = requests
+            .recv_timeout(Duration::from_secs(2))
+            .expect("refresh must start a replacement");
+        assert_eq!(a.path, b.path);
+        assert!(a.cancel.is_cancelled());
+
+        b.reply
+            .send(Ok(fixture_graph("repo-a", &[("n1", "new one")])))
+            .unwrap();
+        pump_until(cx, |cx| {
+            state.read_with(cx, |state, _| {
+                state
+                    .graph()
+                    .is_some_and(|graph| graph.commits.first().is_some_and(|c| c.hash == "n1"))
+            })
+        });
+
+        // Release the blocked worker, prove it actually terminated, and only
+        // then drain/deliver so the assertion covers the real stale attempt.
+        a.reply.send(Err("stale load failed".into())).unwrap();
+        drain_workers(cx, &jobs);
+        assert!(jobs.is_finished(), "stale failure worker must have terminated");
+        assert_eq!(
+            view.read_with(cx, |view, _| view.load_error().map(str::to_string)),
+            None
+        );
+        assert_eq!(
+            state.read_with(cx, |state, _| state.selected_oid().map(str::to_string)),
+            Some("n1".to_string())
+        );
+    }
+
+    #[gpui::test]
+    fn closing_during_load_cancels_the_git_group(cx: &mut TestAppContext) {
+        struct Fixture(PathBuf);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "treering-close-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos(),
+        ));
+        fs::create_dir(&dir).unwrap();
+        let fixture = Fixture(dir);
+        let git = fixture.0.join("git");
+        let pid_file = fixture.0.join("git.pid");
+        // Write the fixture through a short-lived child so this test process
+        // never holds the executable's write descriptor; a concurrent fork
+        // inheriting it would make execve fail with ETXTBSY (see #24, #30).
+        write_executable_via_child(
+            &git,
+            b"#!/bin/sh\n/bin/sleep 8 &\nprintf '%s\\n' \"$!\" > \"$0.pid\"\nwait\n",
+        );
+
+        let jobs = Jobs::default();
+        let state = cx.new(|cx| AppState::new(fixture.0.clone(), jobs.clone(), cx));
+        let observed: Arc<Mutex<Option<CancelToken>>> = Arc::new(Mutex::new(None));
+        let loader_observed = observed.clone();
+        let loader: GraphLoader = Arc::new(move |_path, _query, cancel| {
+            *loader_observed.lock().unwrap() = Some(cancel.clone());
+            let read = {
+                let dir = fixture.0.clone();
+                move |cancel| {
+                    let excluded = ["/usr/bin/git", "/opt/homebrew/bin/git", "/usr/local/bin/git"]
+                        .into_iter()
+                        .filter_map(|path| fs::canonicalize(path).ok())
+                        .collect();
+                    let env = DiscoveryEnv {
+                        path: Some(dir.clone().into_os_string()),
+                        excluded,
+                    };
+                    read_repo(&dir, 1, &env, cancel)
+                }
+            };
+            read(cancel)
+        });
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |window, cx| {
+                let state = state.clone();
+                let loader = loader.clone();
+                cx.new(|cx| {
+                    GraphView::for_state_with_loader(state, LIST_HEIGHT, window, cx, loader)
+                })
+            })
+            .unwrap()
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let pid = loop {
+            if let Ok(pid) = fs::read_to_string(&pid_file) {
+                if let Ok(pid) = pid.trim().parse::<u32>() {
+                    break pid.to_string();
+                }
+            }
+            assert!(Instant::now() < deadline, "Git fixture did not start");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+
+        let token = observed.lock().unwrap().clone().expect("loader token recorded");
+        assert!(
+            !jobs.is_finished(),
+            "the Git worker must still be registered before close"
+        );
+        let before_close = Instant::now();
+        window
+            .update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+        assert!(
+            before_close.elapsed() < Duration::from_millis(500),
+            "close blocked on Git"
+        );
+        assert!(token.is_cancelled(), "window release must signal cancellation");
+        // The worker, not the later join, must stop the Git group. Joining would
+        // otherwise mask a worker that only exits when the fixture sleeps out.
+        let worker_deadline = before_close + Duration::from_secs(2);
+        while !jobs.is_finished() {
+            assert!(
+                Instant::now() < worker_deadline,
+                "graph worker did not stop within 2 s of window close"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        jobs.join_after_exit();
+        let output = std::process::Command::new("/bin/ps")
+            .args(["-o", "stat=", "-p", &pid])
+            .output()
+            .unwrap();
+        let state_text = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            state_text.trim().is_empty() || state_text.trim().starts_with('Z'),
+            "descendant still running: {state_text}"
+        );
+    }
+
+    // Write the fixture executable from a short-lived child: the test process
+    // must not hold the executable's write descriptor, because a concurrent
+    // fork (a product spawn or another test) inherits it until that child
+    // execs, and execve then fails with ETXTBSY (see #24, #30). Mirrors the
+    // TestRepo::executable / executable_mode pattern in the core test helpers.
+    fn write_executable_via_child(path: &std::path::Path, body: &[u8]) {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::{Command, Stdio};
+
+        // The child reads from a regular file, never a pipe: macOS creates
+        // pipes with a non-atomic CLOEXEC fcntl, so a concurrent fork can
+        // inherit the write end and keep `cat` waiting for EOF after its exec.
+        let input = path.with_extension("fixture-input");
+        let errors = path.with_extension("fixture-errors");
+        std::fs::write(&input, body).unwrap();
+        let status = Command::new("/bin/sh")
+            .arg("-c")
+            .arg("if [ -p /dev/stdin ]; then echo 'fixture stdin must be a regular file, not a pipe' >&2; exit 1; fi\n/bin/cat > \"$1\"")
+            .arg("fixture-executable")
+            .arg(path)
+            .stdin(Stdio::from(std::fs::File::open(&input).unwrap()))
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(std::fs::File::create(&errors).unwrap()))
+            .status()
+            .unwrap();
+        let stderr = std::fs::read(&errors).unwrap_or_default();
+        std::fs::remove_file(&input).unwrap();
+        std::fs::remove_file(&errors).unwrap();
+        assert!(
+            status.success(),
+            "fixture executable writer failed: {}",
+            String::from_utf8_lossy(&stderr)
+        );
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}

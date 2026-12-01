@@ -1,0 +1,27 @@
+[features]
+perf-trace = ["dep:profiling", "dep:tracing"]
+
+[package]
+name = "treering"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+default-run = "treering"
+
+[[bin]]
+name = "treering"
+path = "src/main.rs"
+
+[dependencies]
+treering-core = { path = "../core" }
+treering-graph = { path = "layout" }
+gpui = { version = "=0.2.2", features = ["runtime_shaders"] }
+libc = "=0.2.189"
+profiling = { version = "1", features = ["profile-with-tracing"], optional = true }
+tracing = { version = "0.1", optional = true }
+
+[dev-dependencies]
+treering-core = { path = "../core", features = ["test-support"] }
+gpui = { version = "=0.2.2", features = ["test-support"] }

@@ -1,0 +1,431 @@
+{
+  "requests": {
+    "listProjects": [
+      {
+        "requestId": "req_list_all",
+        "projectId": null
+      },
+      {
+        "requestId": "req_list_one",
+        "projectId": "proj_1"
+      }
+    ],
+    "addProject": [
+      {
+        "requestId": "req_add"
+      }
+    ],
+    "openProject": [
+      {
+        "requestId": "req_open",
+        "projectId": "proj_1",
+        "repositoryId": "repo_1"
+      }
+    ],
+    "removeProject": [
+      {
+        "requestId": "req_remove",
+        "projectId": "proj_1"
+      }
+    ],
+    "reorderProjects": [
+      {
+        "requestId": "req_reorder_parents",
+        "projectId": null,
+        "order": ["proj_1", "proj_2"]
+      },
+      {
+        "requestId": "req_reorder_leaves",
+        "projectId": "proj_1",
+        "order": ["repo_1", "repo_2"]
+      }
+    ],
+    "refreshProjectTree": [
+      {
+        "requestId": "req_refresh",
+        "projectId": "proj_1",
+        "expectedGeneration": 4
+      }
+    ],
+    "cancelProjectScan": [
+      {
+        "requestId": "req_cancel",
+        "projectId": "proj_1",
+        "scanRequestId": "req_refresh",
+        "generation": 5
+      }
+    ],
+    "updateProjectTreeState": [
+      {
+        "requestId": "req_alias",
+        "projectId": "proj_1",
+        "change": {
+          "kind": "alias",
+          "alias": "Work"
+        }
+      },
+      {
+        "requestId": "req_alias_clear",
+        "projectId": "proj_1",
+        "change": {
+          "kind": "alias",
+          "alias": null
+        }
+      },
+      {
+        "requestId": "req_expanded",
+        "projectId": "proj_1",
+        "change": {
+          "kind": "expanded",
+          "expanded": true
+        }
+      },
+      {
+        "requestId": "req_hidden",
+        "projectId": "proj_1",
+        "change": {
+          "kind": "hidden",
+          "repositoryId": "repo_2",
+          "hidden": true
+        }
+      }
+    ]
+  },
+  "snapshots": [
+    {
+      "list": {
+        "revision": 7,
+        "projects": [
+          {
+            "projectId": "proj_1",
+            "displayName": "project",
+            "displayPath": "/fixture/project",
+            "pathEncoding": "utf8",
+            "alias": "Work",
+            "expanded": true,
+            "status": "available",
+            "treeRevision": 7,
+            "scan": {
+              "generation": 4,
+              "state": "complete",
+              "maxDepth": 3,
+              "cachedCount": 2,
+              "reason": null
+            }
+          }
+        ],
+        "activeRepoId": "repo_1",
+        "activeRepoKey": "7265706f",
+        "activeProjectIds": ["proj_1"],
+        "lastDrop": {
+          "dropId": 1,
+          "revision": 7,
+          "added": 1,
+          "existing": 0,
+          "rejected": 0,
+          "expandedProjectIds": ["proj_1"]
+        },
+        "migration": {
+          "source": "projects-v1",
+          "entries": [
+            {
+              "displayPath": "/fixture/project",
+              "pathEncoding": "utf8",
+              "outcome": "imported",
+              "reason": null
+            },
+            {
+              "displayPath": "/fixture/linked",
+              "pathEncoding": "utf8",
+              "outcome": "skippedLinked",
+              "reason": "linkedWorktree"
+            },
+            {
+              "displayPath": "/fixture/missing",
+              "pathEncoding": "escapedBytes",
+              "outcome": "retainedUnavailable",
+              "reason": "missing"
+            }
+          ]
+        },
+        "warnings": [
+          {
+            "code": "fixture",
+            "message": "bounded"
+          }
+        ]
+      },
+      "tree": {
+        "projectId": "proj_1",
+        "revision": 7,
+        "generation": 4,
+        "repositories": [
+          {
+            "repositoryId": "repo_1",
+            "repoKey": "7265706f",
+            "displayName": "project",
+            "displayPath": "/fixture/project",
+            "relativePath": ".",
+            "pathEncoding": "utf8",
+            "isProjectRoot": true,
+            "hidden": false
+          },
+          {
+            "repositoryId": "repo_2",
+            "repoKey": "6e6573746564",
+            "displayName": "nested",
+            "displayPath": "/fixture/project/nested",
+            "relativePath": "nested",
+            "pathEncoding": "escapedBytes",
+            "isProjectRoot": false,
+            "hidden": true
+          }
+        ],
+        "warnings": []
+      }
+    },
+    {
+      "list": {
+        "revision": 2,
+        "projects": [
+          {
+            "projectId": "proj_2",
+            "displayName": "empty",
+            "displayPath": "/fixture/empty",
+            "pathEncoding": "utf8",
+            "alias": null,
+            "expanded": false,
+            "status": "missing",
+            "treeRevision": 2,
+            "scan": {
+              "generation": 2,
+              "state": "unscanned",
+              "maxDepth": null,
+              "cachedCount": 0,
+              "reason": null
+            }
+          }
+        ],
+        "activeRepoId": null,
+        "activeRepoKey": null,
+        "activeProjectIds": [],
+        "lastDrop": null,
+        "migration": {
+          "source": "none",
+          "entries": []
+        },
+        "warnings": []
+      },
+      "tree": null
+    },
+    {
+      "list": {
+        "revision": 9,
+        "projects": [
+          {
+            "projectId": "proj_3",
+            "displayName": "blocked",
+            "displayPath": "/fixture/blocked",
+            "pathEncoding": "escapedBytes",
+            "alias": null,
+            "expanded": true,
+            "status": "blocked",
+            "treeRevision": 9,
+            "scan": {
+              "generation": 3,
+              "state": "partial",
+              "maxDepth": 0,
+              "cachedCount": 0,
+              "reason": "permissionDenied"
+            }
+          }
+        ],
+        "activeRepoId": null,
+        "activeRepoKey": null,
+        "activeProjectIds": [],
+        "lastDrop": null,
+        "migration": {
+          "source": "projects-v1",
+          "entries": [
+            {
+              "displayPath": "/fixture/blocked",
+              "pathEncoding": "escapedBytes",
+              "outcome": "retainedUnavailable",
+              "reason": "unverified"
+            }
+          ]
+        },
+        "warnings": [
+          {
+            "code": "truncated",
+            "message": "partial"
+          }
+        ]
+      },
+      "tree": {
+        "projectId": "proj_3",
+        "revision": 9,
+        "generation": 3,
+        "repositories": [],
+        "warnings": []
+      }
+    },
+    {
+      "list": {
+        "revision": 10,
+        "projects": [
+          {
+            "projectId": "proj_4",
+            "displayName": "partial",
+            "displayPath": "/fixture/partial",
+            "pathEncoding": "utf8",
+            "alias": null,
+            "expanded": true,
+            "status": "available",
+            "treeRevision": 10,
+            "scan": {
+              "generation": 2,
+              "state": "partial",
+              "maxDepth": 2,
+              "cachedCount": 1,
+              "reason": "timeLimit"
+            }
+          }
+        ],
+        "activeRepoId": null,
+        "activeRepoKey": null,
+        "activeProjectIds": [],
+        "lastDrop": null,
+        "migration": {
+          "source": "none",
+          "entries": []
+        },
+        "warnings": []
+      },
+      "tree": {
+        "projectId": "proj_4",
+        "revision": 10,
+        "generation": 2,
+        "repositories": [
+          {
+            "repositoryId": "repo_4",
+            "repoKey": "7061727469616c",
+            "displayName": "partial",
+            "displayPath": "/fixture/partial",
+            "relativePath": ".",
+            "pathEncoding": "utf8",
+            "isProjectRoot": true,
+            "hidden": false
+          }
+        ],
+        "warnings": []
+      }
+    }
+  ],
+  "addResults": [
+    {
+      "outcome": "cancelled"
+    },
+    {
+      "outcome": "added",
+      "projectId": "proj_1",
+      "existing": false,
+      "snapshot": {
+        "list": {
+          "revision": 7,
+          "projects": [
+            {
+              "projectId": "proj_1",
+              "displayName": "project",
+              "displayPath": "/fixture/project",
+              "pathEncoding": "utf8",
+              "alias": "Work",
+              "expanded": true,
+              "status": "available",
+              "treeRevision": 7,
+              "scan": {
+                "generation": 4,
+                "state": "complete",
+                "maxDepth": 3,
+                "cachedCount": 2,
+                "reason": null
+              }
+            }
+          ],
+          "activeRepoId": "repo_1",
+          "activeRepoKey": "7265706f",
+          "activeProjectIds": ["proj_1"],
+          "lastDrop": {
+            "dropId": 1,
+            "revision": 7,
+            "added": 1,
+            "existing": 0,
+            "rejected": 0,
+            "expandedProjectIds": ["proj_1"]
+          },
+          "migration": {
+            "source": "projects-v1",
+            "entries": [
+              {
+                "displayPath": "/fixture/project",
+                "pathEncoding": "utf8",
+                "outcome": "imported",
+                "reason": null
+              }
+            ]
+          },
+          "warnings": []
+        },
+        "tree": {
+          "projectId": "proj_1",
+          "revision": 7,
+          "generation": 4,
+          "repositories": [
+            {
+              "repositoryId": "repo_1",
+              "repoKey": "7265706f",
+              "displayName": "project",
+              "displayPath": "/fixture/project",
+              "relativePath": ".",
+              "pathEncoding": "utf8",
+              "isProjectRoot": true,
+              "hidden": false
+            },
+            {
+              "repositoryId": "repo_2",
+              "repoKey": "6e6573746564",
+              "displayName": "nested",
+              "displayPath": "/fixture/project/nested",
+              "relativePath": "nested",
+              "pathEncoding": "utf8",
+              "isProjectRoot": false,
+              "hidden": false
+            }
+          ],
+          "warnings": []
+        }
+      }
+    }
+  ],
+  "openResults": [
+    {
+      "projectId": "proj_1",
+      "repositoryId": "repo_1",
+      "repoKey": "7265706f",
+      "repo": {
+        "repoId": "session_1",
+        "displayName": "project",
+        "displayPath": "/fixture/project",
+        "objectFormat": "sha1"
+      }
+    }
+  ],
+  "cancelResults": [
+    {
+      "cancelled": true
+    },
+    {
+      "cancelled": false
+    }
+  ]
+}

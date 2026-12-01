@@ -1,0 +1,452 @@
+use crate::{
+    session::error,
+    store::JsonStore,
+    types::{valid_repo_keys, AppError, ErrorCode, RepoKey, RepoName, RepoState, Warning, MAX_SAFE_INTEGER},
+};
+use serde_json::{Map, Value};
+use std::{
+    collections::{BTreeMap, HashSet},
+    path::Path,
+};
+
+const FILE_MAX: usize = 4 * 1024 * 1024;
+const MAX_WARNINGS: usize = 32;
+
+pub(crate) struct RepoStateStore {
+    store: JsonStore,
+}
+
+struct Record {
+    state: RepoState,
+    last_import_at: u64,
+}
+
+/// Store keys are the repository root bytes as lowercase hex (SP5 `repo_key`).
+fn valid_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() % 2 == 0
+        && key.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Parse the stored shape, dropping every invalid repository entry. Entries
+/// dropped for the requested repository are reported by `get`; other
+/// repositories' invalid entries never affect an unrelated read.
+fn parse(value: Option<Value>) -> (BTreeMap<String, Record>, HashSet<String>) {
+    let mut repos = BTreeMap::new();
+    let mut invalid = HashSet::new();
+    let Some(repos_value) = value.as_ref().and_then(|value| value.get("repos")).and_then(Value::as_object) else {
+        return (repos, invalid);
+    };
+    for (key, entry) in repos_value {
+        if !valid_key(key) {
+            continue;
+        }
+        let mut invalid_entry = || invalid.insert(key.clone());
+        let Some(object) = entry.as_object() else { invalid_entry(); continue; };
+        let Some(state_value) = object.get("state") else { invalid_entry(); continue; };
+        let Ok(state) = serde_json::from_value::<RepoState>(state_value.clone()) else { invalid_entry(); continue; };
+        let Some(last_import_at) = object.get("lastImportAt").and_then(Value::as_u64) else { invalid_entry(); continue; };
+        if last_import_at > MAX_SAFE_INTEGER as u64 {
+            invalid_entry();
+            continue;
+        }
+        repos.insert(key.clone(), Record { state, last_import_at });
+    }
+    (repos, invalid)
+}
+
+fn to_value(repos: &BTreeMap<String, Record>) -> Result<Value, AppError> {
+    let mut all = Map::new();
+    for (key, record) in repos {
+        let state = serde_json::to_value(&record.state)
+            .map_err(|e| error(ErrorCode::InvalidRequest, &format!("仓库状态字段不合法：{e}")))?;
+        let mut item = Map::new();
+        item.insert("state".into(), state);
+        item.insert("lastImportAt".into(), Value::from(record.last_import_at));
+        all.insert(key.clone(), Value::Object(item));
+    }
+    let mut root = Map::new();
+    root.insert("version".into(), Value::from(1));
+    root.insert("repos".into(), Value::Object(all));
+    Ok(Value::Object(root))
+}
+
+fn warning() -> Warning {
+    Warning { code: "invalidRepoState".into(), message: "仓库状态条目不合法，已丢弃。".into() }
+}
+
+#[allow(dead_code)] // consumed by Task 4 (get_repo_names)
+fn names_truncated() -> Warning {
+    Warning {
+        code: "repoNamesWarningsTruncated".into(),
+        message: "仓库名字警告超过 32 条，已截断。".into(),
+    }
+}
+
+/// Keep 31 real warnings plus one bounded summary, as spec 4.2 requires.
+#[allow(dead_code)] // consumed by Task 4 (get_repo_names)
+fn capped(mut warnings: Vec<Warning>) -> Vec<Warning> {
+    if warnings.len() > MAX_WARNINGS {
+        warnings.truncate(MAX_WARNINGS - 1);
+        warnings.push(names_truncated());
+    }
+    warnings
+}
+
+#[cfg(test)]
+thread_local! {
+    static STORE_LOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static STORE_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn record_load() { STORE_LOADS.with(|count| count.set(count.get() + 1)); }
+#[cfg(test)]
+fn record_parse() { STORE_PARSES.with(|count| count.set(count.get() + 1)); }
+#[cfg(test)]
+fn counts() -> (usize, usize) {
+    (STORE_LOADS.with(std::cell::Cell::get), STORE_PARSES.with(std::cell::Cell::get))
+}
+#[cfg(test)]
+fn reset_counts() {
+    STORE_LOADS.with(|count| count.set(0));
+    STORE_PARSES.with(|count| count.set(0));
+}
+
+impl RepoStateStore {
+    pub(crate) fn open(dir: &Path) -> Self {
+        Self { store: JsonStore::new(dir.join("repo-states.json"), FILE_MAX) }
+    }
+
+    fn load(&self) -> Result<BTreeMap<String, Record>, AppError> {
+        Ok(parse(self.store.load()?.value).0)
+    }
+
+    /// One batch projection over a single load and parse. The caller holds the
+    /// `repo_states` lock; an empty request performs no storage access at all.
+    #[allow(dead_code)] // consumed by Task 4 (Service::get_repo_names)
+    pub(crate) fn get_names(&self, keys: &[RepoKey]) -> Result<(Vec<RepoName>, Vec<Warning>), AppError> {
+        if !valid_repo_keys(keys) {
+            return Err(error(ErrorCode::InvalidRequest, "仓库键列表不合法"));
+        }
+        if keys.is_empty() {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let loaded = self.store.load()?;
+        #[cfg(test)] record_load();
+        let (repos, invalid) = parse(loaded.value);
+        #[cfg(test)] record_parse();
+        let mut sorted: Vec<&RepoKey> = keys.iter().collect();
+        sorted.sort();
+        let mut warnings = loaded.warnings;
+        let mut names = Vec::with_capacity(sorted.len());
+        for key in sorted {
+            let name = repos.get(key.as_str()).and_then(|record| record.state.name.clone());
+            if invalid.contains(key.as_str()) {
+                warnings.push(warning());
+            }
+            names.push(RepoName { repo_key: key.clone(), name });
+        }
+        Ok((names, capped(warnings)))
+    }
+
+    pub(crate) fn get(&self, repo: &str) -> Result<(RepoState, u64, Vec<Warning>), AppError> {
+        let loaded = self.store.load()?;
+        let (repos, invalid) = parse(loaded.value);
+        let mut warnings = loaded.warnings;
+        if invalid.contains(repo) && warnings.len() < MAX_WARNINGS {
+            warnings.push(warning());
+        }
+        Ok(match repos.get(repo) {
+            Some(record) => (record.state.clone(), record.last_import_at, warnings),
+            None => (RepoState::default(), 0, warnings),
+        })
+    }
+
+    /// Replace the repository's state while keeping its `lastImportAt`, and
+    /// return the preserved value.
+    pub(crate) fn put(&self, repo: &str, state: &RepoState) -> Result<u64, AppError> {
+        let mut repos = self.load()?;
+        let last_import_at = repos.get(repo).map(|record| record.last_import_at).unwrap_or(0);
+        repos.insert(repo.to_owned(), Record { state: state.clone(), last_import_at });
+        self.store.save(&to_value(&repos)?)?;
+        Ok(last_import_at)
+    }
+
+    /// Record an import for a repository, creating its default state when it
+    /// has no record yet.
+    #[allow(dead_code)] // consumed by Task 3 (repo config import)
+    pub(crate) fn set_last_import(&self, repo: &str, at: u64) -> Result<(), AppError> {
+        if at > MAX_SAFE_INTEGER as u64 {
+            return Err(error(ErrorCode::InvalidRequest, "lastImportAt 超出安全整数"));
+        }
+        let mut repos = self.load()?;
+        let record = repos.entry(repo.to_owned()).or_insert_with(|| Record { state: RepoState::default(), last_import_at: 0 });
+        record.last_import_at = at;
+        self.store.save(&to_value(&repos)?)
+    }
+}
+
+/// Strip trailing `/` from `hostRootUrl`, as saves must store the canonical
+/// host root (spec 2.3). Keep the `http://`/`https://` scheme itself so a
+/// value the contract accepted can never become invalid by normalization.
+pub(crate) fn normalize(mut state: RepoState) -> RepoState {
+    if let Some(config) = &mut state.pull_request_config {
+        let url = &config.host_root_url;
+        let scheme = if url.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://")) { 8 }
+            else if url.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("http://")) { 7 }
+            else { 0 };
+        let mut end = url.len();
+        while end > scheme && url.as_bytes()[end - 1] == b'/' { end -= 1; }
+        config.host_root_url = url[..end].to_owned();
+    }
+    state
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{normalize, RepoStateStore};
+    use crate::review::repo_key;
+    use crate::test_common::TestRepo;
+    use crate::types::{Override, RepoState};
+    use std::path::Path;
+
+    fn custom_state() -> RepoState {
+        let fixtures: serde_json::Value =
+            serde_json::from_str(include_str!("../../tests/fixtures/contracts-parity.json")).unwrap();
+        serde_json::from_value(fixtures["repoState"]["custom"].clone()).unwrap()
+    }
+
+    #[test]
+    fn put_keeps_last_import_at_and_set_creates_default_state() {
+        let dir = TestRepo::empty();
+        let store = RepoStateStore::open(&dir.root);
+        let key = repo_key(Path::new("/a"));
+        let fresh = repo_key(Path::new("/b"));
+        let mut state = RepoState::default();
+        state.show_tags = Override::Disabled;
+        assert_eq!(store.put(&key, &state).unwrap(), 0);
+        store.set_last_import(&key, 1_700_000_000_000).unwrap();
+        state.name = Some("Renamed".into());
+        assert_eq!(store.put(&key, &state).unwrap(), 1_700_000_000_000);
+        let (read, last, warnings) = store.get(&key).unwrap();
+        assert_eq!(read, state);
+        assert_eq!(last, 1_700_000_000_000);
+        assert!(warnings.is_empty());
+
+        store.set_last_import(&fresh, 7).unwrap();
+        let (read, last, _) = store.get(&fresh).unwrap();
+        assert_eq!(read, RepoState::default());
+        assert_eq!(last, 7);
+    }
+
+    #[test]
+    fn normalize_strips_all_trailing_slashes_but_keeps_the_scheme() {
+        let mut state = custom_state();
+        state.pull_request_config.as_mut().unwrap().host_root_url = "https://h////".into();
+        assert_eq!(normalize(state).pull_request_config.unwrap().host_root_url, "https://h");
+        for (input, expected) in [("https://", "https://"), ("http://", "http://"), ("https://h//", "https://h")] {
+            let mut state = custom_state();
+            state.pull_request_config.as_mut().unwrap().host_root_url = input.into();
+            assert_eq!(normalize(state).pull_request_config.unwrap().host_root_url, expected, "{input}");
+        }
+        let state = RepoState::default();
+        assert_eq!(normalize(state.clone()), state);
+    }
+}
+
+#[cfg(test)]
+mod repo_name_tests {
+    use super::{counts, normalize, reset_counts, RepoStateStore};
+    use crate::git::display_bytes;
+    use crate::review::repo_key;
+    use crate::test_common::TestRepo;
+    use crate::types::{ErrorCode, RepoKey, RepoState};
+    use serde_json::{Map, Value, json};
+    use std::{
+        ffi::OsStr,
+        os::unix::{ffi::OsStrExt, fs::PermissionsExt},
+        path::Path,
+    };
+
+    fn key(n: usize) -> RepoKey { RepoKey::new(&format!("{n:04x}")).unwrap() }
+
+    fn records(entries: &[(String, Value, u64)]) -> Vec<u8> {
+        let mut repos = Map::new();
+        for (key, state, last_import_at) in entries {
+            repos.insert(key.clone(), json!({"state": state, "lastImportAt": last_import_at}));
+        }
+        serde_json::to_vec(&json!({"version": 1, "repos": Value::Object(repos)})).unwrap()
+    }
+
+    fn name_state(name: Option<&str>) -> Value {
+        let mut state = RepoState::default();
+        state.name = name.map(str::to_owned);
+        serde_json::to_value(&state).unwrap()
+    }
+
+    fn invalid_state() -> Value {
+        let mut state = name_state(Some("Ignored"));
+        state.as_object_mut().unwrap().remove("showTags");
+        state
+    }
+
+    fn entries() -> Vec<(String, Value, u64)> {
+        (0..200).map(|n| (format!("{n:04x}"), name_state(Some(&format!("Name{n}"))), n as u64)).collect()
+    }
+
+    #[test]
+    fn repo_names_batch_loads_once() {
+        let dir = TestRepo::empty();
+        let store = RepoStateStore::open(&dir.root);
+        let mut all = entries();
+        all[10].1 = invalid_state();
+        std::fs::write(dir.root.join("repo-states.json"), records(&all)).unwrap();
+        let before = std::fs::read(dir.root.join("repo-states.json")).unwrap();
+
+        let requested: Vec<RepoKey> = (0..200).rev().map(key).collect();
+        reset_counts();
+        let (names, warnings) = store.get_names(&requested).unwrap();
+        assert_eq!(counts(), (1, 1), "one non-empty batch must load and parse exactly once");
+        assert_eq!(names.len(), 200);
+        for (n, name) in names.iter().enumerate() {
+            assert_eq!(name.repo_key, key(n), "names must be sorted by repoKey");
+        }
+        assert_eq!(names[10].name, None, "invalid RepoState must project null");
+        assert_eq!(names[11].name.as_deref(), Some("Name11"));
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].code, "invalidRepoState");
+        assert_eq!(std::fs::read(dir.root.join("repo-states.json")).unwrap(), before, "a read must not rewrite the store");
+
+        reset_counts();
+        let (empty, warnings) = store.get_names(&[]).unwrap();
+        assert!(empty.is_empty() && warnings.is_empty());
+        assert_eq!(counts(), (0, 0), "empty batch must not load or parse");
+
+        let over: Vec<RepoKey> = (0..201).map(key).collect();
+        reset_counts();
+        assert_eq!(store.get_names(&over).unwrap_err().code, ErrorCode::InvalidRequest);
+        assert_eq!(counts(), (0, 0), "201 requested keys are rejected before loading");
+        reset_counts();
+        assert_eq!(store.get_names(&[key(1), key(1)]).unwrap_err().code, ErrorCode::InvalidRequest);
+        assert_eq!(counts(), (0, 0), "duplicate requested keys are rejected before loading");
+    }
+
+    #[test]
+    fn repo_names_invalid_entries_are_isolated_and_truncated() {
+        let dir = TestRepo::empty();
+        let store = RepoStateStore::open(&dir.root);
+        let mut all: Vec<(String, Value, u64)> = (0..40).map(|n| (format!("{n:04x}"), invalid_state(), n as u64)).collect();
+        all[0].1 = name_state(Some("Keep"));
+        std::fs::write(dir.root.join("repo-states.json"), records(&all)).unwrap();
+        let requested: Vec<RepoKey> = (0..40).rev().map(key).collect();
+        let (names, warnings) = store.get_names(&requested).unwrap();
+        assert_eq!(names.len(), 40);
+        assert_eq!(names[0].name.as_deref(), Some("Keep"), "valid records keep their names");
+        assert!(names[1..].iter().all(|name| name.name.is_none()));
+        assert_eq!(warnings.len(), 32);
+        assert_eq!(warnings[..31].iter().filter(|w| w.code == "invalidRepoState").count(), 31);
+        assert_eq!(warnings[31].code, "repoNamesWarningsTruncated");
+        assert!(warnings[31].message.len() <= 4096);
+
+        let all: Vec<(String, Value, u64)> = (0..32).map(|n| (format!("{n:04x}"), invalid_state(), 0)).collect();
+        std::fs::write(dir.root.join("repo-states.json"), records(&all)).unwrap();
+        let requested: Vec<RepoKey> = (0..32).map(key).collect();
+        let (names, warnings) = store.get_names(&requested).unwrap();
+        assert_eq!(names.len(), 32);
+        assert_eq!(warnings.len(), 32);
+        assert!(warnings.iter().all(|w| w.code == "invalidRepoState"), "32 warnings need no summary");
+    }
+
+    #[test]
+    fn repo_names_store_retains_sp6_semantics() {
+        let dir = TestRepo::empty();
+        let store = RepoStateStore::open(&dir.root);
+        let key = key(1);
+        let (names, warnings) = store.get_names(&[key.clone()]).unwrap();
+        assert_eq!(names.len(), 1);
+        assert_eq!(names[0].name, None);
+        assert!(warnings.is_empty());
+        assert!(std::fs::read_dir(&dir.root).unwrap().next().is_none(), "no record must not create the store");
+
+        let mut state = RepoState::default();
+        state.name = Some("Stored".into());
+        store.put(key.as_str(), &state).unwrap();
+        store.set_last_import(key.as_str(), 42).unwrap();
+        let (names, _) = store.get_names(&[key.clone()]).unwrap();
+        assert_eq!(names[0].name.as_deref(), Some("Stored"));
+        let (read, last, _) = store.get(key.as_str()).unwrap();
+        assert_eq!(read, state);
+        assert_eq!(last, 42);
+
+        state.name = None;
+        store.put(key.as_str(), &state).unwrap();
+        let (names, _) = store.get_names(&[key.clone()]).unwrap();
+        assert_eq!(names[0].name, None, "name:null clears the stored name");
+        let before = std::fs::read(dir.root.join("repo-states.json")).unwrap();
+        let reopened = RepoStateStore::open(&dir.root);
+        let (names, _) = reopened.get_names(&[key.clone()]).unwrap();
+        assert_eq!(names[0].name, None);
+        let (read, last, _) = reopened.get(key.as_str()).unwrap();
+        assert_eq!(read, RepoState::default());
+        assert_eq!(last, 42, "name reads must preserve lastImportAt");
+        assert_eq!(std::fs::read(dir.root.join("repo-states.json")).unwrap(), before, "reads must not write");
+        assert_eq!(normalize(read), RepoState::default());
+    }
+
+    #[test]
+    fn repo_names_storage_errors_and_quarantine() {
+        let dir = TestRepo::empty();
+        let path = dir.root.join("repo-states.json");
+        let store = RepoStateStore::open(&dir.root);
+        std::fs::write(&path, vec![b'x'; 4 * 1024 * 1024 + 1]).unwrap();
+        let (names, warnings) = store.get_names(&[key(1)]).unwrap();
+        assert_eq!(names[0].name, None);
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].code, "storeQuarantined");
+        assert!(!path.exists());
+        let corrupt: Vec<String> = std::fs::read_dir(&dir.root).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(corrupt.len(), 1, "{corrupt:?}");
+        assert!(corrupt[0].starts_with("repo-states.json.corrupt-"));
+
+        std::fs::write(&path, b"not json").unwrap();
+        let (names, warnings) = store.get_names(&[key(1)]).unwrap();
+        assert_eq!(names[0].name, None);
+        assert_eq!(warnings[0].code, "storeQuarantined");
+        assert!(!path.exists());
+
+        std::fs::write(&path, records(&[])).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let result = store.get_names(&[key(1)]);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(result.unwrap_err().code, ErrorCode::StorageFailed);
+    }
+
+    #[test]
+    fn repo_names_use_registered_raw_root() {
+        let dir = TestRepo::empty();
+        let store = RepoStateStore::open(&dir.root);
+        let raw = Path::new(OsStr::from_bytes(b"/caf\xe9"));
+        let raw_key = repo_key(raw);
+        let (display, _) = display_bytes(raw.as_os_str().as_bytes());
+        let display_key = repo_key(Path::new(&display));
+        assert_ne!(raw_key, display_key, "escaped display text must not reproduce the raw-byte key");
+        for key in [&raw_key, &display_key] {
+            assert_eq!(key.len() % 2, 0);
+            assert!(key.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)), "{key}");
+        }
+        let raw = RepoKey::new(&raw_key).unwrap();
+        let display = RepoKey::new(&display_key).unwrap();
+        let mut state = RepoState::default();
+        state.name = Some("Raw root".into());
+        store.put(raw.as_str(), &state).unwrap();
+        let (names, warnings) = store.get_names(&[raw.clone(), display.clone()]).unwrap();
+        assert!(warnings.is_empty());
+        assert_eq!(names.iter().find(|n| n.repo_key == raw).unwrap().name.as_deref(), Some("Raw root"));
+        assert_eq!(names.iter().find(|n| n.repo_key == display).unwrap().name, None, "display-derived key must not alias the raw root");
+        state.name = Some("Display".into());
+        store.put(display.as_str(), &state).unwrap();
+        let (names, _) = store.get_names(&[raw, display.clone()]).unwrap();
+        assert_eq!(names.iter().find(|n| n.repo_key == display).unwrap().name.as_deref(), Some("Display"));
+    }
+}

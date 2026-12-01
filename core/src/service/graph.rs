@@ -1,0 +1,368 @@
+//! `load_graph`: graph reads over the frozen query snapshot.
+use std::ffi::OsString;
+use std::os::unix::ffi::OsStringExt;
+use std::sync::Arc;
+use std::time::{Duration,Instant};
+
+use crate::avatars::{repo_source,AvatarJob};
+use crate::watcher::{RepoWatcher,WatchPaths};
+
+use crate::git::{Budget,CommitExtra,DetailData,GitExec,GraphRefs,RawSide,Repo,RootSelection,Runner,UncommittedData,WorktreeBytes,WorktreeGuard,commit_signature,display_side,graph_roots,metadata_validation_failure,read_compare,read_compare_diff,read_details_with_extra,read_file_diff_origin,read_graph_log,read_graph_refs,read_head_commit,read_mailmap_identity,read_uncommitted,read_uncommitted_count,read_worktree_bytes,read_worktree_diff,resolve_branch_names,revalidate_repo,strict_failed,strict_run,untracked_mode,untracked_patch,validate_worktree_path,verify_env};
+use crate::session::{BoundChange,CandidateFile,ChangeCandidate,ChangeWork,GraphCandidate,GraphFlags,GraphWork,PendingSelection,SelectionKind};
+use crate::types::*;
+
+use super::{Service,attach,error,own_metadata_revocation};
+
+fn change_side(side:FileSide,worktree:bool)->ChangeSide {
+    ChangeSide {display_path:side.display_path,display_components:side.display_components,path_encoding:side.path_encoding,mode:side.mode,object_kind:side.object_kind,object_oid:if worktree {None}else {Some(side.object_oid)}}
+}
+fn raw_change_side(side:&RawSide,worktree:bool)->Result<ChangeSide,AppError> {Ok(change_side(display_side(side)?,worktree))}
+fn untracked_surface(path:&[u8],mode:&str)->Result<ChangeSide,AppError> {
+    let raw=RawSide{path:path.to_vec(),mode:mode.into(),oid:"0".repeat(40),kind:ObjectKind::Blob};
+    raw_change_side(&raw,true)
+}
+
+fn change_status(status:ChangeStatus)->ChangeFileStatus {
+    match status {ChangeStatus::A=>ChangeFileStatus::A,ChangeStatus::M=>ChangeFileStatus::M,ChangeStatus::D=>ChangeFileStatus::D,ChangeStatus::R=>ChangeFileStatus::R,ChangeStatus::T=>ChangeFileStatus::T}
+}
+fn change_commit(data:&DetailData,extra:&CommitExtra,mailmap:Option<[String;4]>)->ChangeCommitInfo {
+    let (mut author,mut author_email,mut committer,mut committer_email)=(data.commit.author.clone(),data.commit.email.clone(),data.commit.committer.clone(),extra.committer_email.clone());
+    if let Some([a,ae,c,ce])=mailmap {author=a;author_email=ae;committer=c;committer_email=ce;}
+    ChangeCommitInfo {hash:data.commit.hash.clone(),parents:data.commit.parents.clone(),author,author_email,author_date:data.commit.date,committer,committer_email,committer_date:extra.committer_date,body:data.commit.body.clone(),signature:None}
+}
+fn tree_file(change:&crate::git::NativeChange,comparison:&Comparison)->CandidateFile {
+    CandidateFile {status:change_status(change.status),change:BoundChange::Tree {comparison:comparison.clone(),change:change.clone()},additions:change.additions,deletions:change.deletions,similarity:change.similarity}
+}
+fn stash_target(entry:&crate::session::StashEntry)->ResolvedChangeTarget {
+    ResolvedChangeTarget::Stash {stash_id:entry.stash_id.clone(),selector:format!("refs/stash@{{{}}}",entry.index),oid:entry.oid.clone(),base_oid:entry.base.clone(),untracked_oid:entry.untracked.clone()}
+}
+// Worktree, untracked and file-content reads have no Git-level metadata check
+// of their own. Keep the same pre/post validation origin tag as
+// read_file_diff_origin so the service final gate can revoke and preserve the
+// real diagnostic.
+pub(super) fn metadata_gated<T>(r:&Runner,g:&GitExec,repo:&Repo,b:&Budget,invalid_metadata:&mut bool,work:impl FnOnce()->Result<T,AppError>)->Result<T,AppError> {
+    revalidate_repo(r,g,repo,b).map_err(|e|{*invalid_metadata=metadata_validation_failure(&e);e})?;
+    let result=work();
+    super::service_checkpoint(super::ServiceStage::ChangeDiffPostRead);
+    revalidate_repo(r,g,repo,b).map_err(|e|{*invalid_metadata=metadata_validation_failure(&e);e})?;
+    result
+}
+fn uncommitted_files(base:String,data:UncommittedData,guard_warnings:Vec<Warning>)->(Vec<CandidateFile>,Vec<Warning>) {
+    let mut files=Vec::with_capacity(data.tracked.len()+data.untracked.len());
+    for change in data.tracked {
+        let status=change_status(change.status);let additions=change.additions;let deletions=change.deletions;let similarity=change.similarity;
+        files.push(CandidateFile {status,change:BoundChange::Worktree {base:base.clone(),change},additions,deletions,similarity});
+    }
+    for (path,mode) in data.untracked {files.push(CandidateFile {status:ChangeFileStatus::U,change:BoundChange::Untracked {path,mode},additions:None,deletions:None,similarity:None});}
+    let mut warnings=guard_warnings;warnings.extend(data.warnings);
+    if files.len()>10_000 {
+        files.truncate(10_000);
+        if !warnings.iter().any(|w|w.code=="filesTruncated") {warnings.push(Warning{code:"filesTruncated".into(),message:"未跟踪文件过多，已截断到 10000 项".into()});}
+    }
+    (files,warnings)
+}
+fn uncommitted_candidate(head:String,data:UncommittedData,guard_warnings:Vec<Warning>)->Result<ChangeCandidate,AppError> {
+    let (files,warnings)=uncommitted_files(head.clone(),data,guard_warnings);
+    Ok(ChangeCandidate {target:ResolvedChangeTarget::Uncommitted {head_oid:head},commit:None,comparison:None,files,warnings})
+}
+fn range_file(from:&str,to:&str,change:&crate::git::NativeChange)->CandidateFile {
+    CandidateFile {status:change_status(change.status),change:BoundChange::Range {from:from.into(),to:to.into(),change:change.clone()},additions:change.additions,deletions:change.deletions,similarity:change.similarity}
+}
+// Compare details order file entries by raw right-side path bytes (left side
+// when the right side is absent), as the SP5 plan requires. SP2 commit, stash
+// and uncommitted details keep Git's own order unchanged.
+fn compare_path(file:&CandidateFile)->&[u8] {
+    match &file.change {
+        BoundChange::Range {change,..}|BoundChange::Tree {change,..}|BoundChange::Worktree {change,..}=>change.to.as_ref().or(change.from.as_ref()).map(|side|side.path.as_slice()).unwrap_or(&[]),
+        BoundChange::Untracked {path,..}=>path.as_slice(),
+    }
+}
+fn sort_compare_files(files:&mut [CandidateFile]) {
+    files.sort_by(|a,b|compare_path(a).cmp(compare_path(b)));
+}
+
+fn resolve_selection(refs:&GraphRefs,selection:&PendingSelection,options:&GraphOptions)->Result<(GraphFlags,Vec<String>,Vec<Warning>),AppError> {
+    let reflog=options.include_reflogs;
+    match selection {
+        PendingSelection::All=>Ok((GraphFlags{kind:SelectionKind::All,selected:vec![],globs:vec![],reflog},graph_roots(refs,RootSelection::All,options),vec![])),
+        PendingSelection::Head=>Ok((GraphFlags{kind:SelectionKind::Head,selected:vec![],globs:vec![],reflog},graph_roots(refs,RootSelection::Head,options),vec![])),
+        PendingSelection::Branches {raw,names,globs}=>{
+            let (selected,warnings)=resolve_branch_names(refs,raw,names);
+            let roots=graph_roots(refs,RootSelection::Branches(&selected),options);
+            Ok((GraphFlags{kind:SelectionKind::Branches,selected,globs:globs.clone(),reflog},roots,warnings))
+        },
+    }
+}
+
+impl Service {
+    /// Replace the active watcher after `set_repo` published `repo_id`. The
+    /// session lock is only held for the short binding checks and the final
+    /// install; stopping the old watcher joins its thread without it.
+    pub(super) fn restart_watcher(&self,repo_id:&str) {
+        let repo=match self.lock().and_then(|s|s.repo_binding(repo_id)) {Ok(repo)=>repo,Err(_)=>return};
+        let paths=WatchPaths {root:repo.root.clone(),git_dir:repo.git_dir.clone(),common_dir:repo.common_dir.clone()};
+        let mut watcher=self.watcher.lock().unwrap_or_else(|p|p.into_inner());
+        // A late open/restart from an older repository must not touch the
+        // watcher installed for the current one.
+        if !self.lock().is_ok_and(|s|s.repo_binding(repo_id).is_ok()) {return;}
+        self.watch.lock().unwrap_or_else(|p|p.into_inner()).activate(None);
+        if let Some(old)=watcher.take() {old.stop();}
+        let gate=self.watch.clone();let fire_repo=repo_id.to_owned();
+        let started=RepoWatcher::start(paths,Arc::new(move || {
+            let fired={let mut gate=gate.lock().unwrap_or_else(|p|p.into_inner());gate.fire(&fire_repo,Instant::now())};
+            if let Some((notifier,notice))=fired {notifier(notice);}
+        }));
+        let mut pending=Some(match started {Ok(started)=>started,Err(e)=>{eprintln!("仓库监听启动失败：{}",e.message);return;}});
+        match self.lock() {
+            Ok(s)=>if s.repo_binding(repo_id).is_ok() {
+                *watcher=pending.take();
+                self.watch.lock().unwrap_or_else(|p|p.into_inner()).activate(Some(repo_id.into()));
+            },
+            Err(_)=>{}
+        }
+        drop(pending);
+    }
+    pub(super) fn stop_watcher(&self) {
+        let mut watcher=self.watcher.lock().unwrap_or_else(|p|p.into_inner());
+        self.watch.lock().unwrap_or_else(|p|p.into_inner()).activate(None);
+        if let Some(watcher)=watcher.take() {watcher.stop();}
+    }
+    pub fn set_avatars(&self,svc:crate::avatars::AvatarService) {
+        let old={self.avatars.lock().unwrap_or_else(|p|p.into_inner()).replace(Arc::new(svc))};
+        if let Some(old)=old {old.shutdown();}
+    }
+    pub fn get_avatars(&self,request:AvatarsRequest)->Result<AvatarsResult,AppError> {
+        let request_id=request.request_id.clone();
+        let result=(|| {
+            if !self.settings_snapshot().bool("repository.commits.fetchAvatars") {
+                return Ok(AvatarsResult {enabled:false,avatars:Vec::new(),pending:0});
+            }
+            let avatars=self.avatars.lock().unwrap_or_else(|p|p.into_inner()).clone().ok_or_else(||error(ErrorCode::NotConfigured,"头像服务未初始化"))?;
+            let mut seen=std::collections::HashSet::new();
+            let mut emails=Vec::new();
+            for email in &request.emails {if seen.insert(email.clone()) {emails.push(email.clone());}}
+            let (git,repo,commit_lists,epoch)={let s=self.lock()?;let git=Self::git(&s)?;let (repo,lists)=s.commits_by_email(&request.repo_id,&request.query_id,&emails)?;(git,repo,lists,s.epoch)};
+            let source=repo_source(&self.runner,&git,&repo,&Budget::rpc())?;
+            {let s=self.lock()?;if s.epoch!=epoch {s.live()?;return Err(error(ErrorCode::StaleRequest,"Avatar request is stale"));}s.commits_by_email(&request.repo_id,&request.query_id,&emails)?;}
+            let jobs=emails.into_iter().zip(commit_lists).map(|(email,commits)|AvatarJob {email,source:source.clone(),commits}).collect();
+            let (avatars,pending)=avatars.get(jobs);
+            Ok(AvatarsResult {enabled:true,avatars,pending})
+        })();
+        attach(result,&request_id)
+    }
+    pub fn clear_avatar_cache(&self,request:ClearAvatarCacheRequest)->Result<ClearAvatarCacheResult,AppError> {
+        let request_id=request.request_id.clone();
+        let result=(|| {
+            self.data_dir()?;
+            let avatars=self.avatars.lock().unwrap_or_else(|p|p.into_inner()).clone().ok_or_else(||error(ErrorCode::NotConfigured,"头像服务未初始化"))?;
+            let removed=avatars.clear()?;
+            Ok(ClearAvatarCacheResult {removed})
+        })();
+        attach(result,&request_id)
+    }
+    pub fn load_graph(&self, request:LoadGraphRequest)->Result<GraphResult,AppError> {
+        let request_id=request.request_id().to_owned();
+        let result=(|| {
+            let (lease,git,work)={let mut s=self.lock()?;let git=Self::git(&s)?;let (lease,work)=s.begin_graph(&request)?;(lease,git,work)};
+            let budget=Budget::with_duration(Duration::from_secs(60));
+            let mut metadata_revoked=false;
+            let candidate:Result<GraphCandidate,AppError>=(|| {
+                let (repo,refs,roots,flags,options,mut warnings)=match work {
+                    GraphWork::Load {repo,selection,options}=>{
+                        self.revalidate(&git,&repo,lease.epoch,&budget,&mut metadata_revoked)?;
+                        let refs=read_graph_refs(&self.runner,&git,&repo,&budget)?;
+                        let (flags,roots,warnings)=resolve_selection(&refs,&selection,&options)?;
+                        (repo,refs,roots,flags,options,warnings)
+                    },
+                    GraphWork::More {repo,refs,roots,flags,options}=>{
+                        self.revalidate(&git,&repo,lease.epoch,&budget,&mut metadata_revoked)?;
+                        (repo,refs,roots,flags,options,Vec::new())
+                    },
+                };
+                let page=read_graph_log(&self.runner,&git,&repo,&roots,&flags.globs,flags.reflog,&options,lease.requested_count,&budget)?;
+                let mut uncommitted=None;
+                if options.show_uncommitted&&refs.snapshot.head.oid.as_ref().is_some_and(|head|page.commits.iter().any(|c|&c.hash==head)) {
+                    let global=self.current_user_env().map(|env|env.global_config_files()).unwrap_or_default();
+                    let guard=WorktreeGuard::load(&self.runner,&git,&repo,&global,&budget)?;
+                    warnings.extend_from_slice(guard.warnings());
+                    let count=read_uncommitted_count(&self.runner,&git,&repo,&guard,options.show_untracked,&budget)?;
+                    if count.is_none() {warnings.push(Warning{code:"uncommittedCountUnavailable".into(),message:"未提交改动的计数不可用".into()});}
+                    uncommitted=Some(count);
+                }
+                Ok(GraphCandidate{refs,roots,flags,page,uncommitted,warnings})
+            })();
+            let mut s=self.lock()?;
+            // Metadata invalidation revoked the lease; preserve that RPC's diagnostic.
+            if s.epoch!=lease.epoch {s.live()?;if own_metadata_revocation(&s,lease.epoch,metadata_revoked) {if let Err(e)=candidate {return Err(e);}}return Err(error(ErrorCode::StaleRequest,"Graph operation is stale"));}
+            s.finish_graph(lease,candidate)
+        })();
+        result.map_err(|mut e|{e.request_id=request_id;e})
+    }
+    pub fn get_change_details(&self, request:ChangeDetailsRequest)->Result<ChangeDetailsResult,AppError> {
+        let request_id=request.request_id.clone();
+        let mut bound_repo:Option<Repo>=None;
+        let result=(|| {
+            let (lease,git,repo,work,use_mailmap)={let mut s=self.lock()?;let git=Self::git(&s)?;let (lease,repo,work,use_mailmap)=s.begin_change_details(&request)?;(lease,git,repo,work,use_mailmap)};
+            bound_repo=Some(repo.clone());
+            let budget=Budget::rpc();let mut metadata_revoked=false;
+            let candidate:Result<ChangeCandidate,AppError>=(|| {
+                self.revalidate(&git,&repo,lease.epoch,&budget,&mut metadata_revoked)?;
+                match work {
+                    ChangeWork::Commit {oid}=>{
+                        let (data,extra)=read_details_with_extra(&self.runner,&git,&repo,&oid,&budget)?;
+                        let mailmap=if use_mailmap {Some(read_mailmap_identity(&self.runner,&git,&repo,&oid,&budget)?)}else {None};
+                        let files=data.changes.iter().map(|change|tree_file(change,&data.comparison)).collect();
+                        let comparison=Some(data.comparison.clone());
+                        let mut commit=change_commit(&data,&extra,mailmap);
+                        let mut warnings=data.warnings;
+                        if self.settings_snapshot().bool("repository.commits.showSignatureStatus") {
+                            let user=self.current_user_env()?;
+                            let env=verify_env(&self.runner,&git,&repo,&user,&budget)?;
+                            let (signature,signature_warnings)=commit_signature(&self.runner,&git,&repo,&env,&oid,&budget)?;
+                            commit.signature=signature;
+                            warnings.extend(signature_warnings);
+                        }
+                        Ok(ChangeCandidate {target:ResolvedChangeTarget::Commit {oid},commit:Some(commit),comparison,files,warnings})
+                    },
+                    ChangeWork::Stash {entry}=>{
+                        let (data,extra)=read_details_with_extra(&self.runner,&git,&repo,&entry.oid,&budget)?;
+                        if data.commit.parents.first()!=Some(&entry.base) {return Err(error(ErrorCode::RepositoryChanged,"stash 的基准提交与快照不一致"));}
+                        let mailmap=if use_mailmap {Some(read_mailmap_identity(&self.runner,&git,&repo,&entry.oid,&budget)?)}else {None};
+                        let comparison=Some(data.comparison.clone());
+                        let commit=change_commit(&data,&extra,mailmap);
+                        let mut files=data.changes.iter().map(|change|tree_file(change,&data.comparison)).collect::<Vec<_>>();
+                        let mut warnings=data.warnings;
+                        if let Some(untracked)=&entry.untracked {
+                            let (part,_)=read_details_with_extra(&self.runner,&git,&repo,untracked,&budget)?;
+                            if files.len()+part.changes.len()>10_000 {return Err(error(ErrorCode::OutputLimit,"stash 文件超过 10000 项"));}
+                            for change in &part.changes {
+                                files.push(CandidateFile {status:ChangeFileStatus::U,change:BoundChange::Tree {comparison:part.comparison.clone(),change:change.clone()},additions:change.additions,deletions:change.deletions,similarity:change.similarity});
+                            }
+                            warnings.extend(part.warnings);
+                        }
+                        if files.len()>10_000 {return Err(error(ErrorCode::OutputLimit,"stash 文件超过 10000 项"));}
+                        Ok(ChangeCandidate {target:stash_target(&entry),commit:Some(commit),comparison,files,warnings})
+                    },
+                    ChangeWork::Uncommitted {untracked}=>{
+                        let head=read_head_commit(&self.runner,&git,&repo,&budget)?;
+                        let global=self.current_user_env().map(|env|env.global_config_files()).unwrap_or_default();
+                        let guard=WorktreeGuard::load(&self.runner,&git,&repo,&global,&budget)?;
+                        let data=read_uncommitted(&self.runner,&git,&repo,&guard,&head,untracked,&budget)?;
+                        uncommitted_candidate(head,data,guard.warnings().to_vec())
+                    },
+                    ChangeWork::Compare {from,to:Some(to),..}=>{
+                        let (changes,warnings)=read_compare(&self.runner,&git,&repo,&from,&to,&budget)?;
+                        let mut files=changes.iter().map(|change|range_file(&from,&to,change)).collect::<Vec<_>>();
+                        sort_compare_files(&mut files);
+                        Ok(ChangeCandidate {target:ResolvedChangeTarget::Compare {
+                            from:CompareEnd::Commit {oid:from},
+                            to:CompareEnd::Commit {oid:to},
+                        },commit:None,comparison:None,files,warnings})
+                    },
+                    ChangeWork::Compare {from,to:None,untracked}=>{
+                        let global=self.current_user_env().map(|env|env.global_config_files()).unwrap_or_default();
+                        let guard=WorktreeGuard::load(&self.runner,&git,&repo,&global,&budget)?;
+                        let data=read_uncommitted(&self.runner,&git,&repo,&guard,&from,untracked,&budget)?;
+                        let (mut files,warnings)=uncommitted_files(from.clone(),data,guard.warnings().to_vec());
+                        sort_compare_files(&mut files);
+                        Ok(ChangeCandidate {target:ResolvedChangeTarget::Compare {
+                            from:CompareEnd::Commit {oid:from},
+                            to:CompareEnd::Uncommitted,
+                        },commit:None,comparison:None,files,warnings})
+                    },
+                }
+            })();
+            let mut s=self.lock()?;
+            if s.epoch!=lease.epoch {s.live()?;if own_metadata_revocation(&s,lease.epoch,metadata_revoked) {if let Err(e)=candidate {return Err(e);}}return Err(error(ErrorCode::StaleRequest,"Change details operation is stale"));}
+            s.finish_change_details(lease,candidate)
+        })();
+        // The store work runs after the session lock is released; a failing
+        // review store only nulls `codeReview` and adds a warning.
+        let mut result=result;
+        if let (Ok(details),Some(repo))=(&mut result,&bound_repo) {self.details_code_review(&request,repo,details);}
+        attach(result,&request_id)
+    }
+    pub fn get_change_diff(&self, request:ChangeDiffRequest)->Result<ChangeDiffResult,AppError> {
+        let request_id=request.request_id.clone();
+        let result=(|| {
+            validate_id(&request.request_id,64).map_err(|code|error(code,"Invalid identifier"))?;
+            let (git,repo,bound,epoch)={let s=self.lock()?;let git=Self::git(&s)?;let (repo,_target,bound,_options)=s.bound_file(&request.repo_id,&request.query_id,&request.details_id,&request.file_id)?;(git,repo,bound,s.epoch)};
+            let budget=Budget::rpc();let mut invalid_metadata=false;
+            let decoder=crate::encoding::TextDecoder::from_setting(self.settings_snapshot().str("fileEncoding"));
+            let response:Result<ChangeDiffResult,AppError>=(|| {
+                match &bound.change {
+                    BoundChange::Tree {comparison,change}=>{
+                        let (diff,invalid)=read_file_diff_origin(&self.runner,&git,&repo,comparison,change,&budget);
+                        invalid_metadata=invalid;
+                        let mut diff=diff?;
+                        // Only a configured non-UTF-8 encoding falls back to the
+                        // comparison patch read; strict UTF-8 keeps the frozen
+                        // single-commit semantics.
+                        if diff.status==DiffStatus::UnsupportedEncoding&&decoder.has_label() {
+                            let ComparisonTo::Commit{oid}=&comparison.to;
+                            let (status,patch,extra)=metadata_gated(&self.runner,&git,&repo,&budget,&mut invalid_metadata,||{
+                                read_compare_diff(&self.runner,&git,&repo,&comparison.from,oid,change,&decoder,&budget)
+                            })?;
+                            diff.status=status;diff.patch=patch;
+                            for warning in extra {if !diff.warnings.iter().any(|w|w.code==warning.code) {diff.warnings.push(warning);}}
+                        }
+                        Ok(ChangeDiffResult {from:diff.from.map(|side|change_side(side,false)),to:diff.to.map(|side|change_side(side,false)),status:diff.status,patch:diff.patch,warnings:diff.warnings})
+                    },
+                    BoundChange::Range {from,to,change}=>metadata_gated(&self.runner,&git,&repo,&budget,&mut invalid_metadata,||{
+                        let (status,patch,warnings)=read_compare_diff(&self.runner,&git,&repo,&ComparisonFrom::Commit{oid:from.clone()},to,change,&decoder,&budget)?;
+                        let from=change.from.as_ref().map(|side|raw_change_side(side,false)).transpose()?;
+                        let to=change.to.as_ref().map(|side|raw_change_side(side,false)).transpose()?;
+                        Ok(ChangeDiffResult {from,to,status,patch,warnings})
+                    }),
+                    BoundChange::Worktree {base,change}=>metadata_gated(&self.runner,&git,&repo,&budget,&mut invalid_metadata,||{
+                        let global=self.current_user_env().map(|env|env.global_config_files()).unwrap_or_default();
+                        let guard=WorktreeGuard::load(&self.runner,&git,&repo,&global,&budget)?;
+                        let (status,patch,warnings)=read_worktree_diff(&self.runner,&git,&repo,&guard,base,change,&decoder,&budget)?;
+                        let from=change.from.as_ref().map(|side|raw_change_side(side,false)).transpose()?;
+                        let to=change.to.as_ref().map(|side|raw_change_side(side,true)).transpose()?;
+                        Ok(ChangeDiffResult {from,to,status,patch,warnings})
+                    }),
+                    BoundChange::Untracked {path,mode}=>metadata_gated(&self.runner,&git,&repo,&budget,&mut invalid_metadata,||{
+                        let global=self.current_user_env().map(|env|env.global_config_files()).unwrap_or_default();
+                        let guard=WorktreeGuard::load(&self.runner,&git,&repo,&global,&budget)?;
+                        validate_worktree_path(&repo.root,path)?;
+                        let path_arg=OsString::from_vec(path.clone());
+                        let args=guard.guarded(&[OsString::from("ls-files"),OsString::from("--others"),OsString::from("--exclude-standard"),OsString::from("-z"),OsString::from("--"),path_arg]);
+                        let output=strict_run(&self.runner,&git,&repo,&args,&[],1024*1024,10,&budget)?;
+                        if output.status!=0||!output.stderr.is_empty() {return Err(strict_failed(&output));}
+                        let body=if output.stdout.is_empty(){&[][..]}else{output.stdout.strip_suffix(&[0]).ok_or_else(||error(ErrorCode::ParseError,"Missing untracked path NUL"))?};
+                        let listed=!body.is_empty()&&body.split(|b|*b==0).count()==1&&body==path.as_slice();
+                        if !listed {return Err(error(ErrorCode::DiffMismatch,"Selected change does not match the constrained comparison"));}
+                        let actual_mode=untracked_mode(&repo.root,path)?.ok_or_else(||error(ErrorCode::DiffMismatch,"Selected change does not match the constrained comparison"))?;
+                        if actual_mode!=*mode {return Err(error(ErrorCode::DiffMismatch,"Selected change does not match the constrained comparison"));}
+                        let mut warnings=guard.warnings().to_vec();
+                        let (status,patch)=match read_worktree_bytes(&repo.root,path,2*1024*1024)? {
+                            WorktreeBytes::TooLarge=>(DiffStatus::TooLarge,None),
+                            WorktreeBytes::Bytes(bytes)=>{
+                                if bytes.iter().take(8000).any(|b|*b==0) {(DiffStatus::Binary,None)}
+                                else {let (status,patch)=untracked_patch(path,mode,&bytes,&decoder)?;(status,patch)}
+                            },
+                        };
+                        let to=Some(untracked_surface(path,mode)?);
+                        warnings.truncate(32);
+                        Ok(ChangeDiffResult {from:None,to,status,patch,warnings})
+                    }),
+                }
+            })();
+            let mut s=self.lock()?;
+            if s.epoch!=epoch {s.live()?;return Err(error(ErrorCode::StaleRequest,"Change diff operation is stale"));}
+            if invalid_metadata&&response.is_err() {
+                self.revoke_locked(&mut s);
+                let live=s.live();
+                drop(s);
+                self.stop_watcher_if_unbound();
+                live?;
+                return response;
+            }
+            let response=response?;
+            s.bound_file(&request.repo_id,&request.query_id,&request.details_id,&request.file_id)?;
+            Ok(response)
+        })();
+        attach(result,&request_id)
+    }
+}

@@ -1,0 +1,196 @@
+{
+  "runActionRequests": [
+    {"requestId":"r2","repoId":"repo_1","queryId":"query_2","action":{"kind":"checkoutBranch","refId":"ref_1","pullAfterwards":null}},
+    {"requestId":"r3","repoId":"repo_1","queryId":"query_2","action":{"kind":"checkoutRemoteBranch","refId":"ref_2","branchName":"feature"}},
+    {"requestId":"r4","repoId":"repo_1","queryId":"query_2","action":{"kind":"createBranch","name":"feature","targetOid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","checkout":true,"force":false}},
+    {"requestId":"r5","repoId":"repo_1","queryId":"query_2","action":{"kind":"renameBranch","refId":"ref_1","newName":"renamed"}},
+    {"requestId":"r1","repoId":"repo_1","queryId":"query_2","action":{"kind":"deleteBranch","refId":"ref_3","force":false,"deleteOnRemotes":[]}},
+    {"requestId":"r6","repoId":"repo_1","queryId":"query_2","action":{"kind":"merge","target":{"kind":"ref","refId":"ref_1"},"noFastForward":true,"squash":false,"noCommit":false}},
+    {"requestId":"r7","repoId":"repo_1","queryId":"query_2","action":{"kind":"rebase","target":{"kind":"commit","oid":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},"ignoreDate":false}},
+    {"requestId":"r8","repoId":"repo_1","queryId":"query_2","action":{"kind":"checkoutCommit","oid":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}},
+    {"requestId":"r9","repoId":"repo_1","queryId":"query_2","action":{"kind":"cherryPick","oid":"cccccccccccccccccccccccccccccccccccccccc","parentIndex":null,"recordOrigin":true,"noCommit":false}},
+    {"requestId":"r10","repoId":"repo_1","queryId":"query_2","action":{"kind":"revert","oid":"cccccccccccccccccccccccccccccccccccccccc","parentIndex":1}},
+    {"requestId":"r11","repoId":"repo_1","queryId":"query_2","action":{"kind":"dropCommit","oid":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}},
+    {"requestId":"r12","repoId":"repo_1","queryId":"query_2","action":{"kind":"resetBranch","oid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","mode":"hard"}},
+    {"requestId":"r13","repoId":"repo_1","queryId":"query_2","action":{"kind":"addTag","name":"v1","targetOid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","tagType":"annotated","message":"Release\n","force":false,"pushToRemote":null,"skipRemoteCheck":false}},
+    {"requestId":"r14","repoId":"repo_1","queryId":"query_2","action":{"kind":"deleteTag","refId":"ref_4","deleteOnRemote":null}}
+  ],
+  "actionResults": {
+    "succeeded": {"status":"succeeded","steps":[{"step":"checkout","target":"feature","status":"succeeded","message":null}],"confirmation":null,"notices":[],"refresh":true},
+    "failed": {"status":"failed","steps":[{"step":"merge","target":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","status":"failed","message":"error: merge conflict"}],"confirmation":null,"notices":[],"refresh":true},
+    "confirmationRequired": {"status":"confirmationRequired","steps":[{"step":"deleteBranch","target":"feature","status":"failed","message":"error: the branch 'feature' is not fully merged"}],"confirmation":{"kind":"forceDeleteBranch","branch":"feature"},"notices":[],"refresh":false}
+  },
+  "cancelActionRequest": {"requestId":"cancel1","actionRequestId":"r1"},
+  "cancelActionResult": {"cancelled":true},
+  "tagDetailsRequest": {"requestId":"tagDetails1","repoId":"repo_1","queryId":"query_2","refId":"ref_4"},
+  "tagDetails": {"name":"v1","tagOid":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","commitOid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","tagger":"Tagger","taggerEmail":"tagger@example.invalid","taggerDate":1700000001,"message":"Release\n","signed":false,"signature":null,"warnings":[]},
+  "loadGraphRequests": [
+    {"mode":"load","requestId":"g1","repoId":"repo_1","selection":{"kind":"all"},"options":{"order":"date","firstParent":false,"includeReflogs":false,"showRemoteBranches":true,"hiddenRemotes":[],"showRemoteHeads":true,"showTags":true,"showCommitsOnlyReferencedByTags":true,"showStashes":true,"showUncommitted":true,"showUntracked":true,"useMailmap":false,"dateType":"author"},"count":300},
+    {"mode":"load","requestId":"g2","repoId":"repo_1","selection":{"kind":"head"},"options":{"order":"authorDate","firstParent":true,"includeReflogs":true,"showRemoteBranches":false,"hiddenRemotes":["origin"],"showRemoteHeads":false,"showTags":false,"showCommitsOnlyReferencedByTags":false,"showStashes":false,"showUncommitted":false,"showUntracked":false,"useMailmap":true,"dateType":"commit"},"count":1},
+    {"mode":"load","requestId":"g3","repoId":"repo_1","selection":{"kind":"branches","refIds":["ref_7"],"names":["main"],"globs":["heads/feature/*"]},"options":{"order":"topo","firstParent":false,"includeReflogs":false,"showRemoteBranches":true,"hiddenRemotes":[],"showRemoteHeads":true,"showTags":true,"showCommitsOnlyReferencedByTags":true,"showStashes":true,"showUncommitted":true,"showUntracked":true,"useMailmap":false,"dateType":"author"},"count":100000},
+    {"mode":"more","requestId":"g4","repoId":"repo_1","queryId":"graph_9","count":100}
+  ],
+  "graphResult": {
+    "queryId":"graph_9","head":{"kind":"attached","oid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","branchName":"main"},
+    "refs":[
+      {"refId":"ref_7","name":"main","type":"head","commitOid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","objectOid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","symbolicTarget":null,"annotated":false,"remote":null},
+      {"refId":"ref_8","name":"v1","type":"tag","commitOid":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","objectOid":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee","symbolicTarget":null,"annotated":true,"remote":null},
+      {"refId":"ref_9","name":"origin/dev","type":"remote","commitOid":"cccccccccccccccccccccccccccccccccccccccc","objectOid":"cccccccccccccccccccccccccccccccccccccccc","symbolicTarget":null,"annotated":false,"remote":"origin"}
+    ],
+    "branchOptions":[{"refId":"ref_7","name":"main","type":"head"},{"refId":"ref_9","name":"origin/dev","type":"remote"}],
+    "remotes":["origin"],
+    "selection":{"kind":"branches","refIds":["ref_7"],"globs":["heads/feature/*"]},
+    "commits":[
+      {"hash":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","parents":["bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"],"author":"Author","email":"author@example.invalid","date":1700000000,"message":"subject","labels":[{"refId":"ref_7","kind":"head","name":"main","annotated":false,"remote":null}],"stash":null},
+      {"hash":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","parents":["cccccccccccccccccccccccccccccccccccccccc"],"author":"Stasher","email":"stasher@example.invalid","date":1700000001,"message":"stash subject","labels":[],"stash":{"stashId":"stash_1","selector":"refs/stash@{0}","baseOid":"cccccccccccccccccccccccccccccccccccccccc","untrackedOid":"dddddddddddddddddddddddddddddddddddddddd"}}
+    ],
+    "uncommitted":{"parentOid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","changeCount":3},
+    "requestedCount":300,"moreCommitsAvailable":false,"limitReached":false,"warnings":[],"state":"ready"
+  },
+  "changeDetailsRequests": [
+    {"requestId":"d1","repoId":"repo_1","queryId":"graph_9","target":{"kind":"commit","oid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}},
+    {"requestId":"d2","repoId":"repo_1","queryId":"graph_9","target":{"kind":"stash","stashId":"stash_1"}},
+    {"requestId":"d3","repoId":"repo_1","queryId":"graph_9","target":{"kind":"uncommitted"}}
+  ],
+  "changeDetailsResults": {
+    "commit": {"detailsId":"details2_1","target":{"kind":"commit","oid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},"commit":{"hash":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","parents":["bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"],"author":"Author","authorEmail":"author@example.invalid","authorDate":1700000000,"committer":"Committer","committerEmail":"committer@example.invalid","committerDate":1700000002,"body":"body","signature":null},"files":[{"fileId":"file2_1","status":"M","from":{"displayPath":"a.txt","displayComponents":["a.txt"],"pathEncoding":"utf8","mode":"100644","objectKind":"blob","objectOid":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},"to":{"displayPath":"a.txt","displayComponents":["a.txt"],"pathEncoding":"utf8","mode":"100644","objectKind":"blob","objectOid":"cccccccccccccccccccccccccccccccccccccccc"},"additions":1,"deletions":2,"similarity":null}],"codeReview":null,"warnings":[]},
+    "stash": {"detailsId":"details2_2","target":{"kind":"stash","stashId":"stash_1","selector":"refs/stash@{0}","oid":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","baseOid":"cccccccccccccccccccccccccccccccccccccccc","untrackedOid":"dddddddddddddddddddddddddddddddddddddddd"},"commit":{"hash":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","parents":["cccccccccccccccccccccccccccccccccccccccc"],"author":"Stasher","authorEmail":"stasher@example.invalid","authorDate":1700000001,"committer":"Stasher","committerEmail":"stasher@example.invalid","committerDate":1700000001,"body":"stash body","signature":null},"files":[{"fileId":"file2_2","status":"U","from":null,"to":{"displayPath":"u.txt","displayComponents":["u.txt"],"pathEncoding":"utf8","mode":"100644","objectKind":"blob","objectOid":null},"additions":1,"deletions":0,"similarity":null}],"codeReview":null,"warnings":[]},
+    "uncommitted": {"detailsId":"details2_3","target":{"kind":"uncommitted","headOid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},"commit":null,"files":[{"fileId":"file2_3","status":"M","from":{"displayPath":"a.txt","displayComponents":["a.txt"],"pathEncoding":"utf8","mode":"100644","objectKind":"blob","objectOid":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},"to":{"displayPath":"a.txt","displayComponents":["a.txt"],"pathEncoding":"utf8","mode":"100644","objectKind":"blob","objectOid":null},"additions":1,"deletions":1,"similarity":null}],"codeReview":null,"warnings":[]},
+    "commitWithReview": {"detailsId":"details2_4","target":{"kind":"commit","oid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},"commit":{"hash":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","parents":["bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"],"author":"Author","authorEmail":"author@example.invalid","authorDate":1700000000,"committer":"Committer","committerEmail":"committer@example.invalid","committerDate":1700000002,"body":"body","signature":null},"files":[{"fileId":"file2_1","status":"M","from":{"displayPath":"a.txt","displayComponents":["a.txt"],"pathEncoding":"utf8","mode":"100644","objectKind":"blob","objectOid":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},"to":{"displayPath":"a.txt","displayComponents":["a.txt"],"pathEncoding":"utf8","mode":"100644","objectKind":"blob","objectOid":"cccccccccccccccccccccccccccccccccccccccc"},"additions":1,"deletions":2,"similarity":null}],"codeReview":{"reviewId":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","lastActive":1700000003,"lastViewedFile":"a.txt","remainingFiles":["b.txt"]},"warnings":[]}
+  },
+  "changeDiffRequest": {"requestId":"d4","repoId":"repo_1","queryId":"graph_9","detailsId":"details2_1","fileId":"file2_1"},
+  "changeDiffResult": {"from":{"displayPath":"a.txt","displayComponents":["a.txt"],"pathEncoding":"utf8","mode":"100644","objectKind":"blob","objectOid":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},"to":{"displayPath":"a.txt","displayComponents":["a.txt"],"pathEncoding":"utf8","mode":"100644","objectKind":"blob","objectOid":"cccccccccccccccccccccccccccccccccccccccc"},"status":"text","patch":"diff --git a/a.txt b/a.txt\n","warnings":[]},
+  "runActionRequestsSp2": [
+    {"requestId":"s1","repoId":"repo_1","queryId":"graph_9","action":{"kind":"stashPush","message":"message","includeUntracked":true}},
+    {"requestId":"s2","repoId":"repo_1","queryId":"graph_9","action":{"kind":"stashApply","stashId":"stash_1","reinstateIndex":false}},
+    {"requestId":"s3","repoId":"repo_1","queryId":"graph_9","action":{"kind":"stashPop","stashId":"stash_1","reinstateIndex":true}},
+    {"requestId":"s4","repoId":"repo_1","queryId":"graph_9","action":{"kind":"stashDrop","stashId":"stash_1"}},
+    {"requestId":"s5","repoId":"repo_1","queryId":"graph_9","action":{"kind":"stashBranch","stashId":"stash_1","branchName":"feature"}},
+    {"requestId":"s6","repoId":"repo_1","queryId":"graph_9","action":{"kind":"resetUncommitted","mode":"mixed"}},
+    {"requestId":"s7","repoId":"repo_1","queryId":"graph_9","action":{"kind":"cleanUntracked","directories":true}},
+    {"requestId":"s8","repoId":"repo_1","queryId":"graph_9","action":{"kind":"resetFileToRevision","detailsId":"details2_1","fileId":"file2_1"}}
+  ],
+  "runActionRequestsSp3": [
+    {"requestId":"f1","repoId":"repo_1","queryId":"graph_9","action":{"kind":"fetch","remote":null,"prune":false,"pruneTags":false}},
+    {"requestId":"f2","repoId":"repo_1","queryId":"graph_9","action":{"kind":"fetchIntoLocalBranch","remoteRefId":"ref_9","localBranchName":"feature","force":false}},
+    {"requestId":"f3","repoId":"repo_1","queryId":"graph_9","action":{"kind":"pull","remoteRefId":"ref_9","noFastForward":true,"squash":false}},
+    {"requestId":"f4","repoId":"repo_1","queryId":"graph_9","action":{"kind":"pushBranch","refId":"ref_7","remotes":["origin"],"setUpstream":true,"mode":"forceWithLease"}},
+    {"requestId":"f5","repoId":"repo_1","queryId":"graph_9","action":{"kind":"pushTag","refId":"ref_8","remotes":["origin"],"skipRemoteCheck":false}},
+    {"requestId":"f6","repoId":"repo_1","queryId":"graph_9","action":{"kind":"deleteRemoteBranch","remoteRefId":"ref_9"}},
+    {"requestId":"f7","repoId":"repo_1","queryId":"graph_9","action":{"kind":"addRemote","name":"mirror","url":"https://example.invalid/r.git","pushUrl":null,"fetch":false}},
+    {"requestId":"f8","repoId":"repo_1","queryId":"graph_9","action":{"kind":"editRemote","name":"origin","newName":"origin","expectedRevision":"rr_0123456789abcdef","url":{"op":"unchanged"},"pushUrl":{"op":"replace","value":"ssh://example.invalid/p.git"}}},
+    {"requestId":"f9","repoId":"repo_1","queryId":"graph_9","action":{"kind":"deleteRemote","name":"mirror","expectedRevision":"rr_0123456789abcdef"}},
+    {"requestId":"f10","repoId":"repo_1","queryId":"graph_9","action":{"kind":"pruneRemote","name":"mirror","expectedRevision":"rr_fedcba9876543210"}}
+  ],
+  "actionResultsSp3": {
+    "pushTagCommitNotOnRemote": {"status":"confirmationRequired","steps":[{"step":"addTag","target":"v1","status":"succeeded","message":null}],"confirmation":{"kind":"pushTagCommitNotOnRemote","tag":"v1","remotes":["origin"],"objectOid":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"},"notices":[],"refresh":true},
+    "succeeded33": {"status":"succeeded","steps":[{"step":"checkout","target":"feature","status":"succeeded","message":null},{"step":"checkout","target":"feature","status":"succeeded","message":null},{"step":"checkout","target":"feature","status":"succeeded","message":null},{"step":"checkout","target":"feature","status":"succeeded","message":null},{"step":"checkout","target":"feature","status":"succeeded","message":null},{"step":"checkout","target":"feature","status":"succeeded","message":null},{"step":"checkout","target":"feature","status":"succeeded","message":null},{"step":"checkout","target":"feature","status":"succeeded","message":null},{"step":"checkout","target":"feature","status":"succeeded","message":null},{"step":"checkout","target":"feature","status":"succeeded","message":null},{"step":"checkout","target":"feature","status":"succeeded","message":null},{"step":"checkout","target":"feature","status":"succeeded","message":null},{"step":"checkout","target":"feature","status":"succeeded","message":null},{"step":"checkout","target":"feature","status":"succeeded","message":null},{"step":"checkout","target":"feature","status":"succeeded","message":null},{"step":"checkout","target":"feature","status":"succeeded","message":null},{"step":"checkout","target":"feature","status":"succeeded","message":null},{"step":"checkout","target":"feature","status":"succeeded","message":null},{"step":"checkout","target":"feature","status":"succeeded","message":null},{"step":"checkout","target":"feature","status":"succeeded","message":null},{"step":"checkout","target":"feature","status":"succeeded","message":null},{"step":"checkout","target":"feature","status":"succeeded","message":null},{"step":"checkout","target":"feature","status":"succeeded","message":null},{"step":"checkout","target":"feature","status":"succeeded","message":null},{"step":"checkout","target":"feature","status":"succeeded","message":null},{"step":"checkout","target":"feature","status":"succeeded","message":null},{"step":"checkout","target":"feature","status":"succeeded","message":null},{"step":"checkout","target":"feature","status":"succeeded","message":null},{"step":"checkout","target":"feature","status":"succeeded","message":null},{"step":"checkout","target":"feature","status":"succeeded","message":null},{"step":"checkout","target":"feature","status":"succeeded","message":null},{"step":"checkout","target":"feature","status":"succeeded","message":null},{"step":"checkout","target":"feature","status":"succeeded","message":null}],"confirmation":null,"notices":[],"refresh":true}
+  },
+  "getPromptRequest": {"requestId":"promptReq1"},
+  "promptStates": {
+    "pending": {"prompt":{"promptId":"prompt_1","actionRequestId":"f4","text":"Password for 'https://example.invalid':","secret":true}},
+    "none": {"prompt":null}
+  },
+  "answerPromptRequests": {
+    "answer": {"requestId":"answerReq1","promptId":"prompt_1","answer":"pässwörd"},
+    "cancel": {"requestId":"answerReq2","promptId":"prompt_1","answer":null}
+  },
+  "answerPromptResult": {"accepted":true},
+  "repoConfigRequest": {"requestId":"config1","repoId":"repo_1"},
+  "repoConfig": {
+    "remotes":[{"name":"origin","revision":null,"url":null,"pushUrl":null}],
+    "branches":[{"name":"main","remote":"origin","pushRemote":null}],
+    "pushDefault":null,
+    "user":{"name":{"local":null,"global":"Fixture"},"email":{"local":null,"global":"fixture@example.invalid"}},
+    "diffTool":null,"guiDiffTool":null,"warnings":[]
+  },
+  "settingsRequests": {
+    "get": {"requestId":"settings1"},
+    "update": {"requestId":"settings2","changes":{"date.format":"Relative","markdown":null},"uiState":null}
+  },
+  "settingsResult": {
+    "values":{"date.format":"Relative","markdown":false},
+    "explicit":["date.format","markdown"],
+    "uiState":{"alwaysAcceptCheckoutCommit":false,"issueLinkingConfig":null,"pushTagSkipRemoteCheck":false,"findCaseSensitive":false,"findRegex":false,"findOpenCommitDetails":false},
+    "warnings":[]
+  },
+  "uiStates": {
+    "default": {"alwaysAcceptCheckoutCommit":false,"issueLinkingConfig":null,"pushTagSkipRemoteCheck":false,"findCaseSensitive":false,"findRegex":false,"findOpenCommitDetails":false},
+    "withIssue": {"alwaysAcceptCheckoutCommit":true,"issueLinkingConfig":{"issue":"#123","url":"https://example.invalid/issues/${issue}"},"pushTagSkipRemoteCheck":true,"findCaseSensitive":true,"findRegex":false,"findOpenCommitDetails":true}
+  },
+  "avatarsRequest": {"requestId":"avatars1","repoId":"repo_1","queryId":"graph_9","emails":["author@example.invalid"]},
+  "avatarsResult": {"enabled":true,"avatars":[{"email":"author@example.invalid","dataUrl":"data:image/png;base64,iVBORw0KGgo="}],"pending":2},
+  "clearAvatarCache": {"request":{"requestId":"clear1"},"result":{"removed":3}},
+  "about": {
+    "request": {"requestId":"about1"},
+    "result": {"appVersion":"0.1.0","gitVersion":"git version 2.47.1","displayGitPath":"/opt/homebrew/bin/git","platform":"macOS arm64"}
+  },
+  "compareTargets": [{"kind":"compare","from":{"kind":"commit","oid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},"to":{"kind":"commit","oid":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}},{"kind":"compare","from":{"kind":"commit","oid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},"to":{"kind":"uncommitted"}}],
+  "resolvedCompareTarget": {"kind":"compare","from":{"kind":"commit","oid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},"to":{"kind":"commit","oid":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}},
+  "codeReviewOps": [{"requestId":"review1","repoId":"repo_1","op":{"kind":"start","detailsId":"details2_1"}},{"requestId":"review2","repoId":"repo_1","op":{"kind":"mark","reviewId":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","paths":["a.txt"],"reviewed":true}},{"requestId":"review3","repoId":"repo_1","op":{"kind":"setLastViewed","reviewId":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","path":"a.txt"}},{"requestId":"review4","repoId":"repo_1","op":{"kind":"end","reviewId":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}},{"requestId":"review5","repoId":"repo_1","op":{"kind":"endAll"}}],
+  "codeReviewResults": {"record":{"review":{"reviewId":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","lastActive":1700000003,"lastViewedFile":"a.txt","remainingFiles":["b.txt"]}},"none":{"review":null}},
+  "codeReviewList": {"reviews":[{"reviewId":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","lastActive":1700000003,"remaining":1},{"reviewId":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","lastActive":1700000002,"remaining":2}]},
+  "fileContentRequest": {"requestId":"content1","repoId":"repo_1","queryId":"graph_9","detailsId":"details2_1","fileId":"file2_1","side":"from"},
+  "fileContentResults": {"text":{"status":"text","content":"line\n","displayPath":"a.txt","objectOid":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},"binary":{"status":"binary","content":null,"displayPath":"a.txt","objectOid":"cccccccccccccccccccccccccccccccccccccccc"}},
+  "workingFileDiffResults": {"modified":{"state":"modified","workingPath":"a.txt","status":"text","patch":"diff --git a/a.txt b/a.txt\n","warnings":[]},"renamed":{"state":"renamed","workingPath":"b.txt","status":"text","patch":"rename from a.txt\nrename to b.txt\n","warnings":[]},"deleted":{"state":"deleted","workingPath":null,"status":"binary","patch":null,"warnings":[]},"unchanged":{"state":"unchanged","workingPath":"a.txt","status":"text","patch":"","warnings":[]}},
+  "openFileRequest": {"requestId":"open1","repoId":"repo_1","queryId":"graph_9","detailsId":"details2_1","fileId":"file2_1"},
+  "openedResult": {"opened":true},
+  "filePathRequest": {"requestId":"path1","repoId":"repo_1","queryId":"graph_9","detailsId":"details2_1","fileId":"file2_1","absolute":true},
+  "filePathResults": {"normal":{"path":"dir/a.txt","pathEncoding":"utf8"},"special":{"path":"dir\\slash\nline\ttab.txt","pathEncoding":"utf8"},"escaped":{"path":"caf\\xE9.txt","pathEncoding":"escapedBytes"}},
+  "repoState": {
+    "default": {"name":null,"commitOrdering":"default","fileViewType":"default","hideRemotes":[],"includeCommitsMentionedByReflogs":"default","onlyFollowFirstParent":"default","onRepoLoadShowCheckedOutBranch":"default","onRepoLoadShowSpecificBranches":null,"showRemoteBranches":"default","showStashes":"default","showTags":"default","issueLinkingConfig":null,"pullRequestConfig":null,"view":{}},
+    "custom": {"name":"Fixture repo","commitOrdering":"authorDate","fileViewType":"list","hideRemotes":["origin","up"],"includeCommitsMentionedByReflogs":"enabled","onlyFollowFirstParent":"disabled","onRepoLoadShowCheckedOutBranch":"enabled","onRepoLoadShowSpecificBranches":["main","feature/x"],"showRemoteBranches":"disabled","showStashes":"enabled","showTags":"disabled","issueLinkingConfig":{"issue":"#123","url":"https://example.invalid/issues/${issue}"},"pullRequestConfig":{"provider":"custom","custom":{"name":"GitHub","templateUrl":"https://templates.example.invalid/new?branch=$4&owner=$2"},"hostRootUrl":"https://github.example","sourceRemote":"origin","sourceOwner":"so","sourceRepo":"sr","destRemote":"upstream","destOwner":"do","destRepo":"dr","destProjectId":"","destBranch":"main"},"view":{"columns":{"width":320,"visible":true},"detailsPanel":true}}
+  },
+  "repoStateRequests": {
+    "get": {"requestId":"state1","repoId":"repo_1"},
+    "update": {"requestId":"state2","repoId":"repo_1","state":{"name":null,"commitOrdering":"default","fileViewType":"default","hideRemotes":[],"includeCommitsMentionedByReflogs":"default","onlyFollowFirstParent":"default","onRepoLoadShowCheckedOutBranch":"default","onRepoLoadShowSpecificBranches":null,"showRemoteBranches":"default","showStashes":"default","showTags":"default","issueLinkingConfig":null,"pullRequestConfig":null,"view":{}}}
+  },
+  "repoStateResult": {"state":{"name":null,"commitOrdering":"default","fileViewType":"default","hideRemotes":[],"includeCommitsMentionedByReflogs":"default","onlyFollowFirstParent":"default","onRepoLoadShowCheckedOutBranch":"default","onRepoLoadShowSpecificBranches":null,"showRemoteBranches":"default","showStashes":"default","showTags":"default","issueLinkingConfig":null,"pullRequestConfig":null,"view":{}},"lastImportAt":1700000000000,"pendingImport":{"exportedAt":1700000001000,"invalidField":"hideRemotes"},"warnings":[]},
+  "exportRepoConfig": {
+    "request": {"requestId":"export1","repoId":"repo_1"},
+    "result": {"path":"/tmp/fixture/.vscode/vscode-git-graph.json","pathEncoding":"utf8","exportedAt":1700000000000}
+  },
+  "applyRepoConfigImport": {"requestId":"import1","repoId":"repo_1","exportedAt":1700000001000,"apply":true},
+  "openUrlRequest": {"requestId":"url1","url":"https://example.invalid/issues/1"},
+  "openTerminalRequests": {
+    "null": {"requestId":"terminal1","repoId":"repo_1","command":null},
+    "ref": {"requestId":"terminal2","repoId":"repo_1","command":{"kind":"rebaseInteractive","queryId":"graph_9","target":{"kind":"ref","refId":"ref_7"}}},
+    "commit": {"requestId":"terminal3","repoId":"repo_1","command":{"kind":"rebaseInteractive","queryId":"graph_9","target":{"kind":"commit","oid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}}
+  },
+  "dirDiffResults": {
+    "launched": {"mode":"gui","status":"launched","message":null},
+    "failed": {"mode":"terminal","status":"failed","message":"difftool 退出码 3"}
+  },
+  "openDirDiffRequest": {"requestId":"dirDiff1","repoId":"repo_1","queryId":"graph_9","detailsId":"details2_1"},
+  "createArchiveRequest": {"requestId":"archive1","repoId":"repo_1","queryId":"graph_9","refId":"ref_8"},
+  "archiveResults": {
+    "created": {"status":"created","path":"/tmp/archive.tar","pathEncoding":"utf8","message":null},
+    "cancelled": {"status":"cancelled","path":null,"pathEncoding":null,"message":null},
+    "failed": {"status":"failed","path":null,"pathEncoding":null,"message":"归档失败"}
+  },
+  "runActionRequestsSp6": [
+    {"requestId":"u1","repoId":"repo_1","queryId":"graph_9","action":{"kind":"setUserDetails","location":"global","name":"Alice","email":"alice@example.invalid","deleteLocalOverride":true}},
+    {"requestId":"u2","repoId":"repo_1","queryId":"graph_9","action":{"kind":"unsetUserDetails","location":"local","name":true,"email":false}},
+    {"requestId":"pr1","repoId":"repo_1","queryId":"graph_9","action":{"kind":"createPullRequest","refId":"ref_7","push":true}}
+  ],
+  "nativeMenuRequests": {
+    "attach": {"requestId":"menuAttach1","operation":{"kind":"attach"}},
+    "replaceEmpty": {"requestId":"menuReplaceEmpty1","operation":{"kind":"replace","pageId":1,"revision":1,"enabled":[]}},
+    "replaceFull": {"requestId":"menuReplaceFull1","operation":{"kind":"replace","pageId":9007199254740991,"revision":9007199254740991,"enabled":["about","settings","addProject","refresh","find","head","stashNext","stashPrevious","repoSettings","remotes","fetch","openTerminal"]}}
+  },
+  "nativeMenuResults": {
+    "initial": {"pageId":1,"revision":0},
+    "applied": {"pageId":1,"revision":1},
+    "maximum": {"pageId":9007199254740991,"revision":9007199254740991}
+  },
+  "repoNamesRequests": {
+    "null": {"requestId":"namesNull1","repoKeys":null},
+    "empty": {"requestId":"namesEmpty1","repoKeys":[]},
+    "multiple": {"requestId":"namesMulti1","repoKeys":["00ff","2f61","abab"]}
+  },
+  "repoNamesResults": {
+    "nullName": {"projectRevision":7,"bindings":[],"names":[{"repoKey":"2f61","name":null}],"warnings":[]},
+    "named": {"projectRevision":9,"bindings":[],"names":[{"repoKey":"00ff","name":"Fixture A"},{"repoKey":"2f61","name":"Fixture B"}],"warnings":[{"code":"invalidRepoState","message":"仓库状态条目不合法，已丢弃。"}]},
+    "emptyBindings": {"projectRevision":0,"bindings":[],"names":[{"repoKey":"2f61","name":"Only"}],"warnings":[]}
+  }
+}
