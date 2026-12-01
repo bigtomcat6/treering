@@ -4,8 +4,10 @@
 //! rewritten. A `settings.json` left in the data directory is inert bytes.
 use crate::store::PreservedLoad;
 use crate::types::{
-    AppError, ErrorCode, Preferences, PreferencesPatch, SettingsResult, Warning,
+    AppError, DiscoveryPreferences, ErrorCode, Preferences, PreferencesPatch, RowsPreferences,
+    SearchPreferences, SettingsResult, TimelinePreferences, Warning,
 };
+use serde::Deserialize;
 use serde_json::Value;
 use std::path::Path;
 
@@ -122,12 +124,39 @@ pub fn graph_options(
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PreferencesFile {
+    version: u64,
+    #[serde(default)]
+    timeline: TimelinePreferences,
+    #[serde(default)]
+    rows: RowsPreferences,
+    #[serde(default)]
+    search: SearchPreferences,
+    #[serde(default)]
+    discovery: DiscoveryPreferences,
+}
+
+impl PreferencesFile {
+    fn parse(bytes: &[u8]) -> Option<Preferences> {
+        // Serde structs can also decode sequences; the file envelope is an object.
+        if bytes.iter().find(|byte| !byte.is_ascii_whitespace()) != Some(&b'{') {
+            return None;
+        }
+        // Decode directly so duplicate keys reach the typed field checks.
+        let Self { version, timeline, rows, search, discovery } = serde_json::from_slice(bytes).ok()?;
+        let preferences = Preferences { timeline, rows, search, discovery };
+        (version == 1 && validate_preferences(&preferences).is_ok()).then_some(preferences)
+    }
+}
+
 pub(crate) struct SettingsState {
     store: crate::store::JsonStore,
     preferences: Preferences,
     warnings: Vec<Warning>,
     write_committed: bool,
-    write_blocked: bool,
+    snapshot: PreservedLoad,
 }
 
 impl SettingsState {
@@ -137,41 +166,21 @@ impl SettingsState {
     pub(crate) fn open(dir: &Path) -> Result<Self, AppError> {
         let store = crate::store::JsonStore::new(dir.join(PREFERENCES_FILE), PREFERENCES_MAX);
         let mut warnings = Vec::new();
-        let mut preferences = Preferences::default();
-        let write_blocked = match store.load_preserving()? {
-            PreservedLoad::Missing => false,
-            PreservedLoad::Invalid => {
-                push_warning(
-                    &mut warnings,
-                    warning("invalidPreferences", "偏好文件无效，已保留原文件并拒绝覆盖。".into()),
-                );
-                true
-            }
-            PreservedLoad::Value(Value::Object(mut object)) => {
-                object.remove("version");
-                match serde_json::from_value::<Preferences>(Value::Object(object)) {
-                    Ok(parsed) if validate_preferences(&parsed).is_ok() => {
-                        preferences = parsed;
-                        false
-                    }
-                    _ => {
-                        push_warning(
-                            &mut warnings,
-                            warning("invalidPreferences", "偏好文件字段非法，已保留原文件并拒绝覆盖。".into()),
-                        );
-                        true
-                    }
-                }
-            }
-            PreservedLoad::Value(_) => {
-                push_warning(
-                    &mut warnings,
-                    warning("invalidPreferences", "偏好文件字段非法，已保留原文件并拒绝覆盖。".into()),
-                );
-                true
-            }
+        let (preferences, snapshot) = match store.load_preserving()? {
+            PreservedLoad::Missing => (Preferences::default(), PreservedLoad::Missing),
+            PreservedLoad::Bytes(bytes) => match PreferencesFile::parse(&bytes) {
+                Some(parsed) => (parsed, PreservedLoad::Bytes(bytes)),
+                None => (Preferences::default(), PreservedLoad::Invalid),
+            },
+            PreservedLoad::Invalid => (Preferences::default(), PreservedLoad::Invalid),
         };
-        Ok(Self { store, preferences, warnings, write_committed: false, write_blocked })
+        if matches!(snapshot, PreservedLoad::Invalid) {
+            push_warning(
+                &mut warnings,
+                warning("invalidPreferences", "偏好文件无效，已保留原文件并拒绝覆盖。".into()),
+            );
+        }
+        Ok(Self { store, preferences, warnings, write_committed: false, snapshot })
     }
 
     /// Whether the last `apply` call had already replaced the file by rename.
@@ -189,9 +198,13 @@ impl SettingsState {
     /// reports a committed StorageFailed.
     pub(crate) fn apply(&mut self, patch: &PreferencesPatch) -> Result<(), AppError> {
         self.write_committed = false;
-        if self.write_blocked {
-            return Err(crate::session::error(ErrorCode::StorageFailed, "偏好文件无效，已拒绝覆盖原文件"));
-        }
+        let expected = match &self.snapshot {
+            PreservedLoad::Missing => None,
+            PreservedLoad::Bytes(bytes) => Some(bytes.as_slice()),
+            PreservedLoad::Invalid => {
+                return Err(crate::session::error(ErrorCode::StorageFailed, "偏好文件无效，已拒绝覆盖原文件"));
+            }
+        };
         validate_patch(patch)?;
         let mut candidate = self.preferences.clone();
         candidate.apply_patch(patch);
@@ -202,20 +215,20 @@ impl SettingsState {
             return Err(crate::session::error(ErrorCode::StorageFailed, "偏好无法序列化"));
         };
         object.insert("version".into(), Value::from(1));
-        match self.store.save_with_outcome(&file) {
-            Ok(()) => {
-                self.preferences = candidate;
-                self.warnings.clear();
-                self.write_committed = true;
-                Ok(())
-            }
+        let bytes = serde_json::to_vec(&file)
+            .map_err(|_| crate::session::error(ErrorCode::StorageFailed, "偏好无法序列化"))?;
+        let outcome = match self.store.save_if_unchanged(&bytes, expected) {
+            Ok(()) => Ok(()),
             Err(failure) if failure.committed => {
-                self.preferences = candidate;
-                self.write_committed = true;
                 Err(crate::session::error(ErrorCode::StorageFailed, "偏好已替换，但目录同步失败，断电持久性无法确认"))
             }
-            Err(failure) => Err(failure.error),
-        }
+            Err(failure) => return Err(failure.error),
+        };
+        self.preferences = candidate;
+        self.snapshot = PreservedLoad::Bytes(bytes);
+        self.warnings.clear();
+        self.write_committed = true;
+        outcome
     }
 }
 

@@ -242,6 +242,99 @@ fn invalid_native_document_is_preserved_and_never_overwritten() {
 }
 
 #[test]
+fn duplicate_native_fields_are_rejected_without_overwriting() {
+    for bytes in [
+        br#"{"version":2,"version":1}"#.as_slice(),
+        br#"{"version":1,"rows":{"showTags":null},"rows":{"showTags":true}}"#,
+        br#"{"version":1,"timeline":{"commitOrder":"sideways","commitOrder":"topo"}}"#,
+        br#"{"version":1,"rows":{"showAuthor":null,"showAuthor":false}}"#,
+        br#"{"version":1,"search":{"findShortcut":"BAD","findShortcut":"A"}}"#,
+        br#"{"version":1,"discovery":{"scanDepth":99,"scanDepth":4}}"#,
+    ] {
+        let dir = TestRepo::empty();
+        std::fs::create_dir_all(&dir.root).unwrap();
+        let path = dir.root.join("preferences-v1.json");
+        std::fs::write(&path, bytes).unwrap();
+        let s = bind(&dir.root);
+        let read = get(&s);
+
+        let saved = update(&s, patch_timeline(None, Some(TimestampSource::Commit), None));
+        assert_eq!(std::fs::read(&path).unwrap(), bytes, "must not overwrite duplicate keys: {}", String::from_utf8_lossy(bytes));
+        assert_eq!(saved.unwrap_err().code, ErrorCode::StorageFailed);
+        assert_eq!(read.preferences, Preferences::default());
+        assert!(read.warnings.iter().any(|warning| warning.code == "invalidPreferences"));
+        assert_eq!(get(&s), read);
+        assert_eq!(std::fs::read_dir(&dir.root).unwrap().count(), 1, "no quarantine or temp file");
+    }
+}
+
+#[test]
+fn malformed_external_replacement_is_not_overwritten() {
+    let dir = TestRepo::empty();
+    std::fs::create_dir_all(&dir.root).unwrap();
+    let path = dir.root.join("preferences-v1.json");
+    std::fs::write(&path, br#"{"version":1,"rows":{"showAuthor":false}}"#).unwrap();
+    let s = bind(&dir.root);
+    let loaded = get(&s);
+    assert!(!loaded.preferences.rows.show_author);
+
+    let malformed = b"{\"version\":1,";
+    let replacement = dir.root.join("replacement");
+    std::fs::write(&replacement, malformed).unwrap();
+    std::fs::rename(replacement, &path).unwrap();
+
+    let saved = update(&s, patch_timeline(Some(CommitOrder::Topo), None, None));
+    assert_eq!(std::fs::read(&path).unwrap(), malformed, "the malformed replacement must survive a save");
+    assert_eq!(saved.unwrap_err().code, ErrorCode::StorageFailed);
+    assert_eq!(get(&s), loaded, "a refused save keeps the loaded preferences and warnings");
+    assert_eq!(std::fs::read_dir(&dir.root).unwrap().count(), 1, "no quarantine or temp file");
+}
+
+#[test]
+fn save_requires_the_exact_loaded_bytes_or_continued_absence() {
+    let original = br#"{"version":1}"#.as_slice();
+    let reformatted = b"{ \"version\": 1 }\n".as_slice();
+    for (loaded, external) in [(None, Some(original)), (Some(original), Some(reformatted)), (Some(original), None)] {
+        let dir = TestRepo::empty();
+        std::fs::create_dir_all(&dir.root).unwrap();
+        let path = dir.root.join("preferences-v1.json");
+        if let Some(loaded) = loaded {
+            std::fs::write(&path, loaded).unwrap();
+        }
+        let s = bind(&dir.root);
+        let read = get(&s);
+        match external {
+            Some(bytes) => std::fs::write(&path, bytes).unwrap(),
+            None => std::fs::remove_file(&path).unwrap(),
+        }
+
+        let saved = update(&s, patch_timeline(Some(CommitOrder::Topo), None, None));
+        assert_eq!(saved.unwrap_err().code, ErrorCode::StorageFailed, "loaded={loaded:?}, external={external:?}");
+        match external {
+            Some(bytes) => assert_eq!(std::fs::read(&path).unwrap(), bytes),
+            None => assert!(!path.exists()),
+        }
+        assert_eq!(get(&s), read);
+    }
+}
+
+#[test]
+fn dangling_destination_is_not_treated_as_absent() {
+    let dir = TestRepo::empty();
+    let s = bind(&dir.root);
+    let loaded = get(&s);
+    let path = dir.root.join("preferences-v1.json");
+    let missing = dir.root.join("missing");
+    std::os::unix::fs::symlink(&missing, &path).unwrap();
+
+    let saved = update(&s, patch_timeline(Some(CommitOrder::Topo), None, None));
+    assert_eq!(saved.unwrap_err().code, ErrorCode::StorageFailed);
+    assert_eq!(std::fs::read_link(&path).unwrap(), missing);
+    assert_eq!(get(&s), loaded);
+    assert_eq!(std::fs::read_dir(&dir.root).unwrap().count(), 1, "no quarantine or temp file");
+}
+
+#[test]
 fn valid_native_document_can_still_be_updated() {
     let dir = TestRepo::empty().root.clone();
     std::fs::create_dir(&dir).unwrap();

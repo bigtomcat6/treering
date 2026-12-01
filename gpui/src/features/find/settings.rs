@@ -173,8 +173,7 @@ impl CoreSettings {
         builder
             .create(&dir)
             .map_err(|_| "find settings directory cannot be created".to_string())?;
-        // Binding may quarantine invalid native preferences, so it is a writer
-        // operation.
+        // Hold the writer lock before capturing the on-disk snapshot.
         let lock = acquire_lock(&dir)?;
         let service = Service::new(
             Runner::new(),
@@ -419,11 +418,11 @@ mod tests {
     fn a_contending_instance_cannot_open_or_quarantine_the_owners_store() {
         let dir = TempDir::new();
         let owner = CoreSettings::open(dir.0.clone()).expect("open owner");
-        // A bind without the lock can quarantine malformed native preferences,
-        // even without a save.
         let preferences = dir.0.join(PREFERENCES_FILE_NAME);
-        let invalid = b"invalid preferences from the locked instance";
-        fs::write(&preferences, invalid).expect("seed malformed preferences under the lock");
+        owner.update(patch_search(Some(true), None)).expect("owner can write");
+        let original = fs::read(&preferences).unwrap();
+        let invalid = b"invalid preferences from an external editor";
+        fs::write(&preferences, invalid).expect("replace preferences outside the writer lock");
         let files = || {
             fs::read_dir(&dir.0)
                 .unwrap()
@@ -435,10 +434,14 @@ mod tests {
         assert_eq!(files(), before, "the contender must not quarantine any file");
         assert_eq!(fs::read(&preferences).unwrap(), invalid);
         assert_eq!(blocked.err().as_deref(), Some(READ_ONLY));
-        assert!(
-            owner.update(patch_rows(None, None, None, Some(false), None)).is_ok(),
-            "the owner remains writable"
-        );
+        let update = patch_rows(None, None, None, Some(false), None);
+        assert!(owner.update(update.clone()).is_err(), "even the owner must preserve an external change");
+        assert_eq!(fs::read(&preferences).unwrap(), invalid);
+        assert!(owner.load().unwrap().preferences.rows.show_tags);
+        assert_eq!(files(), before);
+
+        fs::write(&preferences, original).unwrap();
+        owner.update(update).expect("owner can save once the exact snapshot is restored");
         drop(owner);
         let reopened = CoreSettings::open(dir.0.clone()).expect("lock released");
         assert!(!reopened.load().unwrap().preferences.rows.show_tags);
