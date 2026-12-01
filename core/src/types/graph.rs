@@ -1,4 +1,5 @@
 use super::*;
+use super::settings::TimestampSource;
 
 mod load_count {
     use super::*;
@@ -74,10 +75,7 @@ strict_scalar! {
 #[serde(rename_all = "camelCase")]
 enum GraphOrder "GraphOrder" { Date, AuthorDate, Topo }
 }
-strict_scalar! {
-#[serde(rename_all = "camelCase")]
-enum GraphDateType "GraphDateType" { Author, Commit }
-}
+
 strict_scalar! { enum ChangeFileStatus "ChangeFileStatus" { A, M, D, R, T, U } }
 strict_scalar! {
 enum UncommittedResetMode "UncommittedResetMode" {
@@ -143,7 +141,7 @@ struct GraphOptions "GraphOptions" {
     pub show_uncommitted: bool,
     pub show_untracked: bool,
     pub use_mailmap: bool,
-    pub date_type: GraphDateType,
+    pub timestamp_source: TimestampSource,
 }
 }
 

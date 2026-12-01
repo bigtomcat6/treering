@@ -31,11 +31,6 @@ impl Opened {
             request_id: "f".into(), repo_id: self.repo.repo_id.clone(), query_id: query_id.into(), details_id: details_id.into(), file_id: file_id.into(),
         })
     }
-    fn set_file_encoding(&self, value: &str) {
-        let mut changes = serde_json::Map::new();
-        changes.insert("fileEncoding".into(), serde_json::json!(value));
-        self.service.update_settings(UpdateSettingsRequest { request_id: "settings".into(), changes, ui_state: None }).unwrap();
-    }
 }
 fn open(t: &TestRepo) -> Opened {
     let home = TestRepo::empty();
@@ -259,7 +254,7 @@ fn compare_patch_too_large() {
 }
 
 #[test]
-fn latin1_committed_file_decoded_with_setting() {
+fn non_utf8_committed_file_is_unsupported_by_default() {
     let t = TestRepo::new(ObjectFormat::Sha1);
     t.write(b"base.txt", b"base\n");
     t.commit("A");
@@ -267,33 +262,31 @@ fn latin1_committed_file_decoded_with_setting() {
     let b = t.commit("B");
     let a = t.oid("HEAD~1");
     let o = open(&t);
-    o.set_file_encoding("latin1");
     let graph = o.load();
     let single = o.details(&graph.query_id, ChangeTarget::Commit { oid: b.clone() });
     let latin = find_file(&single.files, "latin.txt");
     let diff = o.diff(&graph.query_id, &single.details_id, &latin.file_id);
-    assert_eq!(diff.status, DiffStatus::Text);
-    assert!(diff.patch.as_deref().is_some_and(|p| p.contains("+café")), "{:?}", diff.patch);
+    assert_eq!(diff.status, DiffStatus::UnsupportedEncoding);
+    assert_eq!(diff.patch, None);
     let comparison = o.details(&graph.query_id, compare(&a, &b));
     let latin = find_file(&comparison.files, "latin.txt");
     let diff = o.diff(&graph.query_id, &comparison.details_id, &latin.file_id);
-    assert_eq!(diff.status, DiffStatus::Text);
-    assert!(diff.patch.as_deref().is_some_and(|p| p.contains("+café")), "{:?}", diff.patch);
+    assert_eq!(diff.status, DiffStatus::UnsupportedEncoding);
+    assert_eq!(diff.patch, None);
 }
 
 #[test]
 fn root_commit_tree_fallback_uses_compare_diff() {
     let t = TestRepo::new(ObjectFormat::Sha1);
-    t.write(b"root-latin.txt", b"caf\xe9\n");
+    t.write(b"root-utf8.txt", "café\n".as_bytes());
     let root = t.commit("root");
     let o = open(&t);
-    o.set_file_encoding("latin1");
     let graph = o.load();
     let details = o.details(&graph.query_id, ChangeTarget::Commit { oid: root });
-    let latin = find_file(&details.files, "root-latin.txt");
-    let diff = o.diff(&graph.query_id, &details.details_id, &latin.file_id);
+    let utf8 = find_file(&details.files, "root-utf8.txt");
+    let diff = o.diff(&graph.query_id, &details.details_id, &utf8.file_id);
     assert_eq!(diff.status, DiffStatus::Text);
-    let patch = diff.patch.expect("root latin patch");
-    assert!(patch.starts_with("diff --git a/root-latin.txt b/root-latin.txt\n"), "{patch}");
+    let patch = diff.patch.expect("root utf8 patch");
+    assert!(patch.starts_with("diff --git a/root-utf8.txt b/root-utf8.txt\n"), "{patch}");
     assert!(patch.contains("+café"), "{patch}");
 }

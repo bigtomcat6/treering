@@ -42,19 +42,6 @@ mod nullable_number {
     }
 }
 
-mod graph_colours {
-    use super::*;
-    pub fn serialize<S: Serializer>(v: &[String], s: S) -> Result<S::Ok, S::Error> {
-        if v.len() != 12 { return Err(serde::ser::Error::custom("graphColours requires 12 colours")); }
-        v.serialize(s)
-    }
-    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
-        let v = Vec::<String>::deserialize(d)?;
-        if v.len() != 12 { return Err(serde::de::Error::custom("graphColours requires 12 colours")); }
-        Ok(v)
-    }
-}
-
 mod warnings {
     use super::*;
     pub fn serialize<S: Serializer>(v: &[Warning], s: S) -> Result<S::Ok, S::Error> {
@@ -167,11 +154,7 @@ strict_scalar! {
 #[serde(rename_all = "camelCase")]
 enum GitState "GitState" { Ready, Missing, Unsupported, Error }
 }
-strict_scalar! {
-#[serde(rename_all = "camelCase")]
-enum GraphStyle "GraphStyle" { Rounded }
-}
-strict_scalar! { enum DateFormat "DateFormat" { #[serde(rename = "Date & Time")] DateAndTime } }
+
 
 pub fn validate_id(value: &str, max: usize) -> Result<(), ErrorCode> {
     if value.is_empty() || value.len() > max || !value.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
@@ -303,39 +286,13 @@ struct Warning "Warning" { pub code: String, pub message: String }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct Defaults {
-    #[serde(with = "safe_number")]
-    pub initial_load_commits: usize,
-    #[serde(with = "safe_number")]
-    pub load_more_commits: usize,
-    #[serde(with = "safe_number")]
-    pub max_commits: usize,
-    pub graph_style: GraphStyle,
-    #[serde(with = "graph_colours")]
-    pub graph_colours: Vec<String>, pub date_format: DateFormat,
-    pub fetch_avatars: bool, pub show_current_branch_by_default: bool,
-    pub show_remote_branches: bool, pub auto_center_commit_details_view: bool,
-}
-impl Default for Defaults {
-    fn default() -> Self {
-        Self { initial_load_commits: 300, load_more_commits: 100, max_commits: 2000,
-            graph_style: GraphStyle::Rounded,
-            graph_colours: ["#0085d9","#d9008f","#00d90a","#d98500","#a300d9","#ff0000","#00d9cc","#e138e8","#85d900","#dc5b23","#6f24d6","#ffcc00"].map(String::from).to_vec(),
-            date_format: DateFormat::DateAndTime, fetch_avatars: false,
-            show_current_branch_by_default: false, show_remote_branches: true,
-            auto_center_commit_details_view: true }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Bootstrap {
     pub git: GitState,
     #[serde(deserialize_with = "required_nullable")]
     pub git_version: Option<String>,
     #[serde(deserialize_with = "required_nullable")]
     pub display_git_path: Option<String>,
-    pub defaults: Defaults, pub active_repo: (),
+    pub active_repo: (),
     #[serde(with = "warnings")]
     pub diagnostics: Vec<Warning>,
 }

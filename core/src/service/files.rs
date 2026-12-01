@@ -14,7 +14,7 @@ const PATH_CAP:usize=4096;
 const DIRECTLY_RUNNABLE_EXTENSIONS:&[&str]=&["command","tool","terminal","fileloc","inetloc","webloc","app","workflow","action","jar","pkg","mpkg","prefpane","mobileconfig","shortcut"];
 
 fn side_missing()->AppError {error(ErrorCode::InvalidRequest,"所选一侧没有文件内容")}
-fn directly_runnable()->AppError {error(ErrorCode::InvalidFile,"这个文件可能会被系统直接运行，已拒绝打开。可在设置里指定打开文件的应用。")}
+fn directly_runnable()->AppError {error(ErrorCode::InvalidFile,"这个文件可能会被系统直接运行，已拒绝打开。")}
 fn dangerous_extension(path:&std::path::Path)->bool {
     let Some(extension)=path.extension() else {return false;};
     let extension=extension.to_string_lossy().to_ascii_lowercase();
@@ -112,7 +112,7 @@ impl Service {
             validate_id(&request.request_id,64).map_err(|code|error(code,"Invalid identifier"))?;
             let (git,repo,bound,epoch)={let s=self.lock()?;let git=Self::git(&s)?;let (repo,_target,bound,_options)=s.bound_file(&request.repo_id,&request.query_id,&request.details_id,&request.file_id)?;(git,repo,bound,s.epoch)};
             let budget=Budget::rpc();
-            let decoder=crate::encoding::TextDecoder::from_setting(self.settings_snapshot().str("fileEncoding"));
+            let decoder=crate::encoding::TextDecoder::from_setting("utf8");
             let mut invalid_metadata=false;
             let response:Result<FileContentResult,AppError>=(|| {
                 let (status,content,object_oid,display_path)=match &bound.change {
@@ -202,7 +202,7 @@ impl Service {
             validate_id(&request.request_id,64).map_err(|code|error(code,"Invalid identifier"))?;
             let (git,repo,bound,epoch)={let s=self.lock()?;let git=Self::git(&s)?;let (repo,_target,bound,_options)=s.bound_file(&request.repo_id,&request.query_id,&request.details_id,&request.file_id)?;(git,repo,bound,s.epoch)};
             let budget=Budget::rpc();
-            let decoder=crate::encoding::TextDecoder::from_setting(self.settings_snapshot().str("fileEncoding"));
+            let decoder=crate::encoding::TextDecoder::from_setting("utf8");
             let mut invalid_metadata=false;
             let response:Result<WorkingFileDiffResult,AppError>=(|| {
                 let (commit,path)=working_base(&bound.change)?;
@@ -278,9 +278,8 @@ impl Service {
             let path=response?;
             s.bound_file(&request.repo_id,&request.query_id,&request.details_id,&request.file_id)?;
             drop(s);
-            let app=self.settings_snapshot().str("integrations.openFileApp").to_owned();
-            if app.is_empty() {reject_default_app_execution(&path)?;}
-            opener.open_path(&path,if app.is_empty(){None}else{Some(app.as_str())})?;
+            reject_default_app_execution(&path)?;
+            opener.open_path(&path, None)?;
             Ok(OpenedResult {opened:true})
         })();
         attach(result,&request_id)

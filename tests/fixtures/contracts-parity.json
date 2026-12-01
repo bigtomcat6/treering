@@ -25,9 +25,9 @@
   "tagDetailsRequest": {"requestId":"tagDetails1","repoId":"repo_1","queryId":"query_2","refId":"ref_4"},
   "tagDetails": {"name":"v1","tagOid":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","commitOid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","tagger":"Tagger","taggerEmail":"tagger@example.invalid","taggerDate":1700000001,"message":"Release\n","signed":false,"signature":null,"warnings":[]},
   "loadGraphRequests": [
-    {"mode":"load","requestId":"g1","repoId":"repo_1","selection":{"kind":"all"},"options":{"order":"date","firstParent":false,"includeReflogs":false,"showRemoteBranches":true,"hiddenRemotes":[],"showRemoteHeads":true,"showTags":true,"showCommitsOnlyReferencedByTags":true,"showStashes":true,"showUncommitted":true,"showUntracked":true,"useMailmap":false,"dateType":"author"},"count":300},
-    {"mode":"load","requestId":"g2","repoId":"repo_1","selection":{"kind":"head"},"options":{"order":"authorDate","firstParent":true,"includeReflogs":true,"showRemoteBranches":false,"hiddenRemotes":["origin"],"showRemoteHeads":false,"showTags":false,"showCommitsOnlyReferencedByTags":false,"showStashes":false,"showUncommitted":false,"showUntracked":false,"useMailmap":true,"dateType":"commit"},"count":1},
-    {"mode":"load","requestId":"g3","repoId":"repo_1","selection":{"kind":"branches","refIds":["ref_7"],"names":["main"],"globs":["heads/feature/*"]},"options":{"order":"topo","firstParent":false,"includeReflogs":false,"showRemoteBranches":true,"hiddenRemotes":[],"showRemoteHeads":true,"showTags":true,"showCommitsOnlyReferencedByTags":true,"showStashes":true,"showUncommitted":true,"showUntracked":true,"useMailmap":false,"dateType":"author"},"count":100000},
+    {"mode":"load","requestId":"g1","repoId":"repo_1","selection":{"kind":"all"},"options":{"order":"date","firstParent":false,"includeReflogs":false,"showRemoteBranches":true,"hiddenRemotes":[],"showRemoteHeads":true,"showTags":true,"showCommitsOnlyReferencedByTags":true,"showStashes":true,"showUncommitted":true,"showUntracked":true,"useMailmap":false,"timestampSource":"author"},"count":300},
+    {"mode":"load","requestId":"g2","repoId":"repo_1","selection":{"kind":"head"},"options":{"order":"authorDate","firstParent":true,"includeReflogs":true,"showRemoteBranches":false,"hiddenRemotes":["origin"],"showRemoteHeads":false,"showTags":false,"showCommitsOnlyReferencedByTags":false,"showStashes":false,"showUncommitted":false,"showUntracked":false,"useMailmap":true,"timestampSource":"commit"},"count":1},
+    {"mode":"load","requestId":"g3","repoId":"repo_1","selection":{"kind":"branches","refIds":["ref_7"],"names":["main"],"globs":["heads/feature/*"]},"options":{"order":"topo","firstParent":false,"includeReflogs":false,"showRemoteBranches":true,"hiddenRemotes":[],"showRemoteHeads":true,"showTags":true,"showCommitsOnlyReferencedByTags":true,"showStashes":true,"showUncommitted":true,"showUntracked":true,"useMailmap":false,"timestampSource":"author"},"count":100000},
     {"mode":"more","requestId":"g4","repoId":"repo_1","queryId":"graph_9","count":100}
   ],
   "graphResult": {
@@ -106,17 +106,11 @@
   },
   "settingsRequests": {
     "get": {"requestId":"settings1"},
-    "update": {"requestId":"settings2","changes":{"date.format":"Relative","markdown":null},"uiState":null}
+    "update": {"requestId":"settings2","changes":{"timeline":{"commitOrder":"topo"},"search":{"caseSensitive":true}}}
   },
   "settingsResult": {
-    "values":{"date.format":"Relative","markdown":false},
-    "explicit":["date.format","markdown"],
-    "uiState":{"alwaysAcceptCheckoutCommit":false,"issueLinkingConfig":null,"pushTagSkipRemoteCheck":false,"findCaseSensitive":false,"findRegex":false,"findOpenCommitDetails":false},
+    "preferences":{"timeline":{"commitOrder":"topo","timestampSource":"author","dateDisplay":"utcDay"},"rows":{"showAuthor":true,"showDate":true,"showRemoteBranches":true,"showTags":true,"firstParentOnly":false},"search":{"findShortcut":"F","caseSensitive":true,"regex":false},"discovery":{"scanDepth":3}},
     "warnings":[]
-  },
-  "uiStates": {
-    "default": {"alwaysAcceptCheckoutCommit":false,"issueLinkingConfig":null,"pushTagSkipRemoteCheck":false,"findCaseSensitive":false,"findRegex":false,"findOpenCommitDetails":false},
-    "withIssue": {"alwaysAcceptCheckoutCommit":true,"issueLinkingConfig":{"issue":"#123","url":"https://example.invalid/issues/${issue}"},"pushTagSkipRemoteCheck":true,"findCaseSensitive":true,"findRegex":false,"findOpenCommitDetails":true}
   },
   "avatarsRequest": {"requestId":"avatars1","repoId":"repo_1","queryId":"graph_9","emails":["author@example.invalid"]},
   "avatarsResult": {"enabled":true,"avatars":[{"email":"author@example.invalid","dataUrl":"data:image/png;base64,iVBORw0KGgo="}],"pending":2},
@@ -145,12 +139,7 @@
     "get": {"requestId":"state1","repoId":"repo_1"},
     "update": {"requestId":"state2","repoId":"repo_1","state":{"name":null,"commitOrdering":"default","fileViewType":"default","hideRemotes":[],"includeCommitsMentionedByReflogs":"default","onlyFollowFirstParent":"default","onRepoLoadShowCheckedOutBranch":"default","onRepoLoadShowSpecificBranches":null,"showRemoteBranches":"default","showStashes":"default","showTags":"default","issueLinkingConfig":null,"pullRequestConfig":null,"view":{}}}
   },
-  "repoStateResult": {"state":{"name":null,"commitOrdering":"default","fileViewType":"default","hideRemotes":[],"includeCommitsMentionedByReflogs":"default","onlyFollowFirstParent":"default","onRepoLoadShowCheckedOutBranch":"default","onRepoLoadShowSpecificBranches":null,"showRemoteBranches":"default","showStashes":"default","showTags":"default","issueLinkingConfig":null,"pullRequestConfig":null,"view":{}},"lastImportAt":1700000000000,"pendingImport":{"exportedAt":1700000001000,"invalidField":"hideRemotes"},"warnings":[]},
-  "exportRepoConfig": {
-    "request": {"requestId":"export1","repoId":"repo_1"},
-    "result": {"path":"/tmp/fixture/.vscode/vscode-git-graph.json","pathEncoding":"utf8","exportedAt":1700000000000}
-  },
-  "applyRepoConfigImport": {"requestId":"import1","repoId":"repo_1","exportedAt":1700000001000,"apply":true},
+  "repoStateResult": {"state":{"name":null,"commitOrdering":"default","fileViewType":"default","hideRemotes":[],"includeCommitsMentionedByReflogs":"default","onlyFollowFirstParent":"default","onRepoLoadShowCheckedOutBranch":"default","onRepoLoadShowSpecificBranches":null,"showRemoteBranches":"default","showStashes":"default","showTags":"default","issueLinkingConfig":null,"pullRequestConfig":null,"view":{}},"warnings":[]},
   "openUrlRequest": {"requestId":"url1","url":"https://example.invalid/issues/1"},
   "openTerminalRequests": {
     "null": {"requestId":"terminal1","repoId":"repo_1","command":null},

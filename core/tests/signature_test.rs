@@ -84,12 +84,6 @@ fn bind_settings(f: &ActionFixture) {
     f.service.bind_data_dir(dir).unwrap();
 }
 
-fn signature_setting(f: &ActionFixture, enabled: bool) {
-    let mut changes = serde_json::Map::new();
-    changes.insert("repository.commits.showSignatureStatus".into(), serde_json::json!(enabled));
-    f.service.update_settings(UpdateSettingsRequest { request_id: "u".into(), changes, ui_state: None }).unwrap();
-}
-
 fn refresh_graph(f: &mut ActionFixture) {
     f.refresh();
     f.refresh_graph();
@@ -158,7 +152,6 @@ fn signed_commit_good() {
     t.write(b"a", b"two\n");
     let oid = signed_commit(&t, "signed");
     bind_settings(&f);
-    signature_setting(&f, true);
     refresh_graph(&mut f);
 
     let details = commit_details(&f, &oid).unwrap();
@@ -181,7 +174,6 @@ fn global_allowed_signers_used() {
     t.write(b"a", b"two\n");
     let oid = signed_commit(&t, "signed");
     bind_settings(&f);
-    signature_setting(&f, true);
     refresh_graph(&mut f);
 
     assert_ne!(t.try_git(&["config", "--local", "--get", "gpg.ssh.allowedSignersFile"]).0, 0, "the allowed list must exist only in the global fixture");
@@ -230,8 +222,7 @@ fn included_local_signers_override_global() {
         }
 
         bind_settings(&f);
-        signature_setting(&f, true);
-        refresh_graph(&mut f);
+            refresh_graph(&mut f);
 
         let details = commit_details(&f, &oid).unwrap();
         let commit_signature = details.commit.expect("commit info").signature.expect("commit signature");
@@ -256,7 +247,6 @@ fn signer_not_allowed_is_u() {
     t.write(b"a", b"two\n");
     let oid = signed_commit(&t, "signed by mallory");
     bind_settings(&f);
-    signature_setting(&f, true);
     refresh_graph(&mut f);
 
     let details = commit_details(&f, &oid).unwrap();
@@ -275,7 +265,6 @@ fn no_allowed_signers_is_null() {
     t.write(b"a", b"two\n");
     let oid = signed_commit(&t, "signed without a principal list");
     bind_settings(&f);
-    signature_setting(&f, true);
     refresh_graph(&mut f);
 
     assert_ne!(t.try_git(&["config", "--local", "--get", "gpg.ssh.allowedSignersFile"]).0, 0);
@@ -291,7 +280,6 @@ fn unsigned_commit_null() {
     let oid = t.commit("unsigned");
     let mut f = ActionFixture::open(&t);
     bind_settings(&f);
-    signature_setting(&f, true);
 
     f.refresh_graph();
     let details = commit_details(&f, &oid).unwrap();
@@ -310,33 +298,6 @@ fn unsigned_commit_null() {
 }
 
 #[test]
-fn setting_off_runs_no_program() {
-    let t = TestRepo::new(ObjectFormat::Sha1);
-    t.write(b"a", b"one\n");
-    t.commit("base");
-    let mut f = ActionFixture::open(&t);
-    let keys = Keys::new();
-    let allowed = keys.dir.root.join("allowed-alice");
-    write_allowed(&allowed, "alice@example.invalid", &keys.alice);
-    use_key(&t, &keys.alice);
-    t.git(&["config", "gpg.ssh.allowedSignersFile", allowed.to_str().unwrap()]);
-    t.write(b"a", b"two\n");
-    let oid = signed_commit(&t, "signed");
-    bind_settings(&f);
-    signature_setting(&f, false);
-    refresh_graph(&mut f);
-
-    let sentinel = t.configure_hostile_helpers();
-    let script = t.root.join("hostile-helper.sh");
-    t.git(&["config", "gpg.ssh.program", script.to_str().unwrap()]);
-    assert_eq!(t.git(&["config", "--get", "log.showSignature"]), "true");
-
-    let details = commit_details(&f, &oid).unwrap();
-    assert!(details.commit.expect("commit info").signature.is_none());
-    assert!(!sentinel.exists(), "signature display disabled must not run a signing program");
-}
-
-#[test]
 fn ssh_signed_tag_good() {
     let t = TestRepo::new(ObjectFormat::Sha1);
     t.write(b"a", b"one\n");
@@ -351,7 +312,6 @@ fn ssh_signed_tag_good() {
     let mut f = f;
     f.refresh();
     bind_settings(&f);
-    signature_setting(&f, false);
 
     let tag = tag_details(&f, "v1").unwrap();
     assert!(tag.signed, "the tag signature block must be detected");
@@ -382,11 +342,9 @@ fn ssh_signed_tag_unknown_signer_is_u() {
     assert!(text.contains("No principal matched."), "{text}");
 
     bind_settings(&f);
-    signature_setting(&f, true);
     let signature = tag_details(&f, "v1").unwrap().signature.expect("tag signature");
     assert_signature(&signature, SignatureStatus::U, "", &fingerprint(&keys.mallory.public));
 
-    signature_setting(&f, false);
     let disabled = tag_details(&f, "v1").unwrap().signature.expect("tag signature");
     assert_signature(&disabled, SignatureStatus::U, "", &fingerprint(&keys.mallory.public));
 }
@@ -438,7 +396,6 @@ fn local_program_overrides_ignored() {
     let oid = signed_commit(&t, "signed");
     t.git(&["tag", "-s", "v1", "-m", "signed tag"]);
     bind_settings(&f);
-    signature_setting(&f, true);
     refresh_graph(&mut f);
 
     let sentinel = t.configure_hostile_helpers();
@@ -472,7 +429,6 @@ fn missing_signing_program_does_not_fail_details() {
     let mut f = ActionFixture::open(&t);
     append_global(&f, "[gpg]\n\tprogram = /nonexistent/gpg\n");
     bind_settings(&f);
-    signature_setting(&f, true);
     f.refresh_graph();
 
     let details = commit_details(&f, &commit).unwrap();

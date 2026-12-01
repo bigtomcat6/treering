@@ -233,51 +233,12 @@ struct UpdateRepoStateRequest "UpdateRepoStateRequest" {
 }
 }
 
-validated_object!(PendingImport,PendingImportWire,"PendingImport",{
-    #[serde(with="safe_number")] pub exported_at:u64,
-    #[serde(deserialize_with="required_nullable")] pub invalid_field:Option<String>,
-});
-impl PendingImport {
-    fn validate(&self) -> Result<(), &'static str> { Ok(()) }
-}
-
 validated_object!(RepoStateResult,RepoStateResultWire,"RepoStateResult",{
     pub state:RepoState,
-    #[serde(with="safe_number")] pub last_import_at:u64,
-    #[serde(deserialize_with="required_nullable")] pub pending_import:Option<PendingImport>,
     #[serde(with="warnings")] pub warnings:Vec<Warning>,
 });
 impl RepoStateResult {
     fn validate(&self) -> Result<(), &'static str> { Ok(()) }
-}
-
-strict_request! {
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct ExportRepoConfigRequest "ExportRepoConfigRequest" {
-    #[serde(with = "request_id")] pub request_id: String,
-    pub repo_id: String,
-}
-}
-
-validated_object!(ExportRepoConfigResult,ExportRepoConfigResultWire,"ExportRepoConfigResult",{
-    pub path:String, pub path_encoding:PathEncoding,
-    #[serde(with="safe_number")] pub exported_at:u64,
-});
-impl ExportRepoConfigResult {
-    fn validate(&self) -> Result<(), &'static str> {
-        if self.path.is_empty() || self.path.len() > 4096 { return Err("path"); }
-        Ok(())
-    }
-}
-
-strict_request! {
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct ApplyRepoConfigImportRequest "ApplyRepoConfigImportRequest" {
-    #[serde(with = "request_id")] pub request_id: String,
-    pub repo_id: String,
-    #[serde(with = "safe_number")] pub exported_at: u64,
-    pub apply: bool,
-}
 }
 
 mod url_text {

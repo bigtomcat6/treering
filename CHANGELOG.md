@@ -4,6 +4,19 @@ All notable changes to TreeRing are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- Replaced the derived Git Graph settings inventory with four typed native
+  preference groups (`timeline`, `rows`, `search`, `discovery`) stored in
+  `preferences-v1.json`. The legacy `settings.json` is never read or rewritten.
+- Removed the legacy `.vscode` repository configuration-file reader and its
+  import/export DTOs; native repository states and real Git configuration
+  behavior remain.
+- Renamed the graph request timestamp field to `timestampSource` and moved
+  graph-option composition out of the pure layout crate.
+
 ## [0.1.0] - 2026-12-01
 
 ### Added

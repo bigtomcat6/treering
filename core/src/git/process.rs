@@ -473,10 +473,6 @@ mod tests {
         t.write(b"b",b"two\n");t.commit("two");
         t.git(&["tag","fixture-tag"]);
         t.write(b"c",b"stash\n");t.git(&["stash","push","-m","fixture-stash"]);
-        // A pending import is present but must never be read or trusted here.
-        t.write(b".vscode/vscode-git-graph.json",b"{\n    \"exportedAt\": 100\n}\n");
-        let pending=t.root.join(".vscode/vscode-git-graph.json");
-        let pending_before=std::fs::read(&pending).unwrap();
         let sentinel=t.configure_hostile_helpers();
         let r=Runner::new();
         let service=Service::new(r.clone(),DiscoveryEnv {path:std::env::var_os("PATH"),excluded:vec![]});
@@ -508,8 +504,7 @@ mod tests {
         assert_eq!(read(Some(vec![RepoKey::new("00").unwrap()])).unwrap_err().code,ErrorCode::InvalidRequest);
         assert_eq!(r.state.started.load(Ordering::SeqCst),before,"name reads must not attempt a Git spawn");
         assert!(!sentinel.exists(),"hostile repository helper ran during a name read");
-        assert_eq!(std::fs::read(&pending).unwrap(),pending_before,"a pending import file must stay untouched");
-        assert_eq!(std::fs::read(data.root.join("repo-states.json")).unwrap(),states_before,"a name read must not rewrite the store or move lastImportAt");
+        assert_eq!(std::fs::read(data.root.join("repo-states.json")).unwrap(),states_before,"a name read must not rewrite the store");
         assert_eq!(RepoSnapshot::capture(&t),snapshot,"HEAD/index/refs/config/worktree metadata must stay unchanged");
         clean(&r);
     }

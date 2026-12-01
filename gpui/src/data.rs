@@ -12,7 +12,7 @@ use treering_core::git::{
     Budget, DiscoveryEnv, NativeRef, RootSelection, Runner, discover_git, discover_repo, graph_roots,
     read_graph_log, read_graph_refs,
 };
-use treering_core::types::{GraphDateType, GraphOptions, GraphOrder};
+use treering_core::types::{GraphOptions, Preferences};
 use treering_graph::{GraphLayout, LayoutCommit, build_graph_layout};
 
 pub const DEFAULT_COMMIT_LIMIT: usize = 100_000;
@@ -37,24 +37,10 @@ impl Default for GraphQuery {
     }
 }
 
-/// The default graph request, matching the #29 read: date order, all refs, no
-/// first-parent restriction and author dates.
+/// The default graph request: date order, all refs, no first-parent
+/// restriction and author timestamps.
 pub fn default_graph_options() -> GraphOptions {
-    GraphOptions {
-        order: GraphOrder::Date,
-        first_parent: false,
-        include_reflogs: false,
-        show_remote_branches: true,
-        hidden_remotes: Vec::new(),
-        show_remote_heads: true,
-        show_tags: true,
-        show_commits_only_referenced_by_tags: true,
-        show_stashes: true,
-        show_uncommitted: false,
-        show_untracked: false,
-        use_mailmap: false,
-        date_type: GraphDateType::Author,
-    }
+    treering_core::settings::graph_options(&Preferences::default(), None, None)
 }
 
 #[derive(Clone, Debug)]
@@ -254,6 +240,11 @@ fn read_repo_query(
         more_commits_available: page.more,
         refs: refs.snapshot.refs,
     })
+}
+
+pub fn format_date_only(seconds: i64) -> String {
+    let text = format_date(seconds);
+    text.get(..10).unwrap_or(&text).to_string()
 }
 
 pub fn format_date(seconds: i64) -> String {

@@ -17,8 +17,10 @@ platform release acceptance are not part of this repository yet.
   persisted display options in an isolated store.
 - **Project sidebar** — project folders, repository discovery, repository names,
   scans, drag admission and isolated project stores.
-- **Settings** — the historical settings model and repository configuration-file
-  compatibility are retained, including the legacy read format.
+- **Preferences** — four typed TreeRing-native groups (`timeline`, `rows`,
+  `search`, `discovery`) in `preferences-v1.json`. The historical Git Graph
+  settings inventory, legacy `.vscode` repository file read/import/export and
+  their DTOs are intentionally not implemented.
 - **Local actions** — context menus, confirmation, single-flight execution,
   cancellation, progress and trusted results for local Git write operations.
 - **Security boundaries** — strict read-only discovery paths, process-group
@@ -31,9 +33,9 @@ One root Cargo workspace owns all crates and one `Cargo.lock`:
 
 | Path | Package | Role |
 | --- | --- | --- |
-| `core/` | `treering-core` | Git discovery, reads, writes, settings and services; also builds the `treering-askpass` helper |
+| `core/` | `treering-core` | Git discovery, reads, writes, preferences and services; also builds the `treering-askpass` helper |
 | `gpui/` | `treering` | GPUI desktop binary and library |
-| `gpui/layout/` | `treering-graph` | Pure graph layout, rows, options and virtual-row geometry |
+| `gpui/layout/` | `treering-graph` | Pure graph layout, rows and virtual-row geometry |
 
 There are no nested workspaces or nested lockfiles.
 
@@ -80,7 +82,7 @@ cargo run -p treering --locked -- /path/to/repository
 - Display name and window title: **TreeRing**
 - Bundle identifier: `io.github.bigtomcat6.treering`
 - Application data: `io.github.bigtomcat6.treering`
-- Find settings: `io.github.bigtomcat6.treering-find`
+- Find preferences: `io.github.bigtomcat6.treering-find`
 - Environment variables owned by TreeRing use the `TREERING_` prefix.
 
 TreeRing does not migrate or probe data from an older product namespace. A

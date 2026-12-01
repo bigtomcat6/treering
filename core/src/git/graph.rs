@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::ffi::OsString;
-use crate::types::{AppError,ErrorCode,GraphDateType,GraphOptions,GraphOrder,ObjectFormat,RefType,Warning,validate_oid};
+use crate::types::{AppError,ErrorCode,TimestampSource,GraphOptions,GraphOrder,ObjectFormat,RefType,Warning,validate_oid};
 use super::{Runner,GitExec,Repo,Budget,RefSnapshot,HistoryPage,read_refs,parse_log,WorktreeGuard};
 use super::history::{check_objects,failed,run};
 
@@ -164,7 +164,7 @@ pub fn read_graph_log(r:&Runner,g:&GitExec,repo:&Repo,roots:&[String],globs:&[St
     values.push("--no-patch");
     let name=if options.use_mailmap {"%aN"}else{"%an"};
     let email=if options.use_mailmap {"%aE"}else{"%ae"};
-    let date=match options.date_type {GraphDateType::Author=>"%at",GraphDateType::Commit=>"%ct"};
+    let date=match options.timestamp_source {TimestampSource::Author=>"%at",TimestampSource::Commit=>"%ct"};
     let format=format!("--format=%H%x00%P%x00{name}%x00{email}%x00{date}%x00%s");
     values.push(&format);
     let o=run(r,g,repo,&args(&values),&stdin_oids(&ids),GRAPH_LOG_CAP,GRAPH_LOG_SECONDS,b)?;
@@ -205,7 +205,7 @@ mod tests {
     use super::*;
     use super::super::NativeRef;
     use super::super::test_common as common;
-    use crate::types::{GraphDateType,GraphOptions,GraphOrder,HeadKind,HeadState,ObjectFormat,RefType};
+    use crate::types::{TimestampSource,GraphOptions,GraphOrder,HeadKind,HeadState,ObjectFormat,RefType};
     use common::TestRepo;
 
     fn options()->GraphOptions {
@@ -213,7 +213,7 @@ mod tests {
             order:GraphOrder::Date, first_parent:false, include_reflogs:false, show_remote_branches:true,
             hidden_remotes:Vec::new(), show_remote_heads:true, show_tags:true,
             show_commits_only_referenced_by_tags:true, show_stashes:true, show_uncommitted:true,
-            show_untracked:true, use_mailmap:false, date_type:GraphDateType::Author,
+            show_untracked:true, use_mailmap:false, timestamp_source:TimestampSource::Author,
         }
     }
     fn context(t:&TestRepo)->(Runner,GitExec,Repo) {
@@ -363,7 +363,7 @@ mod tests {
         let mut o=options();o.order=GraphOrder::Topo;
         let topo=read_graph_log(&r,&g,&repo,&roots,&[],false,&o,10,&Budget::rpc()).unwrap();
         assert!(pos(&topo,&x)<pos(&topo,&root));assert!(pos(&topo,&m)<pos(&topo,&root));
-        let mut o=options();o.date_type=GraphDateType::Commit;
+        let mut o=options();o.timestamp_source=TimestampSource::Commit;
         let commit_date=read_graph_log(&r,&g,&repo,&roots,&[],false,&o,10,&Budget::rpc()).unwrap();
         assert_eq!(commit_date.commits.iter().find(|c|c.hash==x).unwrap().date,300);
         let author_date=read_graph_log(&r,&g,&repo,&roots,&[],false,&options(),10,&Budget::rpc()).unwrap();

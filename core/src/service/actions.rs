@@ -208,7 +208,7 @@ impl Service {
     ) -> Result<ActionResult, AppError> {
         let request_id = req.request_id.clone();
         let result = (|| {
-            let write = WriteSettings::from_settings(&self.settings_snapshot());
+            let write = WriteSettings::default();
             // Check the environment before taking the slot: a missing environment
             // must not look like a busy or stuck action.
             let env = self.current_user_env()?;
@@ -265,9 +265,8 @@ impl Service {
         };
         let config = state.pull_request_config
             .ok_or_else(|| error(ErrorCode::NotConfigured, "未配置 PR 提供方"))?;
-        let custom = crate::integrations::pull_request::custom_providers(&self.settings_snapshot());
         let opener = self.opener.lock().unwrap_or_else(|p| p.into_inner()).clone();
-        Ok(ActionExtras { opener, pull_request: Some(PrContext { config, custom }) })
+        Ok(ActionExtras { opener, pull_request: Some(PrContext { config, custom: Vec::new() }) })
     }
 
     fn action_work(&self, env: &crate::exec::UserEnv, network_env: &crate::exec::UserEnv, repo: Repo, cancel: &crate::exec::CancelToken, epoch: u64, deadline: Instant, action: &ResolvedAction, write: WriteSettings, extras: &ActionExtras, preview: Option<&ConfirmedPreview>) -> Result<ActionResult, AppError> {

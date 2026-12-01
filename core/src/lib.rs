@@ -19,7 +19,6 @@ pub mod projects;
 pub mod project_tree;
 pub(crate) mod review;
 pub(crate) mod repo_state;
-pub(crate) mod repo_config_file;
 pub(crate) mod remote_config;
 // Let unit tests reuse the same guarded fixtures as integration tests.
 #[cfg(test)]

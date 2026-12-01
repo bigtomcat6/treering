@@ -1,13 +1,11 @@
 # Git Graph parity contract
 
-TreeRing tracks the user-visible context-menu actions and settings of the
-Git Graph extension (behaviour baseline v1.30.0, including the
-v1.31.0-beta.3 changes). Only user-visible behaviour is aligned: Git Graph
-releases after v1.4.6 are not MIT-licensed, and no code or text from them is
-included. The parts derived from the MIT-licensed v1.4.6 are listed in
-`NOTICE`. The tests in `core/src/settings.rs` enforce both
-tables below: every listed action and setting key must exist, and no unlisted
-one may be added.
+TreeRing tracks the user-visible context-menu actions of the Git Graph
+extension (behaviour baseline v1.30.0, including the v1.31.0-beta.3 changes).
+Only user-visible behaviour is aligned: Git Graph releases after v1.4.6 are not
+MIT-licensed, and no code or text from them is included. The parts derived from
+the MIT-licensed v1.4.6 are listed in `NOTICE`. The action table below records
+the user-visible inventory this product tracks.
 
 ## 1. Context menu actions (58)
 
@@ -104,96 +102,30 @@ one may be added.
 | `menu:uncommittedChanges.clean` |
 | `menu:uncommittedChanges.openSourceControlView` |
 
-## 2. Settings
+## 2. TreeRing-native preferences
 
-### 2.1 Implemented settings (76)
+TreeRing does not mirror Git Graph's settings inventory, file format or
+repository-file import channel. The upstream settings table, the legacy
+`.vscode` repository configuration-file read/export/import path and the derived
+settings DTOs are intentionally removed; no compatibility reader is retained.
+The native preferences document is `preferences-v1.json` in the existing
+TreeRing application-data directory (and separately in the find directory), and
+it contains only the preferences the GPUI application actually uses:
 
-| Setting |
-| --- |
-| `set:commitDetailsView.autoCenter` |
-| `set:commitDetailsView.fileView.fileTree.compactFolders` |
-| `set:commitDetailsView.fileView.type` |
-| `set:commitDetailsView.location` |
-| `set:contextMenuActionsVisibility` |
-| `set:customBranchGlobPatterns` |
-| `set:customEmojiShortcodeMappings` |
-| `set:customPullRequestProviders` |
-| `set:date.format` |
-| `set:date.type` |
-| `set:defaultColumnVisibility` |
-| `set:dialog.addTag.pushToRemote` |
-| `set:dialog.addTag.type` |
-| `set:dialog.applyStash.reinstateIndex` |
-| `set:dialog.cherryPick.noCommit` |
-| `set:dialog.cherryPick.recordOrigin` |
-| `set:dialog.createBranch.checkOut` |
-| `set:dialog.deleteBranch.forceDelete` |
-| `set:dialog.fetchIntoLocalBranch.forceFetch` |
-| `set:dialog.fetchRemote.prune` |
-| `set:dialog.fetchRemote.pruneTags` |
-| `set:dialog.general.referenceInputSpaceSubstitution` |
-| `set:dialog.merge.noCommit` |
-| `set:dialog.merge.noFastForward` |
-| `set:dialog.merge.squashCommits` |
-| `set:dialog.merge.squashMessageFormat` |
-| `set:dialog.popStash.reinstateIndex` |
-| `set:dialog.pullBranch.noFastForward` |
-| `set:dialog.pullBranch.squashCommits` |
-| `set:dialog.pullBranch.squashMessageFormat` |
-| `set:dialog.rebase.ignoreDate` |
-| `set:dialog.rebase.launchInteractiveRebase` |
-| `set:dialog.resetCurrentBranchToCommit.mode` |
-| `set:dialog.resetUncommittedChanges.mode` |
-| `set:dialog.stashUncommittedChanges.includeUntracked` |
-| `set:enhancedAccessibility` |
-| `set:fileEncoding` |
-| `set:graph.colours` |
-| `set:graph.style` |
-| `set:graph.uncommittedChanges` |
-| `set:keyboardShortcut.find` |
-| `set:keyboardShortcut.refresh` |
-| `set:keyboardShortcut.scrollToHead` |
-| `set:keyboardShortcut.scrollToStash` |
-| `set:markdown` |
-| `set:referenceLabels.alignment` |
-| `set:referenceLabels.combineLocalAndRemoteBranchLabels` |
-| `set:repository.commits.fetchAvatars` |
-| `set:repository.commits.initialLoad` |
-| `set:repository.commits.loadMore` |
-| `set:repository.commits.loadMoreAutomatically` |
-| `set:repository.commits.mute.commitsThatAreNotAncestorsOfHead` |
-| `set:repository.commits.mute.mergeCommits` |
-| `set:repository.commits.order` |
-| `set:repository.commits.showSignatureStatus` |
-| `set:repository.fetchAndPrune` |
-| `set:repository.fetchAndPruneTags` |
-| `set:repository.includeCommitsMentionedByReflogs` |
-| `set:repository.onLoad.scrollToHead` |
-| `set:repository.onLoad.showCheckedOutBranch` |
-| `set:repository.onLoad.showSpecificBranches` |
-| `set:repository.onlyFollowFirstParent` |
-| `set:repository.showCommitsOnlyReferencedByTags` |
-| `set:repository.showRemoteBranches` |
-| `set:repository.showRemoteHeads` |
-| `set:repository.showStashes` |
-| `set:repository.showTags` |
-| `set:repository.showUncommittedChanges` |
-| `set:repository.showUntrackedFiles` |
-| `set:repository.sign.commits` |
-| `set:repository.sign.tags` |
-| `set:repository.useMailmap` |
-| `set:repositoryDropdownOrder` |
-| `set:integrations.terminalApp` |
-| `set:integrations.openFileApp` |
-| `set:git.extraPath` |
+| Group | Fields |
+| --- | --- |
+| `timeline` | `commitOrder` (`date`, `authorDate`, `topo`), `timestampSource` (`author`, `commit`), `dateDisplay` (`utcDay`, `utcTimestamp`, `relative`) |
+| `rows` | `showAuthor`, `showDate`, `showRemoteBranches`, `showTags`, `firstParentOnly` |
+| `search` | `findShortcut`, `caseSensitive`, `regex` |
+| `discovery` | `scanDepth` |
 
-### 2.2 Desktop discovery setting (1)
+The defaults are date order, author timestamps, the UTC calendar day as the
+visible date, the `F` find shortcut and a scan depth of 3. The full timestamp
+remains selectable. Signing and squash-message behavior are operation defaults,
+not stored preferences. Graph lane colours are chosen by the GPUI painter for
+both nodes and lines and are not a preference.
 
-| Setting |
-| --- |
-| `set:maxDepthOfRepoSearch` |
-
-### 2.3 Deprecated upstream settings
-
-The 29 settings deprecated upstream are not migrated. Unknown keys in the
-settings file are ignored with a warning.
+The legacy `settings.json` is never opened, quarantined, migrated or rewritten
+by TreeRing. Native repository states and real Git configuration behavior are
+unchanged; the removed import channel's obsolete `lastImportAt` field is ignored
+when reading native state.

@@ -2,7 +2,7 @@
 
 use std::{ffi::OsString, sync::Arc, time::{Duration, Instant}};
 
-use crate::{exec::{CancelToken, OpOutput, OpPolicy, UserEnv}, git::{GitExec, Repo, Runner}, opener::Opener, settings::Settings, types::*};
+use crate::{exec::{CancelToken, OpOutput, OpPolicy, UserEnv}, git::{GitExec, Repo, Runner}, opener::Opener, types::*};
 use crate::exec::OpRunner;
 
 mod branch;
@@ -28,22 +28,9 @@ pub struct WriteSettings {
     pub pull_squash_format: SquashFormat,
 }
 
-impl WriteSettings {
-    /// Reads the four write-action settings. Any other value is impossible here
-    /// because the settings layer validates the enumerations on the way in.
-    pub fn from_settings(s: &Settings) -> Self {
-        let squash = |key: &str| if s.str(key) == "Git SQUASH_MSG" { SquashFormat::GitSquashMsg } else { SquashFormat::Default };
-        Self {
-            sign_commits: s.bool("repository.sign.commits"),
-            sign_tags: s.bool("repository.sign.tags"),
-            merge_squash_format: squash("dialog.merge.squashMessageFormat"),
-            pull_squash_format: squash("dialog.pullBranch.squashMessageFormat"),
-        }
-    }
-}
-
-/// The commit-producing steps sign with `-S` only when the setting is on. When
-/// it is off Git's own `commit.gpgSign` keeps working because no flag is added.
+/// The commit-producing steps sign with `-S` only when the operation default is
+/// on. When it is off Git's own `commit.gpgSign` keeps working because no flag
+/// is added.
 pub(crate) fn sign_flag(write: &WriteSettings, kind: StepKind) -> Option<&'static str> {
     if write.sign_commits && matches!(kind, StepKind::Merge | StepKind::CommitSquash | StepKind::CherryPick | StepKind::Revert | StepKind::Rebase | StepKind::DropCommit | StepKind::Pull) {
         Some("-S")
@@ -361,32 +348,5 @@ mod tests {
         ] {
             assert_eq!(sign_flag(&unsigned, kind), None, "{kind:?}");
         }
-    }
-
-    #[test]
-    fn from_settings_mapping() {
-        let defaults = WriteSettings::from_settings(&crate::settings::Settings::defaults());
-        assert!(!defaults.sign_commits);
-        assert!(!defaults.sign_tags);
-        assert_eq!(defaults.merge_squash_format, SquashFormat::Default);
-        assert_eq!(defaults.pull_squash_format, SquashFormat::Default);
-
-        let repo = TestRepo::empty();
-        let mut state = crate::settings::SettingsState::open(&repo.root).unwrap();
-        let changes = [
-            ("repository.sign.commits", serde_json::json!(true)),
-            ("repository.sign.tags", serde_json::json!(true)),
-            ("dialog.merge.squashMessageFormat", serde_json::json!("Git SQUASH_MSG")),
-            ("dialog.pullBranch.squashMessageFormat", serde_json::json!("Git SQUASH_MSG")),
-        ]
-        .into_iter()
-        .map(|(key, value)| (key.to_owned(), value))
-        .collect();
-        state.apply(&changes, None).unwrap();
-        let write = WriteSettings::from_settings(&state.effective());
-        assert!(write.sign_commits);
-        assert!(write.sign_tags);
-        assert_eq!(write.merge_squash_format, SquashFormat::GitSquashMsg);
-        assert_eq!(write.pull_squash_format, SquashFormat::GitSquashMsg);
     }
 }

@@ -517,10 +517,10 @@ fn exact_enum_values_sp2() {
         assert!(serde_json::from_value::<GraphOrder>(json!(bad)).is_err(), "accepted {bad}");
     }
     for value in ["author", "commit"] {
-        roundtrip::<GraphDateType>(&json!(value));
+        roundtrip::<TimestampSource>(&json!(value));
     }
     for bad in ["Author", "Commit", "authordate"] {
-        assert!(serde_json::from_value::<GraphDateType>(json!(bad)).is_err(), "accepted {bad}");
+        assert!(serde_json::from_value::<TimestampSource>(json!(bad)).is_err(), "accepted {bad}");
     }
     for value in ["A", "M", "D", "R", "T", "U"] {
         roundtrip::<ChangeFileStatus>(&json!(value));
@@ -765,10 +765,6 @@ fn sp4_samples_roundtrip() {
     roundtrip::<GetSettingsRequest>(&f["settingsRequests"]["get"]);
     roundtrip::<UpdateSettingsRequest>(&f["settingsRequests"]["update"]);
     roundtrip::<SettingsResult>(&f["settingsResult"]);
-    for name in ["default", "withIssue"] {
-        roundtrip::<UiState>(&f["uiStates"][name]);
-    }
-    assert_eq!(serde_json::to_value(UiState::default()).unwrap(), f["uiStates"]["default"]);
     roundtrip::<AvatarsRequest>(&f["avatarsRequest"]);
     roundtrip::<AvatarsResult>(&f["avatarsResult"]);
     roundtrip::<ClearAvatarCacheRequest>(&f["clearAvatarCache"]["request"]);
@@ -797,38 +793,6 @@ fn sp4_limits_rejected() {
     assert!(serde_json::from_value::<AvatarsRequest>(request.clone()).is_err(), "accepted email with newline");
     request["emails"] = json!([""]);
     assert!(serde_json::from_value::<AvatarsRequest>(request.clone()).is_err(), "accepted empty email");
-
-    let mut update = f["settingsRequests"]["update"].clone();
-    update["changes"] = json!((0..77).map(|n| (format!("k{n}"), json!(true))).collect::<serde_json::Map<String, Value>>());
-    roundtrip::<UpdateSettingsRequest>(&update);
-    update["changes"] = json!((0..78).map(|n| (format!("k{n}"), json!(true))).collect::<serde_json::Map<String, Value>>());
-    assert!(serde_json::from_value::<UpdateSettingsRequest>(update).is_err(), "accepted 78 changes");
-
-    for (good, bad) in [(1024usize, 1025usize)] {
-        let mut state = f["uiStates"]["withIssue"].clone();
-        state["issueLinkingConfig"]["issue"] = json!("x".repeat(good));
-        roundtrip::<UiState>(&state);
-        state["issueLinkingConfig"]["issue"] = json!("x".repeat(bad));
-        assert!(serde_json::from_value::<UiState>(state).is_err(), "accepted {bad}-byte issue");
-    }
-    for (good, bad) in [(2048usize, 2049usize)] {
-        let mut state = f["uiStates"]["withIssue"].clone();
-        state["issueLinkingConfig"]["url"] = json!("x".repeat(good));
-        roundtrip::<UiState>(&state);
-        state["issueLinkingConfig"]["url"] = json!("x".repeat(bad));
-        assert!(serde_json::from_value::<UiState>(state).is_err(), "accepted {bad}-byte url");
-    }
-    let mut state = f["uiStates"]["withIssue"].clone();
-    state["issueLinkingConfig"]["url"] = json!("https://example.invalid/\u{7}");
-    assert!(serde_json::from_value::<UiState>(state).is_err(), "accepted url with ASCII control");
-    for key in ["issue", "url"] {
-        let mut state = f["uiStates"]["withIssue"].clone();
-        state["issueLinkingConfig"][key] = json!("");
-        assert!(serde_json::from_value::<UiState>(state).is_err(), "accepted empty {key}");
-        let mut state = f["uiStates"]["withIssue"].clone();
-        state["issueLinkingConfig"][key] = json!("a\u{0}b");
-        assert!(serde_json::from_value::<UiState>(state).is_err(), "accepted {key} with NUL");
-    }
 
     for (good, bad) in [(1_048_576usize, 1_048_577usize)] {
         let mut result = f["avatarsResult"].clone();
@@ -864,21 +828,6 @@ fn sp4_limits_rejected_on_serialize() {
     request.emails = vec!["x".repeat(321)];
     assert!(serde_json::to_value(&request).is_err(), "serialized 321-byte email");
 
-    let mut update: UpdateSettingsRequest = serde_json::from_value(f["settingsRequests"]["update"].clone()).unwrap();
-    update.changes = (0..77).map(|n| (format!("k{n}"), json!(true))).collect();
-    assert!(serde_json::to_value(&update).is_ok());
-    update.changes = (0..78).map(|n| (format!("k{n}"), json!(true))).collect();
-    assert!(serde_json::to_value(&update).is_err(), "serialized 78 changes");
-
-    let mut state: UiState = serde_json::from_value(f["uiStates"]["withIssue"].clone()).unwrap();
-    state.issue_linking_config.as_mut().unwrap().issue = "x".repeat(1025);
-    assert!(serde_json::to_value(&state).is_err(), "serialized 1025-byte issue");
-    state.issue_linking_config.as_mut().unwrap().issue = "#123".into();
-    state.issue_linking_config.as_mut().unwrap().url = "x".repeat(2049);
-    assert!(serde_json::to_value(&state).is_err(), "serialized 2049-byte url");
-    state.issue_linking_config.as_mut().unwrap().url = "https://example.invalid/\u{7}".into();
-    assert!(serde_json::to_value(&state).is_err(), "serialized url with ASCII control");
-
     let mut result: AvatarsResult = serde_json::from_value(f["avatarsResult"].clone()).unwrap();
     result.avatars[0].data_url = format!("data:image/png;base64,{}", "A".repeat(1_048_577 - 22));
     assert!(serde_json::to_value(&result).is_err(), "serialized oversized dataUrl");
@@ -891,25 +840,11 @@ fn sp4_limits_rejected_on_serialize() {
     result.avatars = vec![result.avatars[0].clone(); 1001];
     assert!(serde_json::to_value(&result).is_err(), "serialized 1001 avatars");
 
-    let mut result: SettingsResult = serde_json::from_value(f["settingsResult"].clone()).unwrap();
-    result.values = (0..78).map(|n| (format!("k{n}"), json!(true))).collect();
-    assert!(serde_json::to_value(&result).is_err(), "serialized 78 values");
-    result.values = (0..77).map(|n| (format!("k{n}"), json!(true))).collect();
-    result.explicit = vec!["markdown".into(), "date.format".into()];
-    assert!(serde_json::to_value(&result).is_err(), "serialized unsorted explicit");
-    result.explicit = (0..78).map(|n| format!("k{n:03}")).collect();
-    assert!(serde_json::to_value(&result).is_err(), "serialized 78 explicit");
 }
 
 #[test]
 fn sp4_required_nulls_explicit() {
     let f = fixtures();
-    let mut update = f["settingsRequests"]["update"].clone();
-    update.as_object_mut().unwrap().remove("uiState");
-    assert!(serde_json::from_value::<UpdateSettingsRequest>(update).is_err(), "accepted missing uiState");
-    let mut state = f["uiStates"]["default"].clone();
-    state.as_object_mut().unwrap().remove("issueLinkingConfig");
-    assert!(serde_json::from_value::<UiState>(state).is_err(), "accepted missing issueLinkingConfig");
     let mut about = f["about"]["result"].clone();
     about.as_object_mut().unwrap().remove("gitVersion");
     assert!(serde_json::from_value::<AboutResult>(about).is_err(), "accepted missing gitVersion");
@@ -934,12 +869,6 @@ fn sp4_unknown_fields_rejected() {
     let mut value = f["settingsResult"].clone();
     value["extra"] = json!(1);
     assert!(serde_json::from_value::<SettingsResult>(value).is_err());
-    let mut value = f["uiStates"]["withIssue"].clone();
-    value["extra"] = json!(1);
-    assert!(serde_json::from_value::<UiState>(value).is_err());
-    let mut value = f["uiStates"]["withIssue"].clone();
-    value["issueLinkingConfig"]["extra"] = json!(1);
-    assert!(serde_json::from_value::<UiState>(value).is_err());
     let mut value = f["avatarsRequest"].clone();
     value["extra"] = json!(1);
     assert!(serde_json::from_value::<AvatarsRequest>(value).is_err());
@@ -958,53 +887,16 @@ fn sp4_unknown_fields_rejected() {
 
     let duplicate = r#"{"requestId":"settings1","requestId":"settings2"}"#;
     assert!(serde_json::from_str::<GetSettingsRequest>(duplicate).is_err());
-    let duplicate = r#"{"alwaysAcceptCheckoutCommit":false,"alwaysAcceptCheckoutCommit":true,"issueLinkingConfig":null,"pushTagSkipRemoteCheck":false,"findCaseSensitive":false,"findRegex":false,"findOpenCommitDetails":false}"#;
-    assert!(serde_json::from_str::<UiState>(duplicate).is_err());
 }
 
 #[test]
 fn sp4_settings_result_limits() {
     let f = fixtures();
-    // `values` is validated against the SETTINGS table in both directions by
-    // the settings module (spec 3.1); the all-77-accept and unknown/invalid
-    // rejection cases live in `settings::tests`. The contract layer still
-    // enforces the sorted-unique `explicit` and the 32-warning cap.
-    let mut result = f["settingsResult"].clone();
-    result["explicit"] = json!(["date.format", "date.format"]);
-    assert!(serde_json::from_value::<SettingsResult>(result).is_err(), "accepted duplicate explicit");
-    let mut result = f["settingsResult"].clone();
-    result["explicit"] = json!(["markdown", "date.format"]);
-    assert!(serde_json::from_value::<SettingsResult>(result).is_err(), "accepted unsorted explicit");
-    let mut result = f["settingsResult"].clone();
-    result["explicit"] = json!((0..77).map(|n| format!("k{n:03}")).collect::<Vec<_>>());
-    roundtrip::<SettingsResult>(&result);
-    result["explicit"] = json!((0..78).map(|n| format!("k{n:03}")).collect::<Vec<_>>());
-    assert!(serde_json::from_value::<SettingsResult>(result).is_err(), "accepted 78 explicit");
-
     let mut result = f["settingsResult"].clone();
     result["warnings"] = json!(vec![json!({"code":"c","message":"m"}); 32]);
     roundtrip::<SettingsResult>(&result);
     result["warnings"] = json!(vec![json!({"code":"c","message":"m"}); 33]);
     assert!(serde_json::from_value::<SettingsResult>(result).is_err(), "accepted 33 warnings");
-}
-
-#[test]
-fn sp4_settings_values_rejected_both_directions() {
-    let f = fixtures();
-    // Unknown key rejected in both directions.
-    let mut result = f["settingsResult"].clone();
-    result["values"].as_object_mut().unwrap().insert("unknown.setting".into(), json!(true));
-    assert!(serde_json::from_value::<SettingsResult>(result).is_err(), "accepted unknown value key");
-    let mut parsed: SettingsResult = serde_json::from_value(f["settingsResult"].clone()).unwrap();
-    parsed.values.insert("unknown.setting".into(), json!(true));
-    assert!(serde_json::to_value(&parsed).is_err(), "serialized unknown value key");
-    // Invalid value rejected in both directions.
-    let mut result = f["settingsResult"].clone();
-    result["values"].as_object_mut().unwrap().insert("markdown".into(), json!("yes"));
-    assert!(serde_json::from_value::<SettingsResult>(result).is_err(), "accepted invalid value");
-    let mut parsed: SettingsResult = serde_json::from_value(f["settingsResult"].clone()).unwrap();
-    parsed.values.insert("markdown".into(), json!("yes"));
-    assert!(serde_json::to_value(&parsed).is_err(), "serialized invalid value");
 }
 
 #[test]
@@ -1404,9 +1296,6 @@ fn sp6_samples_roundtrip() {
     roundtrip::<GetRepoStateRequest>(&f["repoStateRequests"]["get"]);
     roundtrip::<UpdateRepoStateRequest>(&f["repoStateRequests"]["update"]);
     roundtrip::<RepoStateResult>(&f["repoStateResult"]);
-    roundtrip::<ExportRepoConfigRequest>(&f["exportRepoConfig"]["request"]);
-    roundtrip::<ExportRepoConfigResult>(&f["exportRepoConfig"]["result"]);
-    roundtrip::<ApplyRepoConfigImportRequest>(&f["applyRepoConfigImport"]);
     roundtrip::<OpenUrlRequest>(&f["openUrlRequest"]);
     for name in ["null", "ref", "commit"] {
         roundtrip::<OpenTerminalRequest>(&f["openTerminalRequests"][name]);
@@ -1438,10 +1327,6 @@ fn sp6_samples_roundtrip() {
     assert!(serde_json::from_value::<UpdateRepoStateRequest>(unknown(&f["repoStateRequests"]["update"], &[])).is_err());
     assert!(serde_json::from_value::<RepoStateResult>(unknown(&f["repoStateResult"], &[])).is_err());
     assert!(serde_json::from_value::<RepoStateResult>(unknown(&f["repoStateResult"], &["state"])).is_err());
-    assert!(serde_json::from_value::<PendingImport>(unknown(&f["repoStateResult"]["pendingImport"], &[])).is_err());
-    assert!(serde_json::from_value::<ExportRepoConfigRequest>(unknown(&f["exportRepoConfig"]["request"], &[])).is_err());
-    assert!(serde_json::from_value::<ExportRepoConfigResult>(unknown(&f["exportRepoConfig"]["result"], &[])).is_err());
-    assert!(serde_json::from_value::<ApplyRepoConfigImportRequest>(unknown(&f["applyRepoConfigImport"], &[])).is_err());
     assert!(serde_json::from_value::<OpenUrlRequest>(unknown(&f["openUrlRequest"], &[])).is_err());
     assert!(serde_json::from_value::<OpenTerminalRequest>(unknown(&f["openTerminalRequests"]["ref"], &[])).is_err());
     assert!(serde_json::from_value::<OpenTerminalRequest>(unknown(&f["openTerminalRequests"]["ref"], &["command"])).is_err());
@@ -1675,12 +1560,6 @@ fn sp6_required_nulls_explicit() {
     let mut config = f["repoState"]["custom"]["pullRequestConfig"].clone();
     config.as_object_mut().unwrap().remove("destRemote");
     assert!(serde_json::from_value::<PullRequestConfig>(config).is_err(), "accepted missing destRemote");
-    let mut result = f["repoStateResult"].clone();
-    result.as_object_mut().unwrap().remove("pendingImport");
-    assert!(serde_json::from_value::<RepoStateResult>(result).is_err(), "accepted missing pendingImport");
-    let mut import = f["repoStateResult"]["pendingImport"].clone();
-    import.as_object_mut().unwrap().remove("invalidField");
-    assert!(serde_json::from_value::<PendingImport>(import).is_err(), "accepted missing invalidField");
     let mut terminal = f["openTerminalRequests"]["null"].clone();
     terminal.as_object_mut().unwrap().remove("command");
     assert!(serde_json::from_value::<OpenTerminalRequest>(terminal).is_err(), "accepted missing command");
@@ -1700,9 +1579,6 @@ fn sp6_required_nulls_explicit() {
     let mut state = f["repoState"]["default"].clone();
     state["name"] = Value::Null;
     roundtrip::<RepoState>(&state);
-    let mut result = f["repoStateResult"].clone();
-    result["pendingImport"] = Value::Null;
-    roundtrip::<RepoStateResult>(&result);
     let mut terminal = f["openTerminalRequests"]["null"].clone();
     terminal["command"] = Value::Null;
     roundtrip::<OpenTerminalRequest>(&terminal);

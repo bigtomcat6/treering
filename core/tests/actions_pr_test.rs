@@ -306,47 +306,30 @@ fn opener_errors_are_failed_open_url_steps() {
     assert!(failing.urls().is_empty());
 }
 
-fn write_custom_config_file(t: &TestRepo, exported_at: u64, template_url: &str) {
-    let value = serde_json::json!({
-        "exportedAt": exported_at,
-        "pullRequestConfig": {
-            "provider": "custom",
-            "custom": {"name": "Danger", "templateUrl": template_url},
-            "hostRootUrl": "https://github.example",
-            "sourceRemote": "origin",
-            "sourceOwner": "so",
-            "sourceRepo": "sr",
-            "destRemote": null,
-            "destOwner": "do",
-            "destRepo": "dr",
-            "destProjectId": "",
-            "destBranch": "main"
-        }
-    });
-    t.write(b".vscode/vscode-git-graph.json", &serde_json::to_vec(&value).unwrap());
-}
-
 #[test]
 fn non_http_template_never_opened() {
     let mut fixture = PrFixture::open();
     let feature = fixture.feature();
     let repo_id = fixture.f.actions.repo.repo_id.clone();
-    let mut exported_at = 1_700_000_000_000;
 
     for template in ["file:///etc/passwd?$4", "javascript:$4"] {
-        write_custom_config_file(&fixture.t, exported_at, template);
-        let state = fixture.f.actions.service.get_repo_state(GetRepoStateRequest {
-            request_id: "get".into(), repo_id: repo_id.clone(),
+        let mut state = RepoState::default();
+        state.pull_request_config = Some(PullRequestConfig {
+            provider: PullRequestProvider::Custom,
+            custom: Some(CustomPullRequestTemplate { name: "Danger".into(), template_url: template.into() }),
+            host_root_url: "https://github.example".into(),
+            source_remote: "origin".into(),
+            source_owner: "so".into(),
+            source_repo: "sr".into(),
+            dest_remote: None,
+            dest_owner: "do".into(),
+            dest_repo: "dr".into(),
+            dest_project_id: String::new(),
+            dest_branch: "main".into(),
+        });
+        fixture.f.actions.service.update_repo_state(UpdateRepoStateRequest {
+            request_id: "state".into(), repo_id: repo_id.clone(), state,
         }).unwrap();
-        let pending = state.pending_import.expect("a newer repository config must offer an import");
-        assert_eq!(pending.exported_at, exported_at);
-        assert_eq!(pending.invalid_field, None);
-        let applied = fixture.f.actions.service.apply_repo_config_import(ApplyRepoConfigImportRequest {
-            request_id: "apply".into(), repo_id: repo_id.clone(), exported_at, apply: true,
-        }).unwrap();
-        let saved = applied.state.pull_request_config.expect("imported PR config");
-        assert_eq!(saved.provider, PullRequestProvider::Custom);
-        assert_eq!(saved.custom.unwrap().template_url, template);
 
         let result = fixture.run(&feature, false).unwrap();
         assert_eq!(result.status, ActionStatus::Failed, "template {template:?}");
@@ -356,7 +339,6 @@ fn non_http_template_never_opened() {
         assert_eq!(result.steps[0].message.as_deref(), Some("生成的 PR URL 无效"));
         assert_eq!(result.steps[0].target, None, "a URL generation failure has no target");
         assert!(!result.refresh);
-        exported_at += 1;
     }
     assert!(fixture.opener.urls().is_empty(), "non-HTTP templates must never reach the opener");
 }

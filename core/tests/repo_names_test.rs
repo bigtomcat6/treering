@@ -222,8 +222,6 @@ fn tree_names_follow_discovery_authority() {
         request_id: "state".into(), repo_id: opened.repo.repo_id.clone(),
     }).unwrap();
     assert_eq!(before_state.state.name.as_deref(), Some("Nested"));
-    assert_eq!(before_state.last_import_at, 42);
-    assert!(before_state.pending_import.is_none());
 
     // Hidden leaves remain authorized.
     let hide = UpdateProjectTreeStateRequest {
@@ -262,8 +260,6 @@ fn tree_names_follow_discovery_authority() {
         request_id: "state".into(), repo_id: opened.repo.repo_id.clone(),
     }).unwrap();
     assert_eq!(after_state.state.name.as_deref(), Some("Nested"));
-    assert_eq!(after_state.last_import_at, 42);
-    assert!(after_state.pending_import.is_none());
 
     // A safely revoked blocked root drops all cached leaves and their grants.
     let blocked = TestRepo::empty();

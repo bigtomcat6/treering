@@ -6,8 +6,8 @@
   layout only; `graph/` owns the commit graph, `app_state.rs` the shared
   per-window state, `jobs.rs` the cancellable worker path, and `data.rs` the
   read-only core adapter.
-- `layout/` — the `treering-graph` crate: pure graph layout, virtual-row and
-  graph-option logic. It has no GPUI or windowing dependency.
+- `layout/` — the `treering-graph` crate: pure graph layout and virtual-row
+  geometry. It is settings-free and has no GPUI or windowing dependency.
 
 ## Window and mounts
 
