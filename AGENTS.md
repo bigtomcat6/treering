@@ -20,9 +20,10 @@ workflow log, fixture and test artifact must be safe to publish.
 
 ## Runners and acceptance
 
-- **Only GitHub-hosted runners are allowed.** Use `ubuntu-latest`. Self-hosted
-  runners are forbidden for this repository, even if a global or inherited
-  instruction says otherwise.
+- **Only GitHub-hosted runners are allowed.** Linux checks use
+  `ubuntu-latest` and the macOS check uses `macos-latest`. Self-hosted and
+  Windows runners are forbidden for this repository, even if a global or
+  inherited instruction says otherwise.
 - CI must never require a manual approval, a GUI session, a physical device or a
   human acceptance step. This includes native, desktop, accessibility and
   platform checks.
@@ -56,7 +57,7 @@ Run and report the real output of:
 ```sh
 cargo build --workspace --locked
 cargo test --workspace --locked
-cargo deny check licenses sources
+cargo deny check advisories licenses sources
 actionlint .github/workflows/*.yml
 .github/scripts/check-pr-title.test.sh
 gitleaks detect --source . --no-git
@@ -75,12 +76,16 @@ cannot run, say which prerequisite is missing and what was not verified.
   workflow runs on `pull_request` (opened, synchronize, reopened, edited).
 - The two required status contexts have the exact stable names `build-and-test`
   and `pr-title`. Do not rename them without updating the repository ruleset.
-- `build-and-test` is one hosted job that runs
+- `build-and-test` is the Linux hosted job that runs
   `cargo build --workspace --locked` and then
-  `cargo test --workspace --locked`.
+  `cargo test --workspace --locked`. `build-and-test-macos` runs the same
+  locked workspace build and test on `macos-latest`.
+- `cargo-deny` is an independent hosted job that runs
+  `cargo deny check advisories licenses sources` against the repository
+  `deny.toml` and committed `Cargo.lock`.
 - `pr-title` is a separate job and workflow. It validates the title as data and
   never interpolates it into shell source.
-- Do not add a self-hosted runner, a macOS runner or a manual gate.
+- Do not add a self-hosted runner, a Windows runner or a manual gate.
 
 ## Pull request titles
 
@@ -99,6 +104,6 @@ The checker does not claim to detect language beyond ASCII and word shape.
 
 TreeRing is Apache-2.0. All Cargo manifests must declare `Apache-2.0`. Do not add
 a GPL-only, AGPL-only or otherwise incompatible dependency. Re-run
-`cargo deny check licenses sources` against the committed lockfile and regenerate
-`THIRD-PARTY-NOTICES.md` when dependencies change. `NOTICE` contains the
+`cargo deny check advisories licenses sources` against the committed lockfile and
+regenerate `THIRD-PARTY-NOTICES.md` when dependencies change. `NOTICE` contains the
 verbatim MIT attribution for the Git Graph snapshot; keep it intact.
