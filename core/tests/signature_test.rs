@@ -1,7 +1,10 @@
 mod common;
 
-use common::{git_binary, ActionFixture, TestRepo};
-use treering_core::types::*;
+use common::{git_binary, graph_options, ActionFixture, TestRepo, TestService};
+use treering_core::{
+    git::{DiscoveryEnv, Runner},
+    types::*,
+};
 use std::{
     ffi::OsString,
     path::{Path, PathBuf},
@@ -136,6 +139,41 @@ fn assert_signature(signature: &SignatureInfo, status: SignatureStatus, signer: 
     assert_eq!(signature.status, status);
     assert_eq!(signature.signer, signer);
     assert_eq!(signature.key, key);
+}
+
+#[test]
+fn unsigned_details_succeed_without_verifier_environment() {
+    let t = TestRepo::new(ObjectFormat::Sha1);
+    t.write(b"a", b"one\n");
+    let oid = t.commit("one");
+    let data = TestRepo::empty();
+    let service = TestService::new(Runner::new(), DiscoveryEnv {
+        path: std::env::var_os("PATH"),
+        excluded: Vec::new(),
+    });
+    service.bind_data_dir(data.root.clone()).unwrap();
+    assert_eq!(service.bootstrap().unwrap().git, GitState::Ready);
+    let repo = service.add_and_open(&t.root).unwrap();
+    service.history(LoadHistoryRequest::Initial {
+        request_id: "history".into(),
+        repo_id: repo.repo_id.clone(),
+        filter_ref_id: None,
+        show_remote_branches: true,
+    }).unwrap();
+    let graph = service.load_graph(LoadGraphRequest::Load {
+        request_id: "graph".into(),
+        repo_id: repo.repo_id.clone(),
+        selection: GraphSelection::All,
+        options: graph_options(),
+        count: 10,
+    }).unwrap();
+    let details = service.get_change_details(ChangeDetailsRequest {
+        request_id: "details".into(),
+        repo_id: repo.repo_id.clone(),
+        query_id: graph.query_id,
+        target: ChangeTarget::Commit { oid },
+    }).unwrap();
+    assert!(details.commit.expect("commit details").signature.is_none(), "no verifier environment must mean no signature, not a details failure");
 }
 
 #[test]

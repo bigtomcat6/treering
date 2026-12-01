@@ -196,9 +196,62 @@ fn malformed_native_preferences_warn_and_are_left_untouched() {
     assert!(result.warnings.iter().any(|warning| warning.code == "invalidPreferences"), "{:?}", result.warnings);
     assert_eq!(std::fs::read(&path).unwrap(), bytes, "reading must not quarantine or rewrite malformed preferences");
 
-    let updated = update(&s, patch_timeline(Some(CommitOrder::Topo), None, None)).unwrap();
-    assert_eq!(updated.preferences.timeline.commit_order, CommitOrder::Topo);
-    assert!(updated.warnings.is_empty(), "a successful save clears the load warning");
+    let error = update(&s, patch_timeline(Some(CommitOrder::Topo), None, None)).unwrap_err();
+    assert_eq!(error.code, ErrorCode::StorageFailed);
+    assert_eq!(std::fs::read(&path).unwrap(), bytes, "an invalid document must never be overwritten");
+    assert_eq!(get(&s).preferences, Preferences::default());
+}
+
+#[test]
+fn invalid_native_document_is_preserved_and_never_overwritten() {
+    let dir = TestRepo::empty().root.clone();
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("preferences-v1.json");
+    let mixed = br#"{"version":1,"rows":{"showAuthor":false},"search":{"findShortcut":"BAD"}}"#;
+    std::fs::write(&path, mixed).unwrap();
+
+    let s = bind(&dir);
+    let read = get(&s);
+    assert_eq!(read.preferences, Preferences::default(), "an invalid document falls back for reading");
+    assert!(read.warnings.iter().any(|warning| warning.code == "invalidPreferences"));
+
+    let error = update(&s, patch_timeline(Some(CommitOrder::Topo), None, None)).unwrap_err();
+    assert_eq!(error.code, ErrorCode::StorageFailed);
+    assert!(error.message.contains("拒绝覆盖"), "{error:?}");
+    assert_eq!(std::fs::read(&path).unwrap(), mixed, "the invalid document bytes must be preserved");
+    let after = get(&s);
+    assert_eq!(after.preferences, read.preferences, "a refused save must not change the live model");
+    assert!(after.warnings.iter().any(|warning| warning.code == "invalidPreferences"), "a refused save keeps the load warning");
+    let names: Vec<String> = std::fs::read_dir(&dir).unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(!names.iter().any(|name| name.contains(".corrupt-")), "{names:?}");
+
+    let malformed = TestRepo::empty().root.clone();
+    std::fs::create_dir(&malformed).unwrap();
+    let malformed_path = malformed.join("preferences-v1.json");
+    let malformed_bytes = b"{\"version\":1,";
+    std::fs::write(&malformed_path, malformed_bytes).unwrap();
+    let m = bind(&malformed);
+    let read = get(&m);
+    assert_eq!(read.preferences, Preferences::default());
+    assert!(read.warnings.iter().any(|warning| warning.code == "invalidPreferences"));
+    assert_eq!(update(&m, patch_timeline(Some(CommitOrder::Topo), None, None)).unwrap_err().code, ErrorCode::StorageFailed);
+    assert_eq!(std::fs::read(&malformed_path).unwrap(), malformed_bytes, "malformed bytes must not be quarantined or replaced");
+    assert_eq!(get(&m).preferences, read.preferences);
+}
+
+#[test]
+fn valid_native_document_can_still_be_updated() {
+    let dir = TestRepo::empty().root.clone();
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("preferences-v1.json"), br#"{"version":1,"rows":{"showAuthor":false}}"#).unwrap();
+    let s = bind(&dir);
+    let read = get(&s);
+    assert!(!read.preferences.rows.show_author);
+    let saved = update(&s, patch_timeline(Some(CommitOrder::Topo), None, None)).unwrap();
+    assert!(!saved.preferences.rows.show_author, "an unrelated save keeps a valid existing field");
+    assert_eq!(saved.preferences.timeline.commit_order, CommitOrder::Topo);
 }
 
 #[test]

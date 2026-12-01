@@ -243,8 +243,9 @@ fn read_repo_query(
 }
 
 pub fn format_date_only(seconds: i64) -> String {
-    let text = format_date(seconds);
-    text.get(..10).unwrap_or(&text).to_string()
+    let days = seconds.div_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    format!("{:04}-{:02}-{:02}", year, month, day)
 }
 
 pub fn format_date(seconds: i64) -> String {
@@ -280,6 +281,9 @@ mod tests {
         assert_eq!(format_date(0), "1970-01-01 00:00");
         assert_eq!(format_date(1_700_000_000), "2023-11-14 22:13");
         assert_eq!(format_date(-1), "1969-12-31 23:59");
+        assert_eq!(format_date_only(0), "1970-01-01");
+        assert_eq!(format_date_only(1_700_000_000), "2023-11-14");
+        assert_eq!(format_date_only(-1), "1969-12-31");
     }
 
     #[test]

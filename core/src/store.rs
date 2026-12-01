@@ -41,6 +41,14 @@ pub struct StoreLoad {
     pub warnings: Vec<Warning>,
 }
 
+/// Read-only load result that distinguishes a missing store from an invalid
+/// one without quarantining the existing bytes.
+pub(crate) enum PreservedLoad {
+    Missing,
+    Value(Value),
+    Invalid,
+}
+
 enum ReadFailure {
     Invalid,
     Unreadable(AppError),
@@ -100,6 +108,17 @@ impl JsonStore {
             ReadFailure::Invalid => storage("存储文件无效。"),
             ReadFailure::Unreadable(error) => error,
         })
+    }
+
+    /// Distinguishes a missing file from an invalid existing file so a caller
+    /// can preserve invalid bytes and refuse to overwrite them.
+    pub(crate) fn load_preserving(&self) -> Result<PreservedLoad, AppError> {
+        match self.read() {
+            Ok(Some(value)) => Ok(PreservedLoad::Value(value)),
+            Ok(None) => Ok(PreservedLoad::Missing),
+            Err(ReadFailure::Invalid) => Ok(PreservedLoad::Invalid),
+            Err(ReadFailure::Unreadable(error)) => Err(error),
+        }
     }
 
     fn read(&self) -> Result<Option<Value>, ReadFailure> {

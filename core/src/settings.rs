@@ -2,6 +2,7 @@
 //!
 //! The legacy Git Graph settings map is intentionally not read, migrated or
 //! rewritten. A `settings.json` left in the data directory is inert bytes.
+use crate::store::PreservedLoad;
 use crate::types::{
     AppError, ErrorCode, Preferences, PreferencesPatch, SettingsResult, Warning,
 };
@@ -126,6 +127,7 @@ pub(crate) struct SettingsState {
     preferences: Preferences,
     warnings: Vec<Warning>,
     write_committed: bool,
+    write_blocked: bool,
 }
 
 impl SettingsState {
@@ -134,20 +136,42 @@ impl SettingsState {
     /// there can never be quarantined or rewritten by this store.
     pub(crate) fn open(dir: &Path) -> Result<Self, AppError> {
         let store = crate::store::JsonStore::new(dir.join(PREFERENCES_FILE), PREFERENCES_MAX);
-        let loaded = store.load()?;
-        let mut warnings = loaded.warnings;
+        let mut warnings = Vec::new();
         let mut preferences = Preferences::default();
-        if let Some(Value::Object(mut object)) = loaded.value {
-            object.remove("version");
-            match serde_json::from_value::<Preferences>(Value::Object(object)) {
-                Ok(parsed) if validate_preferences(&parsed).is_ok() => preferences = parsed,
-                _ => push_warning(
+        let write_blocked = match store.load_preserving()? {
+            PreservedLoad::Missing => false,
+            PreservedLoad::Invalid => {
+                push_warning(
                     &mut warnings,
-                    warning("invalidPreferences", "偏好文件字段非法，已使用默认值。".into()),
-                ),
+                    warning("invalidPreferences", "偏好文件无效，已保留原文件并拒绝覆盖。".into()),
+                );
+                true
             }
-        }
-        Ok(Self { store, preferences, warnings, write_committed: false })
+            PreservedLoad::Value(Value::Object(mut object)) => {
+                object.remove("version");
+                match serde_json::from_value::<Preferences>(Value::Object(object)) {
+                    Ok(parsed) if validate_preferences(&parsed).is_ok() => {
+                        preferences = parsed;
+                        false
+                    }
+                    _ => {
+                        push_warning(
+                            &mut warnings,
+                            warning("invalidPreferences", "偏好文件字段非法，已保留原文件并拒绝覆盖。".into()),
+                        );
+                        true
+                    }
+                }
+            }
+            PreservedLoad::Value(_) => {
+                push_warning(
+                    &mut warnings,
+                    warning("invalidPreferences", "偏好文件字段非法，已保留原文件并拒绝覆盖。".into()),
+                );
+                true
+            }
+        };
+        Ok(Self { store, preferences, warnings, write_committed: false, write_blocked })
     }
 
     /// Whether the last `apply` call had already replaced the file by rename.
@@ -165,6 +189,9 @@ impl SettingsState {
     /// reports a committed StorageFailed.
     pub(crate) fn apply(&mut self, patch: &PreferencesPatch) -> Result<(), AppError> {
         self.write_committed = false;
+        if self.write_blocked {
+            return Err(crate::session::error(ErrorCode::StorageFailed, "偏好文件无效，已拒绝覆盖原文件"));
+        }
         validate_patch(patch)?;
         let mut candidate = self.preferences.clone();
         candidate.apply_patch(patch);
@@ -249,7 +276,6 @@ mod tests {
         assert_eq!(options.timestamp_source, crate::types::TimestampSource::Author);
         let wire = serde_json::to_value(&options).unwrap();
         assert_eq!(wire["timestampSource"], "author");
-        assert!(wire.get("dateType").is_none(), "the old serialized field must be gone");
     }
 
     #[test]

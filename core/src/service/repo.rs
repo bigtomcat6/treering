@@ -1,6 +1,6 @@
 //! Repository state storage: every read/modify/write sequence is serialized by
 //! the `repo_states` mutex and never runs while the session lock is held.
-use crate::git::Budget;
+use crate::git::{Budget, GitExec, Repo};
 use crate::review::repo_key;
 use crate::session::error;
 use crate::types::*;
@@ -97,6 +97,28 @@ impl Service {
     fn same_state_repo(&self, repo_id: &str, root: &std::path::Path) -> bool {
         self.state_repo(repo_id).is_ok_and(|current| current == root)
     }
+    /// Resolve the current repository together with the Git executable and
+    /// session epoch needed by the existing metadata guard. Storage IO happens
+    /// after the session lock is released and is revalidated below.
+    fn state_repo_with_git(&self, repo_id: &str) -> Result<(GitExec, Repo, u64), AppError> {
+        let s = self.lock()?;
+        let git = Self::git(&s)?;
+        let repo = s.repo_binding(repo_id)?;
+        Ok((git, repo, s.epoch))
+    }
+    /// The same metadata authority used by graph/details reads. A replaced
+    /// root (including a symlink) revokes the session instead of serving cached
+    /// repository state from the old binding.
+    fn revalidate_state(&self, git: &GitExec, repo: &Repo, epoch: u64) -> Result<(), AppError> {
+        let budget = Budget::rpc();
+        self.revalidate(git, repo, epoch, &budget, &mut false)?;
+        let s = self.lock()?;
+        if s.epoch != epoch {
+            s.live()?;
+            return Err(error(ErrorCode::StaleRequest, "仓库状态操作已过期"));
+        }
+        Ok(())
+    }
     pub fn get_repo_state(&self, req: GetRepoStateRequest) -> Result<RepoStateResult, AppError> {
         let request_id = req.request_id.clone();
         let result = (|| {
@@ -104,17 +126,21 @@ impl Service {
             self.data_dir()?;
             // Resolve the repository once so the store key can never be
             // redirected to another repository after a page switch. The native
-            // store has no repository-file side channel.
-            let repo = self.state_repo(&req.repo_id)?;
-            let key = repo_key(&repo);
+            // store has no repository-file side channel, but the metadata
+            // authority still rejects a replaced root.
+            let (git, repo, epoch) = self.state_repo_with_git(&req.repo_id)?;
+            let key = repo_key(&repo.root);
+            self.revalidate_state(&git, &repo, epoch)?;
             let (state, warnings) = {
                 let guard = self.repo_state_store()?;
                 let store = guard.as_ref().ok_or_else(|| error(ErrorCode::NotConfigured, "数据目录未初始化"))?;
                 store.get(&key)?
             };
+            // A root replaced during the read must not produce a stale answer.
+            self.revalidate_state(&git, &repo, epoch)?;
             // A read never writes; the check only keeps a stale result from
             // being reported as the currently bound repository's state.
-            if !self.same_state_repo(&req.repo_id, &repo) {
+            if !self.same_state_repo(&req.repo_id, &repo.root) {
                 return Err(error(ErrorCode::StaleRequest, "仓库状态读取已过期"));
             }
             Ok(RepoStateResult { state, warnings })

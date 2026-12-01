@@ -1,8 +1,9 @@
 mod common;
 
 use std::{
-    os::unix::ffi::OsStrExt,
-    path::Path,
+    fs,
+    os::unix::{ffi::OsStrExt, fs::symlink},
+    path::{Path, PathBuf},
 };
 
 use common::{TestRepo, TestService};
@@ -64,6 +65,37 @@ fn commit_one(t: &TestRepo) {
     t.commit("one");
 }
 
+enum Swap { Directory, Symlink }
+
+struct ReplacedRoot { original: PathBuf, saved: PathBuf, replacement: Option<PathBuf>, symlink: bool }
+
+impl ReplacedRoot {
+    fn new(t: &TestRepo, outside: &TestRepo, swap: Swap) -> Self {
+        let original = t.root.clone();
+        let saved = original.with_file_name(format!("{}-saved-root", original.file_name().unwrap().to_string_lossy()));
+        fs::rename(&original, &saved).unwrap();
+        match swap {
+            Swap::Directory => {
+                fs::rename(&outside.root, &original).unwrap();
+                Self { original, saved, replacement: Some(outside.root.clone()), symlink: false }
+            }
+            Swap::Symlink => {
+                symlink(&outside.root, &original).unwrap();
+                Self { original, saved, replacement: None, symlink: true }
+            }
+        }
+    }
+}
+
+impl Drop for ReplacedRoot {
+    fn drop(&mut self) {
+        if self.symlink { let _ = fs::remove_file(&self.original); }
+        else if let Some(replacement) = &self.replacement { let _ = fs::rename(&self.original, replacement); }
+        else { let _ = fs::remove_dir_all(&self.original); }
+        let _ = fs::rename(&self.saved, &self.original);
+    }
+}
+
 #[test]
 fn default_without_record_does_not_write() {
     let t = TestRepo::new(ObjectFormat::Sha1);
@@ -85,6 +117,26 @@ fn default_fields_are_explicit_nulls() {
     for name in ["name", "onRepoLoadShowSpecificBranches", "issueLinkingConfig", "pullRequestConfig"] {
         assert!(object.contains_key(name), "missing explicit null field {name}");
         assert_eq!(object[name], serde_json::Value::Null, "{name} must be explicit null");
+    }
+}
+
+#[test]
+fn replaced_root_blocks_repo_state_read() {
+    for swap in [Swap::Directory, Swap::Symlink] {
+        let t = TestRepo::new(ObjectFormat::Sha1);
+        commit_one(&t);
+        let outside = TestRepo::new(ObjectFormat::Sha1);
+        commit_one(&outside);
+        let data = TestRepo::empty();
+        let service = bound_service(&data);
+        let repo = open(&service, &t);
+        let _swap = ReplacedRoot::new(&t, &outside, swap);
+
+        let error = get(&service, &repo.repo_id).unwrap_err();
+        assert_eq!(error.code, ErrorCode::RepositoryChanged);
+        assert_eq!(error.request_id, "get");
+        let stale = get(&service, &repo.repo_id).unwrap_err();
+        assert_eq!(stale.code, ErrorCode::StaleSession);
     }
 }
 

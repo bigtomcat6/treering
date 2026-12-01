@@ -215,12 +215,19 @@ impl Service {
                         let mut commit=change_commit(&data,&extra,mailmap);
                         let mut warnings=data.warnings;
                         // Signature display is not a stored preference; the
-                        // details surface always reports what Git can verify.
-                        let user=self.current_user_env()?;
-                        let env=verify_env(&self.runner,&git,&repo,&user,&budget)?;
-                        let (signature,signature_warnings)=commit_signature(&self.runner,&git,&repo,&env,&oid,&budget)?;
-                        commit.signature=signature;
-                        warnings.extend(signature_warnings);
+                        // details surface reports what Git can verify. Without
+                        // a verifier environment this optional check is
+                        // skipped, so an unsigned commit remains readable.
+                        match self.current_user_env() {
+                            Ok(user) => {
+                                let env=verify_env(&self.runner,&git,&repo,&user,&budget)?;
+                                let (signature,signature_warnings)=commit_signature(&self.runner,&git,&repo,&env,&oid,&budget)?;
+                                commit.signature=signature;
+                                warnings.extend(signature_warnings);
+                            }
+                            Err(error) if error.code==ErrorCode::NotConfigured => {}
+                            Err(error) => return Err(error),
+                        }
                         Ok(ChangeCandidate {target:ResolvedChangeTarget::Commit {oid},commit:Some(commit),comparison,files,warnings})
                     },
                     ChangeWork::Stash {entry}=>{
