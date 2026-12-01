@@ -12,7 +12,7 @@ use treering_core::git::{
     Budget, DiscoveryEnv, NativeRef, RootSelection, Runner, discover_git, discover_repo, graph_roots,
     read_graph_log, read_graph_refs,
 };
-use treering_core::types::{GraphDateType, GraphOptions, GraphOrder};
+use treering_core::types::{GraphOptions, Preferences};
 use treering_graph::{GraphLayout, LayoutCommit, build_graph_layout};
 
 pub const DEFAULT_COMMIT_LIMIT: usize = 100_000;
@@ -37,24 +37,10 @@ impl Default for GraphQuery {
     }
 }
 
-/// The default graph request, matching the #29 read: date order, all refs, no
-/// first-parent restriction and author dates.
+/// The default graph request: date order, all refs, no first-parent
+/// restriction and author timestamps.
 pub fn default_graph_options() -> GraphOptions {
-    GraphOptions {
-        order: GraphOrder::Date,
-        first_parent: false,
-        include_reflogs: false,
-        show_remote_branches: true,
-        hidden_remotes: Vec::new(),
-        show_remote_heads: true,
-        show_tags: true,
-        show_commits_only_referenced_by_tags: true,
-        show_stashes: true,
-        show_uncommitted: false,
-        show_untracked: false,
-        use_mailmap: false,
-        date_type: GraphDateType::Author,
-    }
+    treering_core::settings::graph_options(&Preferences::default(), None, None)
 }
 
 #[derive(Clone, Debug)]
@@ -256,6 +242,12 @@ fn read_repo_query(
     })
 }
 
+pub fn format_date_only(seconds: i64) -> String {
+    let days = seconds.div_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    format!("{:04}-{:02}-{:02}", year, month, day)
+}
+
 pub fn format_date(seconds: i64) -> String {
     // Howard Hinnant's civil_from_days, UTC.
     let days = seconds.div_euclid(86_400);
@@ -289,6 +281,9 @@ mod tests {
         assert_eq!(format_date(0), "1970-01-01 00:00");
         assert_eq!(format_date(1_700_000_000), "2023-11-14 22:13");
         assert_eq!(format_date(-1), "1969-12-31 23:59");
+        assert_eq!(format_date_only(0), "1970-01-01");
+        assert_eq!(format_date_only(1_700_000_000), "2023-11-14");
+        assert_eq!(format_date_only(-1), "1969-12-31");
     }
 
     #[test]

@@ -906,7 +906,7 @@ impl Service {
         let _commit = self.tree.commit.lock().unwrap_or_else(|p| p.into_inner());
         // Depth and its generation are captured under the commit coordinator;
         // a settings save cannot commit between this read and the cache update.
-        let max_depth = self.settings_snapshot().max_depth();
+        let max_depth = self.scan_depth();
         let settings_generation = self.tree.settings_generation.load(Ordering::SeqCst);
         let mut scans = self.tree.scans.lock().unwrap_or_else(|p| p.into_inner());
         if scans.active.is_some() {

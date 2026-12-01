@@ -6,11 +6,11 @@
 
 use std::path::PathBuf;
 
-use treering_core::types::{GraphResult, RepoState};
+use treering_core::types::GraphResult;
 use treering_graph::{
-    BranchPath, BranchStyle, GraphGrid, GraphSettings, InlineInsertion, LayoutBranch, LayoutCommit,
+    BranchPath, BranchStyle, GraphGrid, InlineInsertion, LayoutBranch, LayoutCommit,
     Span, branch_paths, build_graph_layout, build_graph_layout_with_diagnostics, content_height,
-    graph_options, graph_rows, graph_window, insertion_bridge, insertion_row_offset,
+    graph_rows, graph_window, insertion_bridge, insertion_row_offset,
     layout_graph_rows, row_top, visible_rows,
 };
 use serde::Deserialize;
@@ -32,7 +32,6 @@ struct GoldenDocument {
     cases: Vec<GoldenCase>,
     #[serde(default)]
     edge_cases: Vec<GoldenCase>,
-    graph_options_cases: Vec<OptionsCase>,
     virtual_layout: VirtualLayoutGolden,
 }
 
@@ -87,16 +86,6 @@ struct WindowGolden {
     rows: Span,
     lanes: Span,
     branches: Vec<LayoutBranch>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct OptionsCase {
-    name: String,
-    settings: GraphSettings,
-    repo: Option<RepoState>,
-    include_remote: Option<bool>,
-    options: Value,
 }
 
 #[derive(Deserialize)]
@@ -299,17 +288,6 @@ fn graph_rows_case_matches_typescript() {
         "adapted layout differs: {}",
         case.name
     );
-}
-
-#[test]
-fn graph_options_cases_match_typescript() {
-    let doc = load_golden();
-    assert_eq!(doc.graph_options_cases.len(), 4);
-    for case in &doc.graph_options_cases {
-        let actual = graph_options(&case.settings, case.include_remote, case.repo.as_ref());
-        let value = serde_json::to_value(&actual).expect("serialize options");
-        assert_eq!(value, case.options, "options differ: {}", case.name);
-    }
 }
 
 #[test]

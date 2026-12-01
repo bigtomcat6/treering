@@ -149,7 +149,7 @@ pub fn graph_options() -> treering_core::types::GraphOptions {
         show_remote_branches: true, hidden_remotes: Vec::new(), show_remote_heads: true,
         show_tags: true, show_commits_only_referenced_by_tags: true, show_stashes: true,
         show_uncommitted: true, show_untracked: true, use_mailmap: false,
-        date_type: treering_core::types::GraphDateType::Author,
+        timestamp_source: treering_core::types::TimestampSource::Author,
     }
 }
 pub fn load_graph(s: &treering_core::service::Service, repo_id: &str, selection: treering_core::types::GraphSelection, options: treering_core::types::GraphOptions, count: usize) -> treering_core::types::GraphResult {

@@ -2300,8 +2300,8 @@ mod tests {
         let data = temp.path.join("data");
         fs::create_dir_all(&data).unwrap();
         fs::write(
-            data.join("settings.json"),
-            br#"{"version":1,"settings":{"maxDepthOfRepoSearch":0},"uiState":null}"#,
+            data.join("preferences-v1.json"),
+            br#"{"version":1,"discovery":{"scanDepth":0}}"#,
         )
         .unwrap();
 

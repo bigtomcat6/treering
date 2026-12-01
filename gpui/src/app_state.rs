@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use gpui::{Context, EventEmitter, Point, Pixels};
 
-use crate::data::{GraphQuery, RepoGraph, format_date};
+use crate::data::{GraphQuery, RepoGraph, format_date_only};
 use crate::jobs::Jobs;
 
 /// Lightweight commit-row display configuration. The formatter is a plain
@@ -29,7 +29,7 @@ impl Default for GraphDisplay {
         Self {
             show_author: true,
             show_date: true,
-            format_date,
+            format_date: format_date_only,
         }
     }
 }

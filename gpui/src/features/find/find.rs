@@ -1095,10 +1095,6 @@ pub fn child_row(commits: &[CommitRow], selected: usize, alternative: bool) -> O
 
 /// The existing UTC date and time, kept as the default presentation so the
 /// toolbar never changes #29's row text.
-pub fn format_date_time(seconds: i64) -> String {
-    format_date(seconds)
-}
-
 pub fn format_date_only(seconds: i64) -> String {
     let text = format_date(seconds);
     text.get(..10).unwrap_or(&text).to_string()
@@ -1472,7 +1468,7 @@ mod tests {
 
     #[test]
     fn date_presentations_keep_the_existing_default() {
-        assert_eq!(format_date_time(1_700_000_000), "2023-11-14 22:13");
+        assert_eq!(format_date(1_700_000_000), "2023-11-14 22:13");
         assert_eq!(format_date_only(1_700_000_000), "2023-11-14");
         assert_eq!(relative_at(1_700_000_000, 1_700_000_030), "刚刚");
         assert_eq!(relative_at(1_700_000_000, 1_700_000_300), "5 分钟前");

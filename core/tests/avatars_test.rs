@@ -125,12 +125,9 @@ fn bind_avatars(f: &ActionFixture, fetcher: Arc<FakeFetcher>, clock: Clock, noti
     f.service.bind_data_dir(data.root.clone()).unwrap();
     f.service.set_clock(clock.clone());
     if enabled {
-        let mut changes = serde_json::Map::new();
-        changes.insert("repository.commits.fetchAvatars".into(), serde_json::json!(true));
-        f.service.update_settings(UpdateSettingsRequest { request_id: "enable".into(), changes, ui_state: None }).unwrap();
+        let fetcher: Arc<dyn Fetcher> = fetcher;
+        f.service.set_avatars(AvatarService::new(data.root.join("avatars"), fetcher, clock, notifier));
     }
-    let fetcher: Arc<dyn Fetcher> = fetcher;
-    f.service.set_avatars(AvatarService::new(data.root.join("avatars"), fetcher, clock, notifier));
     data
 }
 

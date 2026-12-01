@@ -55,58 +55,6 @@ mod avatar_data_url {
     }
 }
 
-mod settings_map {
-    use super::*;
-    fn valid(v: &serde_json::Map<String, serde_json::Value>) -> bool { v.len() <= 77 }
-    pub fn serialize<S: Serializer>(v: &serde_json::Map<String, serde_json::Value>, s: S) -> Result<S::Ok, S::Error> {
-        if !valid(v) { return Err(serde::ser::Error::custom("at most 77 settings")); }
-        v.serialize(s)
-    }
-    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<serde_json::Map<String, serde_json::Value>, D::Error> {
-        let v = serde_json::Map::<String, serde_json::Value>::deserialize(d)?;
-        if !valid(&v) { return Err(serde::de::Error::custom("at most 77 settings")); }
-        Ok(v)
-    }
-}
-
-/// `SettingsResult.values` carries effective values; both serialization
-/// directions validate every present key and value against the SETTINGS table
-/// (spec 3.1). Keys absent from the table and values failing their rule are
-/// rejected; the table itself is not required to be complete in either
-/// direction, so two-key contract samples still round-trip.
-mod settings_values {
-    use super::*;
-    pub fn serialize<S: Serializer>(v: &serde_json::Map<String, serde_json::Value>, s: S) -> Result<S::Ok, S::Error> {
-        if v.len() > 77 { return Err(serde::ser::Error::custom("at most 77 settings")); }
-        for (key, value) in v {
-            if let Err(e) = crate::settings::validate(key, value) { return Err(serde::ser::Error::custom(e.message)); }
-        }
-        v.serialize(s)
-    }
-    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<serde_json::Map<String, serde_json::Value>, D::Error> {
-        let v = serde_json::Map::<String, serde_json::Value>::deserialize(d)?;
-        if v.len() > 77 { return Err(serde::de::Error::custom("at most 77 settings")); }
-        for (key, value) in &v {
-            if let Err(e) = crate::settings::validate(key, value) { return Err(serde::de::Error::custom(e.message)); }
-        }
-        Ok(v)
-    }
-}
-
-mod explicit_keys {
-    use super::*;
-    fn valid(v: &[String]) -> bool { v.len() <= 77 && v.windows(2).all(|w| w[0] < w[1]) }
-    pub fn serialize<S: Serializer>(v: &[String], s: S) -> Result<S::Ok, S::Error> {
-        if !valid(v) { return Err(serde::ser::Error::custom("explicit keys must be sorted and unique")); }
-        v.serialize(s)
-    }
-    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
-        let v = Vec::<String>::deserialize(d)?;
-        if !valid(&v) { return Err(serde::de::Error::custom("explicit keys must be sorted and unique")); }
-        Ok(v)
-    }
-}
-
 validated_object!(IssueLinkingConfig,IssueLinkingConfigWire,"IssueLinkingConfig",{
     #[serde(with = "issue_text")] pub issue: String,
     #[serde(with = "issue_url")] pub url: String,
@@ -115,23 +63,160 @@ impl IssueLinkingConfig {
     fn validate(&self) -> Result<(), &'static str> { Ok(()) }
 }
 
-validated_object!(UiState,UiStateWire,"UiState",{
-    pub always_accept_checkout_commit: bool,
-    #[serde(deserialize_with = "required_nullable")] pub issue_linking_config: Option<IssueLinkingConfig>,
-    pub push_tag_skip_remote_check: bool,
-    pub find_case_sensitive: bool,
-    pub find_regex: bool,
-    pub find_open_commit_details: bool,
-});
-impl UiState {
-    fn validate(&self) -> Result<(), &'static str> { Ok(()) }
+strict_scalar! {
+#[serde(rename_all = "camelCase")]
+enum CommitOrder "CommitOrder" { Date, AuthorDate, Topo }
 }
-impl Default for UiState {
+impl Default for CommitOrder {
+    fn default() -> Self { Self::Date }
+}
+
+strict_scalar! {
+#[serde(rename_all = "lowercase")]
+enum TimestampSource "TimestampSource" { Author, Commit }
+}
+impl Default for TimestampSource {
+    fn default() -> Self { Self::Author }
+}
+
+strict_scalar! {
+#[serde(rename_all = "camelCase")]
+enum DateDisplay "DateDisplay" { UtcDay, UtcTimestamp, Relative }
+}
+impl Default for DateDisplay {
+    fn default() -> Self { Self::UtcDay }
+}
+
+/// The four TreeRing-native preference groups. Missing fields load as their
+/// defaults; unknown fields are rejected at the contract boundary.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
+pub struct TimelinePreferences {
+    pub commit_order: CommitOrder,
+    pub timestamp_source: TimestampSource,
+    pub date_display: DateDisplay,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
+pub struct RowsPreferences {
+    pub show_author: bool,
+    pub show_date: bool,
+    pub show_remote_branches: bool,
+    pub show_tags: bool,
+    pub first_parent_only: bool,
+}
+
+impl Default for RowsPreferences {
     fn default() -> Self {
-        Self { always_accept_checkout_commit: false, issue_linking_config: None,
-            push_tag_skip_remote_check: false, find_case_sensitive: false, find_regex: false,
-            find_open_commit_details: false }
+        Self {
+            show_author: true,
+            show_date: true,
+            show_remote_branches: true,
+            show_tags: true,
+            first_parent_only: false,
+        }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
+pub struct SearchPreferences {
+    pub find_shortcut: String,
+    pub case_sensitive: bool,
+    pub regex: bool,
+}
+
+impl Default for SearchPreferences {
+    fn default() -> Self {
+        Self { find_shortcut: "F".into(), case_sensitive: false, regex: false }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
+pub struct DiscoveryPreferences {
+    pub scan_depth: u8,
+}
+
+impl Default for DiscoveryPreferences {
+    fn default() -> Self { Self { scan_depth: 3 } }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
+pub struct Preferences {
+    pub timeline: TimelinePreferences,
+    pub rows: RowsPreferences,
+    pub search: SearchPreferences,
+    pub discovery: DiscoveryPreferences,
+}
+
+impl Preferences {
+    /// Apply only the fields present in a patch, preserving every other value.
+    pub fn apply_patch(&mut self, patch: &PreferencesPatch) {
+        if let Some(timeline) = &patch.timeline {
+            if let Some(value) = timeline.commit_order { self.timeline.commit_order = value; }
+            if let Some(value) = timeline.timestamp_source { self.timeline.timestamp_source = value; }
+            if let Some(value) = timeline.date_display { self.timeline.date_display = value; }
+        }
+        if let Some(rows) = &patch.rows {
+            if let Some(value) = rows.show_author { self.rows.show_author = value; }
+            if let Some(value) = rows.show_date { self.rows.show_date = value; }
+            if let Some(value) = rows.show_remote_branches { self.rows.show_remote_branches = value; }
+            if let Some(value) = rows.show_tags { self.rows.show_tags = value; }
+            if let Some(value) = rows.first_parent_only { self.rows.first_parent_only = value; }
+        }
+        if let Some(search) = &patch.search {
+            if let Some(value) = &search.find_shortcut { self.search.find_shortcut.clone_from(value); }
+            if let Some(value) = search.case_sensitive { self.search.case_sensitive = value; }
+            if let Some(value) = search.regex { self.search.regex = value; }
+        }
+        if let Some(discovery) = &patch.discovery {
+            if let Some(value) = discovery.scan_depth { self.discovery.scan_depth = value; }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
+pub struct TimelinePatch {
+    #[serde(skip_serializing_if = "Option::is_none")] pub commit_order: Option<CommitOrder>,
+    #[serde(skip_serializing_if = "Option::is_none")] pub timestamp_source: Option<TimestampSource>,
+    #[serde(skip_serializing_if = "Option::is_none")] pub date_display: Option<DateDisplay>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
+pub struct RowsPatch {
+    #[serde(skip_serializing_if = "Option::is_none")] pub show_author: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")] pub show_date: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")] pub show_remote_branches: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")] pub show_tags: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")] pub first_parent_only: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
+pub struct SearchPatch {
+    #[serde(skip_serializing_if = "Option::is_none")] pub find_shortcut: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")] pub case_sensitive: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")] pub regex: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
+pub struct DiscoveryPatch {
+    #[serde(skip_serializing_if = "Option::is_none")] pub scan_depth: Option<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
+pub struct PreferencesPatch {
+    #[serde(skip_serializing_if = "Option::is_none")] pub timeline: Option<TimelinePatch>,
+    #[serde(skip_serializing_if = "Option::is_none")] pub rows: Option<RowsPatch>,
+    #[serde(skip_serializing_if = "Option::is_none")] pub search: Option<SearchPatch>,
+    #[serde(skip_serializing_if = "Option::is_none")] pub discovery: Option<DiscoveryPatch>,
 }
 
 strict_request! {
@@ -141,22 +226,19 @@ struct GetSettingsRequest "GetSettingsRequest" {
 }
 }
 
-validated_object!(SettingsResult,SettingsResultWire,"SettingsResult",{
-    #[serde(with = "settings_values")] pub values: serde_json::Map<String, serde_json::Value>,
-    #[serde(with = "explicit_keys")] pub explicit: Vec<String>,
-    pub ui_state: UiState,
-    #[serde(with = "warnings")] pub warnings: Vec<Warning>,
-});
-impl SettingsResult {
-    fn validate(&self) -> Result<(), &'static str> { Ok(()) }
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SettingsResult {
+    pub preferences: Preferences,
+    #[serde(with = "warnings")]
+    pub warnings: Vec<Warning>,
 }
 
 strict_request! {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct UpdateSettingsRequest "UpdateSettingsRequest" {
     #[serde(with = "request_id")] pub request_id: String,
-    #[serde(with = "settings_map")] pub changes: serde_json::Map<String, serde_json::Value>,
-    #[serde(deserialize_with = "required_nullable")] pub ui_state: Option<UiState>,
+    pub changes: PreferencesPatch,
 }
 }
 

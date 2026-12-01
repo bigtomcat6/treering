@@ -28,9 +28,10 @@ use treering_core::git::NativeRef;
 
 use find::{FindDisplay, FindOptions, child_row, find_matches, parent_row};
 use settings::{
-    Confirmed, CoreSettings, KEY_DATE_FORMAT, KEY_DATE_TYPE, KEY_FIRST_PARENT, KEY_ORDER,
-    KEY_REMOTE_BRANCHES, KEY_TAGS, is_reserved_find_letter,
+    Confirmed, CoreSettings, date_display_label, next_date_display, patch_rows, patch_search,
+    patch_timeline, is_reserved_find_letter,
 };
+use treering_core::types::{CommitOrder, PreferencesPatch, TimestampSource};
 
 const BAR_BG: u32 = 0x1e2126;
 const FIELD_BG: u32 = 0x141619;
@@ -379,8 +380,8 @@ impl FindBar {
         };
         let display = self.app.read_with(cx, |state, _| state.display());
         let options = FindOptions {
-            case_sensitive: self.confirmed.ui.find_case_sensitive,
-            regex: self.confirmed.ui.find_regex,
+            case_sensitive: self.confirmed.preferences.search.case_sensitive,
+            regex: self.confirmed.preferences.search.regex,
         };
         let find_display = FindDisplay {
             show_author: display.show_author,
@@ -647,15 +648,13 @@ impl FindBar {
     }
 
     fn toggle_case(&mut self, cx: &mut Context<Self>) {
-        let mut ui = self.confirmed.ui.clone();
-        ui.find_case_sensitive = !ui.find_case_sensitive;
-        self.update_ui(ui, cx);
+        let next = !self.confirmed.preferences.search.case_sensitive;
+        self.update_preferences(patch_search(Some(next), None), cx);
     }
 
     fn toggle_regex(&mut self, cx: &mut Context<Self>) {
-        let mut ui = self.confirmed.ui.clone();
-        ui.find_regex = !ui.find_regex;
-        self.update_ui(ui, cx);
+        let next = !self.confirmed.preferences.search.regex;
+        self.update_preferences(patch_search(None, Some(next)), cx);
     }
 
     fn persist(
@@ -679,53 +678,11 @@ impl FindBar {
         }
     }
 
-    fn update_ui(&mut self, ui: treering_core::types::UiState, cx: &mut Context<Self>) {
-        match self.persist(|backend| backend.update_ui(ui.clone()), cx) {
-            Some(true) => {}
-            Some(false) => return,
-            None => self.confirmed.ui = ui,
-        }
-        let snapshot = self.app.read_with(cx, |state, _| state.graph());
-        self.recompute(false, snapshot.as_ref(), cx);
-    }
-
-    fn update_text(&mut self, key: &str, value: &str, cx: &mut Context<Self>) -> bool {
-        match self.persist(|backend| backend.update_text(key, value), cx) {
+    fn update_preferences(&mut self, patch: PreferencesPatch, cx: &mut Context<Self>) -> bool {
+        match self.persist(|backend| backend.update(patch.clone()), cx) {
             Some(true) => {}
             Some(false) => return false,
-            None if !self.confirmed.set_text(key, value) => return false,
-            None => {}
-        }
-        self.apply_confirmed(cx);
-        self.sync(cx);
-        cx.notify();
-        true
-    }
-
-    fn update_bool(&mut self, key: &str, value: bool, cx: &mut Context<Self>) -> bool {
-        match self.persist(|backend| backend.update_bool(key, value), cx) {
-            Some(true) => {}
-            Some(false) => return false,
-            None if !self.confirmed.set_bool(key, value) => return false,
-            None => {}
-        }
-        self.apply_confirmed(cx);
-        self.sync(cx);
-        cx.notify();
-        true
-    }
-
-    fn update_columns(
-        &mut self,
-        show_date: bool,
-        show_author: bool,
-        show_commit: bool,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        match self.persist(|backend| backend.update_columns(show_date, show_author, show_commit), cx) {
-            Some(true) => {}
-            Some(false) => return false,
-            None => self.confirmed.set_columns(show_date, show_author, show_commit),
+            None => self.confirmed.apply_patch(&patch),
         }
         self.apply_confirmed(cx);
         self.sync(cx);
@@ -734,52 +691,40 @@ impl FindBar {
     }
 
     fn cycle_date_format(&mut self, cx: &mut Context<Self>) {
-        let next = self.confirmed.date_format.next();
-        self.update_text(KEY_DATE_FORMAT, next.value(), cx);
+        let next = next_date_display(self.confirmed.preferences.timeline.date_display);
+        self.update_preferences(patch_timeline(None, None, Some(next)), cx);
     }
 
     fn toggle_author(&mut self, cx: &mut Context<Self>) {
-        let show_author = !self.confirmed.show_author;
-        self.update_columns(
-            self.confirmed.show_date,
-            show_author,
-            self.confirmed.show_commit,
-            cx,
-        );
+        let next = !self.confirmed.preferences.rows.show_author;
+        self.update_preferences(patch_rows(Some(next), None, None, None, None), cx);
     }
 
     fn toggle_date(&mut self, cx: &mut Context<Self>) {
-        let show_date = !self.confirmed.show_date;
-        self.update_columns(
-            show_date,
-            self.confirmed.show_author,
-            self.confirmed.show_commit,
-            cx,
-        );
+        let next = !self.confirmed.preferences.rows.show_date;
+        self.update_preferences(patch_rows(None, Some(next), None, None, None), cx);
     }
 
     fn cycle_order(&mut self, cx: &mut Context<Self>) {
-        use treering_graph::CommitOrderSetting;
-        let next = match self.confirmed.graph.commit_order {
-            CommitOrderSetting::Date => "author-date",
-            CommitOrderSetting::AuthorDate => "topo",
-            CommitOrderSetting::Topo => "date",
+        let next = match self.confirmed.preferences.timeline.commit_order {
+            CommitOrder::Date => CommitOrder::AuthorDate,
+            CommitOrder::AuthorDate => CommitOrder::Topo,
+            CommitOrder::Topo => CommitOrder::Date,
         };
-        self.update_text(KEY_ORDER, next, cx);
+        self.update_preferences(patch_timeline(Some(next), None, None), cx);
     }
 
     fn toggle_first_parent(&mut self, cx: &mut Context<Self>) {
-        let next = !self.confirmed.graph.only_follow_first_parent;
-        self.update_bool(KEY_FIRST_PARENT, next, cx);
+        let next = !self.confirmed.preferences.rows.first_parent_only;
+        self.update_preferences(patch_rows(None, None, None, None, Some(next)), cx);
     }
 
     fn toggle_date_type(&mut self, cx: &mut Context<Self>) {
-        use treering_graph::DateTypeSetting;
-        let next = match self.confirmed.graph.date_type {
-            DateTypeSetting::AuthorDate => "Commit Date",
-            DateTypeSetting::CommitDate => "Author Date",
+        let next = match self.confirmed.preferences.timeline.timestamp_source {
+            TimestampSource::Author => TimestampSource::Commit,
+            TimestampSource::Commit => TimestampSource::Author,
         };
-        self.update_text(KEY_DATE_TYPE, next, cx);
+        self.update_preferences(patch_timeline(None, Some(next), None), cx);
     }
 
     fn hide_filtered_kind(&mut self, kind: RefType) {
@@ -796,23 +741,23 @@ impl FindBar {
     }
 
     fn toggle_remotes(&mut self, cx: &mut Context<Self>) {
-        let next = !self.confirmed.graph.show_remote_branches;
+        let next = !self.confirmed.preferences.rows.show_remote_branches;
         let previous = self.branch_filter.clone();
         if !next {
             self.hide_filtered_kind(RefType::Remote);
         }
-        if !self.update_bool(KEY_REMOTE_BRANCHES, next, cx) {
+        if !self.update_preferences(patch_rows(None, None, Some(next), None, None), cx) {
             self.branch_filter = previous;
         }
     }
 
     fn toggle_tags(&mut self, cx: &mut Context<Self>) {
-        let next = !self.confirmed.graph.show_tags;
+        let next = !self.confirmed.preferences.rows.show_tags;
         let previous = self.branch_filter.clone();
         if !next {
             self.hide_filtered_kind(RefType::Tag);
         }
-        if !self.update_bool(KEY_TAGS, next, cx) {
+        if !self.update_preferences(patch_rows(None, None, None, Some(next), None), cx) {
             self.branch_filter = previous;
         }
     }
@@ -1035,8 +980,8 @@ impl FindBar {
             .filter(|reference| {
                 reference.symbolic_target.is_none()
                     && match reference.kind {
-                        RefType::Remote => self.confirmed.graph.show_remote_branches,
-                        RefType::Tag => self.confirmed.graph.show_tags,
+                        RefType::Remote => self.confirmed.preferences.rows.show_remote_branches,
+                        RefType::Tag => self.confirmed.preferences.rows.show_tags,
                         RefType::Head => true,
                     }
             })
@@ -1214,19 +1159,17 @@ fn chip(label: String, active: bool, enabled: bool, selector: String) -> gpui::S
 }
 
 fn order_label(confirmed: &Confirmed) -> &'static str {
-    use treering_graph::CommitOrderSetting;
-    match confirmed.graph.commit_order {
-        CommitOrderSetting::Date => "Date",
-        CommitOrderSetting::AuthorDate => "Auth",
-        CommitOrderSetting::Topo => "Topo",
+    match confirmed.preferences.timeline.commit_order {
+        CommitOrder::Date => "Date",
+        CommitOrder::AuthorDate => "Auth",
+        CommitOrder::Topo => "Topo",
     }
 }
 
 fn date_type_label(confirmed: &Confirmed) -> &'static str {
-    use treering_graph::DateTypeSetting;
-    match confirmed.graph.date_type {
-        DateTypeSetting::AuthorDate => "A-Date",
-        DateTypeSetting::CommitDate => "C-Date",
+    match confirmed.preferences.timeline.timestamp_source {
+        TimestampSource::Author => "A-Date",
+        TimestampSource::Commit => "C-Date",
     }
 }
 
@@ -1359,37 +1302,37 @@ impl FindBar {
         } else {
             format!("find-status-{current}-of-{total}")
         };
-        let case_selector = if self.confirmed.ui.find_case_sensitive {
+        let case_selector = if self.confirmed.preferences.search.case_sensitive {
             "find-case-on"
         } else {
             "find-case-off"
         };
-        let regex_selector = if self.confirmed.ui.find_regex {
+        let regex_selector = if self.confirmed.preferences.search.regex {
             "find-regex-on"
         } else {
             "find-regex-off"
         };
-        let author_selector = if self.confirmed.show_author {
+        let author_selector = if self.confirmed.preferences.rows.show_author {
             "find-author-on"
         } else {
             "find-author-off"
         };
-        let date_selector = if self.confirmed.show_date {
+        let date_selector = if self.confirmed.preferences.rows.show_date {
             "find-date-on"
         } else {
             "find-date-off"
         };
-        let remote_selector = if self.confirmed.graph.show_remote_branches {
+        let remote_selector = if self.confirmed.preferences.rows.show_remote_branches {
             "find-remotes-on"
         } else {
             "find-remotes-off"
         };
-        let tags_selector = if self.confirmed.graph.show_tags {
+        let tags_selector = if self.confirmed.preferences.rows.show_tags {
             "find-tags-on"
         } else {
             "find-tags-off"
         };
-        let first_parent_selector = if self.confirmed.graph.only_follow_first_parent {
+        let first_parent_selector = if self.confirmed.preferences.rows.first_parent_only {
             "find-first-parent-on"
         } else {
             "find-first-parent-off"
@@ -1409,7 +1352,7 @@ impl FindBar {
             "find-child-disabled"
         };
         let branch_summary = self.branch_summary();
-        let date_format_label = self.confirmed.date_format.label();
+        let date_format_label = date_display_label(self.confirmed.preferences.timeline.date_display);
         let date_format_selector = format!("find-date-format-{}", date_format_label);
         let order = order_label(&self.confirmed);
         let date_type = date_type_label(&self.confirmed);
@@ -1533,7 +1476,7 @@ impl FindBar {
             .child(
                 chip(
                     "Aa".to_string(),
-                    self.confirmed.ui.find_case_sensitive,
+                    self.confirmed.preferences.search.case_sensitive,
                     true,
                     case_selector.to_string(),
                 )
@@ -1542,7 +1485,7 @@ impl FindBar {
             .child(
                 chip(
                     ".*".to_string(),
-                    self.confirmed.ui.find_regex,
+                    self.confirmed.preferences.search.regex,
                     true,
                     regex_selector.to_string(),
                 )
@@ -1560,7 +1503,7 @@ impl FindBar {
             .child(
                 chip(
                     "Au".to_string(),
-                    self.confirmed.show_author,
+                    self.confirmed.preferences.rows.show_author,
                     true,
                     author_selector.to_string(),
                 )
@@ -1569,7 +1512,7 @@ impl FindBar {
             .child(
                 chip(
                     "Da".to_string(),
-                    self.confirmed.show_date,
+                    self.confirmed.preferences.rows.show_date,
                     true,
                     date_selector.to_string(),
                 )
@@ -1582,7 +1525,7 @@ impl FindBar {
             .child(
                 chip(
                     "1st".to_string(),
-                    self.confirmed.graph.only_follow_first_parent,
+                    self.confirmed.preferences.rows.first_parent_only,
                     true,
                     first_parent_selector.to_string(),
                 )
@@ -1600,7 +1543,7 @@ impl FindBar {
             .child(
                 chip(
                     "Remote hist".to_string(),
-                    self.confirmed.graph.show_remote_branches,
+                    self.confirmed.preferences.rows.show_remote_branches,
                     true,
                     remote_selector.to_string(),
                 )
@@ -1609,7 +1552,7 @@ impl FindBar {
             .child(
                 chip(
                     "Tag hist".to_string(),
-                    self.confirmed.graph.show_tags,
+                    self.confirmed.preferences.rows.show_tags,
                     true,
                     tags_selector.to_string(),
                 )
@@ -1991,11 +1934,17 @@ mod tests {
             "display changes must not request a core reload"
         );
 
-        click(cx, "find-date-format-Date");
-        assert!(cx.debug_bounds("find-date-format-Day").is_some());
         assert_eq!(
             state.read_with(cx, |state, _| (state.display().format_date)(1_700_000_000)),
-            "2023-11-14"
+            "2023-11-14",
+            "the visible date defaults to the UTC calendar day"
+        );
+        click(cx, "find-date-format-Day");
+        assert!(cx.debug_bounds("find-date-format-Time").is_some());
+        assert_eq!(
+            state.read_with(cx, |state, _| (state.display().format_date)(1_700_000_000)),
+            "2023-11-14 22:13",
+            "the full timestamp remains selectable"
         );
         assert_eq!(
             state.read_with(cx, |state, _| state.selected_oid().map(str::to_string)),
@@ -2329,18 +2278,16 @@ mod tests {
             cx.add_window_view(|window, cx| FindBar::new(state, Some(Ok(backend)), window, cx));
         find.update(window, |find, cx| find.toggle_case(cx));
         find.update(window, |find, cx| find.toggle_regex(cx));
-        let saved = fs::read_to_string(dir.0.join("settings.json")).expect("read saved find options");
-        assert!(saved.contains("\"findCaseSensitive\":true"));
-        assert!(saved.contains("\"findRegex\":true"));
+        let saved = fs::read_to_string(dir.0.join("preferences-v1.json")).expect("read saved find options");
+        assert!(saved.contains("\"caseSensitive\":true"));
+        assert!(saved.contains("\"regex\":true"));
     }
 
     #[gpui::test]
     fn a_contending_instance_searches_and_refuses_to_claim_a_save(cx: &mut TestAppContext) {
         let dir = TempDir::new();
         let owner = CoreSettings::open(dir.0.clone()).expect("open owner");
-        let mut non_default = owner.load().unwrap().ui;
-        non_default.find_case_sensitive = true;
-        owner.update_ui(non_default).unwrap();
+        owner.update(patch_search(Some(true), None)).unwrap();
         let contender = CoreSettings::open(dir.0.clone());
         assert!(contender.is_err());
         let state = cx.new(|cx| AppState::new("fixture".into(), Jobs::default(), cx));
@@ -2352,17 +2299,17 @@ mod tests {
             FindBar::new(state.clone(), Some(contender), window, cx)
         });
         assert!(cx.debug_bounds("find-settings-error").is_some());
-        assert!(!find.read_with(cx, |bar, _| bar.confirmed.ui.find_case_sensitive));
+        assert!(!find.read_with(cx, |bar, _| bar.confirmed.preferences.search.case_sensitive));
         find.update(cx, |bar, cx| bar.set_query("fixture".to_string(), cx));
         settle(&find, cx);
         assert!(cx.debug_bounds("find-status-1-of-2").is_some());
         click(cx, "find-regex-off");
         assert!(
-            !find.read_with(cx, |bar, _| bar.confirmed.ui.find_regex),
+            !find.read_with(cx, |bar, _| bar.confirmed.preferences.search.regex),
             "a refused save must leave the live confirmed option untouched"
         );
         let loaded = owner.load().expect("owner still reads");
-        assert!(!loaded.ui.find_regex);
+        assert!(!loaded.preferences.search.regex);
     }
 
     struct TempDir(PathBuf);

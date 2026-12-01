@@ -45,8 +45,6 @@ scalar_string_only!(scalar_history_mode, HistoryMode, "initial", "Initial");
 scalar_string_only!(scalar_head_kind, HeadKind, "attached", "Attached");
 scalar_string_only!(scalar_history_state, HistoryState, "emptyRepository", "EmptyRepository");
 scalar_string_only!(scalar_git_state, GitState, "ready", "Ready");
-scalar_string_only!(scalar_graph_style, GraphStyle, "rounded", "Rounded");
-scalar_string_only!(scalar_date_format, DateFormat, "Date & Time", "date & time");
 scalar_string_only!(scalar_error_code, ErrorCode, "invalidRequest", "InvalidRequest");
 
 fn reject_duplicate<T: DeserializeOwned>(raw: &str) {
@@ -189,7 +187,6 @@ fn fixtures_roundtrip_and_defaults_match() {
     roundtrip::<Bootstrap>(&fixtures["bootstrap"]);
     roundtrip::<AddProjectResult>(&fixtures["cancelled"]);
     roundtrip::<Reply<HistoryResult>>(&fixtures["reply"]);
-    assert_eq!(serde_json::to_value(Defaults::default()).unwrap(), fixtures["bootstrap"]["defaults"]);
 }
 
 #[test]
@@ -254,13 +251,10 @@ fn js_numbers_are_safe_and_diff_patch_is_status_bound() {
 }
 
 #[test]
-fn palette_and_warning_lists_are_bounded_at_runtime() {
-    let mut defaults = Defaults::default();
-    defaults.graph_colours.pop();
-    assert!(serde_json::to_value(&defaults).is_err());
+fn warning_lists_are_bounded_at_runtime() {
     let mut value = json!({"git":"missing","gitVersion":null,"displayGitPath":null,
-        "defaults":Defaults::default(),"activeRepo":null,"diagnostics":[]});
-    value["defaults"]["graphColours"] = json!(["red"]);
+        "activeRepo":null,"diagnostics":[]});
+    value["diagnostics"] = json!(vec![json!({"code":"c","message":"m"}); 33]);
     assert!(serde_json::from_value::<Bootstrap>(value).is_err());
     let mut history: HistoryResult = serde_json::from_str::<Value>(include_str!("../../tests/fixtures/contracts.json"))
         .and_then(|v| serde_json::from_value(v["emptyHistory"].clone())).unwrap();

@@ -18,7 +18,9 @@ pub(crate) struct RepoStateStore {
 
 struct Record {
     state: RepoState,
-    last_import_at: u64,
+    /// The removed legacy import channel is ignored but retained when present
+    /// so reading and unrelated writes never discard native repository data.
+    last_import_at: Option<u64>,
 }
 
 /// Store keys are the repository root bytes as lowercase hex (SP5 `repo_key`).
@@ -45,11 +47,12 @@ fn parse(value: Option<Value>) -> (BTreeMap<String, Record>, HashSet<String>) {
         let Some(object) = entry.as_object() else { invalid_entry(); continue; };
         let Some(state_value) = object.get("state") else { invalid_entry(); continue; };
         let Ok(state) = serde_json::from_value::<RepoState>(state_value.clone()) else { invalid_entry(); continue; };
-        let Some(last_import_at) = object.get("lastImportAt").and_then(Value::as_u64) else { invalid_entry(); continue; };
-        if last_import_at > MAX_SAFE_INTEGER as u64 {
-            invalid_entry();
-            continue;
-        }
+        // `lastImportAt` belongs to the removed repository-config import
+        // channel. It is obsolete on native data: a missing, malformed or
+        // oversized value is ignored instead of invalidating the record, and a
+        // valid value is preserved verbatim on unrelated writes.
+        let last_import_at = object.get("lastImportAt").and_then(Value::as_u64)
+            .filter(|value| *value <= MAX_SAFE_INTEGER as u64);
         repos.insert(key.clone(), Record { state, last_import_at });
     }
     (repos, invalid)
@@ -62,7 +65,9 @@ fn to_value(repos: &BTreeMap<String, Record>) -> Result<Value, AppError> {
             .map_err(|e| error(ErrorCode::InvalidRequest, &format!("仓库状态字段不合法：{e}")))?;
         let mut item = Map::new();
         item.insert("state".into(), state);
-        item.insert("lastImportAt".into(), Value::from(record.last_import_at));
+        if let Some(last_import_at) = record.last_import_at {
+            item.insert("lastImportAt".into(), Value::from(last_import_at));
+        }
         all.insert(key.clone(), Value::Object(item));
     }
     let mut root = Map::new();
@@ -150,7 +155,7 @@ impl RepoStateStore {
         Ok((names, capped(warnings)))
     }
 
-    pub(crate) fn get(&self, repo: &str) -> Result<(RepoState, u64, Vec<Warning>), AppError> {
+    pub(crate) fn get(&self, repo: &str) -> Result<(RepoState, Vec<Warning>), AppError> {
         let loaded = self.store.load()?;
         let (repos, invalid) = parse(loaded.value);
         let mut warnings = loaded.warnings;
@@ -158,31 +163,17 @@ impl RepoStateStore {
             warnings.push(warning());
         }
         Ok(match repos.get(repo) {
-            Some(record) => (record.state.clone(), record.last_import_at, warnings),
-            None => (RepoState::default(), 0, warnings),
+            Some(record) => (record.state.clone(), warnings),
+            None => (RepoState::default(), warnings),
         })
     }
 
-    /// Replace the repository's state while keeping its `lastImportAt`, and
-    /// return the preserved value.
-    pub(crate) fn put(&self, repo: &str, state: &RepoState) -> Result<u64, AppError> {
+    /// Replace the repository's state while preserving the obsolete import
+    /// field when the native record already carries one.
+    pub(crate) fn put(&self, repo: &str, state: &RepoState) -> Result<(), AppError> {
         let mut repos = self.load()?;
-        let last_import_at = repos.get(repo).map(|record| record.last_import_at).unwrap_or(0);
+        let last_import_at = repos.get(repo).and_then(|record| record.last_import_at);
         repos.insert(repo.to_owned(), Record { state: state.clone(), last_import_at });
-        self.store.save(&to_value(&repos)?)?;
-        Ok(last_import_at)
-    }
-
-    /// Record an import for a repository, creating its default state when it
-    /// has no record yet.
-    #[allow(dead_code)] // consumed by Task 3 (repo config import)
-    pub(crate) fn set_last_import(&self, repo: &str, at: u64) -> Result<(), AppError> {
-        if at > MAX_SAFE_INTEGER as u64 {
-            return Err(error(ErrorCode::InvalidRequest, "lastImportAt 超出安全整数"));
-        }
-        let mut repos = self.load()?;
-        let record = repos.entry(repo.to_owned()).or_insert_with(|| Record { state: RepoState::default(), last_import_at: 0 });
-        record.last_import_at = at;
         self.store.save(&to_value(&repos)?)
     }
 }
@@ -218,26 +209,70 @@ mod tests {
     }
 
     #[test]
-    fn put_keeps_last_import_at_and_set_creates_default_state() {
+    fn put_creates_and_updates_records_without_an_import_channel() {
         let dir = TestRepo::empty();
         let store = RepoStateStore::open(&dir.root);
         let key = repo_key(Path::new("/a"));
         let fresh = repo_key(Path::new("/b"));
         let mut state = RepoState::default();
         state.show_tags = Override::Disabled;
-        assert_eq!(store.put(&key, &state).unwrap(), 0);
-        store.set_last_import(&key, 1_700_000_000_000).unwrap();
+        store.put(&key, &state).unwrap();
         state.name = Some("Renamed".into());
-        assert_eq!(store.put(&key, &state).unwrap(), 1_700_000_000_000);
-        let (read, last, warnings) = store.get(&key).unwrap();
+        store.put(&key, &state).unwrap();
+        let (read, warnings) = store.get(&key).unwrap();
         assert_eq!(read, state);
-        assert_eq!(last, 1_700_000_000_000);
         assert!(warnings.is_empty());
 
-        store.set_last_import(&fresh, 7).unwrap();
-        let (read, last, _) = store.get(&fresh).unwrap();
+        let (read, _) = store.get(&fresh).unwrap();
         assert_eq!(read, RepoState::default());
-        assert_eq!(last, 7);
+        let file: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.root.join("repo-states.json")).unwrap()).unwrap();
+        assert!(file["repos"][&key]["lastImportAt"].is_null(), "new native records do not grow an import field");
+    }
+
+    #[test]
+    fn obsolete_last_import_at_is_ignored_but_preserved_on_update() {
+        let dir = TestRepo::empty();
+        let key = repo_key(Path::new("/a"));
+        let mut state = RepoState::default();
+        state.name = Some("Stored".into());
+        std::fs::write(
+            dir.root.join("repo-states.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "version": 1,
+                "repos": {&key: {"state": serde_json::to_value(&state).unwrap(), "lastImportAt": 42}}
+            })).unwrap(),
+        ).unwrap();
+
+        let store = RepoStateStore::open(&dir.root);
+        let (read, warnings) = store.get(&key).unwrap();
+        assert_eq!(read, state);
+        assert!(warnings.is_empty(), "the obsolete field never invalidates a native record");
+
+        state.name = Some("Renamed".into());
+        store.put(&key, &state).unwrap();
+        let file: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.root.join("repo-states.json")).unwrap()).unwrap();
+        assert_eq!(file["repos"][&key]["lastImportAt"], 42, "an unrelated write preserves the obsolete native value");
+        assert_eq!(file["repos"][&key]["state"]["name"], "Renamed");
+    }
+
+    #[test]
+    fn malformed_obsolete_import_field_is_ignored() {
+        let dir = TestRepo::empty();
+        let key = repo_key(Path::new("/a"));
+        let state = RepoState::default();
+        for value in [serde_json::json!("invalid"), serde_json::json!(9_007_199_254_740_992u64)] {
+            std::fs::write(
+                dir.root.join("repo-states.json"),
+                serde_json::to_vec(&serde_json::json!({
+                    "version": 1,
+                    "repos": {&key: {"state": serde_json::to_value(&state).unwrap(), "lastImportAt": value}}
+                })).unwrap(),
+            ).unwrap();
+            let store = RepoStateStore::open(&dir.root);
+            let (read, warnings) = store.get(&key).unwrap();
+            assert_eq!(read, state);
+            assert!(warnings.is_empty(), "obsolete data must not invalidate the record");
+        }
     }
 
     #[test]
@@ -372,12 +407,10 @@ mod repo_name_tests {
         let mut state = RepoState::default();
         state.name = Some("Stored".into());
         store.put(key.as_str(), &state).unwrap();
-        store.set_last_import(key.as_str(), 42).unwrap();
         let (names, _) = store.get_names(&[key.clone()]).unwrap();
         assert_eq!(names[0].name.as_deref(), Some("Stored"));
-        let (read, last, _) = store.get(key.as_str()).unwrap();
+        let (read, _) = store.get(key.as_str()).unwrap();
         assert_eq!(read, state);
-        assert_eq!(last, 42);
 
         state.name = None;
         store.put(key.as_str(), &state).unwrap();
@@ -387,9 +420,8 @@ mod repo_name_tests {
         let reopened = RepoStateStore::open(&dir.root);
         let (names, _) = reopened.get_names(&[key.clone()]).unwrap();
         assert_eq!(names[0].name, None);
-        let (read, last, _) = reopened.get(key.as_str()).unwrap();
+        let (read, _) = reopened.get(key.as_str()).unwrap();
         assert_eq!(read, RepoState::default());
-        assert_eq!(last, 42, "name reads must preserve lastImportAt");
         assert_eq!(std::fs::read(dir.root.join("repo-states.json")).unwrap(), before, "reads must not write");
         assert_eq!(normalize(read), RepoState::default());
     }

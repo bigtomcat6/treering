@@ -51,8 +51,11 @@ pub(crate) const DIM: u32 = 0x9ca3af;
 pub(crate) const ERROR: u32 = 0xfca5a5;
 pub(crate) const ACCENT: u32 = 0x60a5fa;
 
+/// Painter-owned lane palette shared by edge paths and node dots. The hues
+/// alternate cool and warm, are deliberately independent of historical Git
+/// Graph settings, and keep at least ~7:1 contrast on `LIST_BG` (0x141619).
 pub(crate) const LANE_COLOURS: [u32; 8] = [
-    0x4ea1ff, 0xf472b6, 0x6ee7b7, 0xfbbf24, 0xc084fc, 0xfb7185, 0x22d3ee, 0xa3e635,
+    0x6cb6ff, 0xff8fab, 0x74d99f, 0xe6b450, 0xb48cff, 0xff7a5c, 0x45d6e0, 0xd0d45f,
 ];
 
 type GraphLoader =
@@ -616,6 +619,26 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::{Mutex, mpsc};
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn lane_palette_is_distinct_and_contrasts_with_the_list_background() {
+        fn luminance(colour: u32) -> f64 {
+            let channel = |shift: u32| {
+                let value = ((colour >> shift) & 0xff) as f64 / 255.0;
+                if value <= 0.04045 { value / 12.92 } else { ((value + 0.055) / 1.055).powf(2.4) }
+            };
+            0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
+        }
+        let background = luminance(LIST_BG);
+        let mut seen = std::collections::HashSet::new();
+        for colour in LANE_COLOURS {
+            assert!(seen.insert(colour), "lane colours must remain distinct: {colour:#x}");
+            let foreground = luminance(colour);
+            let ratio = (foreground + 0.05) / (background + 0.05);
+            assert!(ratio >= 7.0, "lane colour {colour:#x} has contrast {ratio:.2}");
+        }
+        assert_eq!(seen.len(), 8);
+    }
 
     fn fixture_graph(label: &str, rows: &[(&str, &str)]) -> RepoGraph {
         let commits: Vec<(String, String)> = rows

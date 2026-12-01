@@ -1,14 +1,11 @@
-//! Confirmed settings for the find toolbar.
+//! Confirmed preferences for the find toolbar.
 //!
-//! Find owns a separate core settings directory,
+//! Find owns a separate core preferences directory,
 //! `io.github.bigtomcat6.treering-find`, and never reads or writes the
 //! application's store or the sidebar's store. The directory is protected by a
 //! stable, nonblocking exclusive lock held for the writable service's lifetime.
 //! A second instance can search with in-memory defaults but neither opens nor
 //! writes the store.
-//!
-//! The core request/result types are used directly. This module never names the
-//! serialization crate; values are inferred from the core request fields.
 
 use std::fs::{self, File, OpenOptions};
 use std::io;
@@ -20,267 +17,128 @@ use std::sync::{Arc, Mutex};
 use treering_core::git::{DiscoveryEnv, Runner};
 use treering_core::service::Service;
 use treering_core::types::{
-    GetSettingsRequest, SettingsResult, UiState, UpdateSettingsRequest,
+    CommitOrder, DateDisplay, GetSettingsRequest, Preferences, PreferencesPatch, RowsPatch,
+    SearchPatch, SettingsResult, TimelinePatch, TimestampSource, UpdateSettingsRequest,
 };
-use treering_graph::{CommitOrderSetting, DateTypeSetting, GraphSettings, graph_options};
 
 use crate::app_state::GraphDisplay;
-use crate::data::{GraphQuery, default_graph_options};
+use crate::data::{GraphQuery, format_date, format_date_only};
 
-use super::find::{format_date_only, format_date_time, format_relative};
-
-pub const KEY_DATE_FORMAT: &str = "date.format";
-pub const KEY_DATE_TYPE: &str = "date.type";
-pub const KEY_COLUMNS: &str = "defaultColumnVisibility";
-pub const KEY_ORDER: &str = "repository.commits.order";
-pub const KEY_FIRST_PARENT: &str = "repository.onlyFollowFirstParent";
-pub const KEY_REMOTE_BRANCHES: &str = "repository.showRemoteBranches";
-pub const KEY_TAGS: &str = "repository.showTags";
-pub const KEY_FIND_SHORTCUT: &str = "keyboardShortcut.find";
+use super::find::format_relative;
 
 const DATA_DIR_NAME: &str = "io.github.bigtomcat6.treering-find";
 const LOCK_FILE_NAME: &str = "settings.lock";
+#[cfg(test)]
+const PREFERENCES_FILE_NAME: &str = "preferences-v1.json";
 const READ_ONLY: &str = "设置目录已被另一个实例锁定；当前窗口可以搜索，但不会保存偏好";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DateFormat {
-    DateTime,
-    DateOnly,
-    IsoDateTime,
-    IsoOnly,
-    Relative,
-}
-
-impl DateFormat {
-    pub fn from_setting(value: &str) -> Self {
-        match value {
-            "Date Only" => Self::DateOnly,
-            "ISO Date & Time" => Self::IsoDateTime,
-            "ISO Date Only" => Self::IsoOnly,
-            "Relative" => Self::Relative,
-            _ => Self::DateTime,
-        }
-    }
-
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::DateTime => "Date & Time",
-            Self::DateOnly => "Date Only",
-            Self::IsoDateTime => "ISO Date & Time",
-            Self::IsoOnly => "ISO Date Only",
-            Self::Relative => "Relative",
-        }
-    }
-
-    /// Compact toolbar label. The full setting value is kept in the tooltip.
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::DateTime => "Date",
-            Self::DateOnly => "Day",
-            Self::IsoDateTime => "ISO",
-            Self::IsoOnly => "ISO-D",
-            Self::Relative => "Rel",
-        }
-    }
-
-    pub fn next(self) -> Self {
-        match self {
-            Self::DateTime => Self::DateOnly,
-            Self::DateOnly => Self::IsoDateTime,
-            Self::IsoDateTime => Self::IsoOnly,
-            Self::IsoOnly => Self::Relative,
-            Self::Relative => Self::DateTime,
-        }
-    }
-
-    pub fn formatter(self) -> fn(i64) -> String {
-        match self {
-            // Keep the existing UTC presentation for the default setting.
-            Self::DateTime | Self::IsoDateTime => format_date_time,
-            Self::DateOnly | Self::IsoOnly => format_date_only,
-            Self::Relative => format_relative,
-        }
+pub fn date_display_formatter(display: DateDisplay) -> fn(i64) -> String {
+    match display {
+        DateDisplay::UtcDay => format_date_only,
+        DateDisplay::UtcTimestamp => format_date,
+        DateDisplay::Relative => format_relative,
     }
 }
 
-fn default_graph_settings() -> GraphSettings {
-    GraphSettings {
-        commit_order: CommitOrderSetting::Date,
-        include_reflogs: false,
-        only_follow_first_parent: false,
-        show_checked_out_branch: false,
-        show_specific_branches: Vec::new(),
-        show_remote_branches: true,
-        show_remote_heads: true,
-        show_tags: true,
-        show_commits_only_referenced_by_tags: true,
-        show_stashes: true,
-        show_uncommitted: true,
-        show_untracked: true,
-        use_mailmap: false,
-        date_type: DateTypeSetting::AuthorDate,
+pub fn date_display_label(display: DateDisplay) -> &'static str {
+    match display {
+        DateDisplay::UtcDay => "Day",
+        DateDisplay::UtcTimestamp => "Time",
+        DateDisplay::Relative => "Rel",
     }
 }
 
-/// One complete confirmed reply from core. `ui` is kept whole so every write
-/// preserves the non-find fields exactly as the settings contract requires.
+pub fn next_date_display(display: DateDisplay) -> DateDisplay {
+    match display {
+        DateDisplay::UtcDay => DateDisplay::UtcTimestamp,
+        DateDisplay::UtcTimestamp => DateDisplay::Relative,
+        DateDisplay::Relative => DateDisplay::UtcDay,
+    }
+}
+
+pub fn patch_search(case_sensitive: Option<bool>, regex: Option<bool>) -> PreferencesPatch {
+    PreferencesPatch {
+        search: Some(SearchPatch { case_sensitive, regex, ..SearchPatch::default() }),
+        ..PreferencesPatch::default()
+    }
+}
+
+pub fn patch_rows(
+    show_author: Option<bool>,
+    show_date: Option<bool>,
+    show_remote_branches: Option<bool>,
+    show_tags: Option<bool>,
+    first_parent_only: Option<bool>,
+) -> PreferencesPatch {
+    PreferencesPatch {
+        rows: Some(RowsPatch {
+            show_author,
+            show_date,
+            show_remote_branches,
+            show_tags,
+            first_parent_only,
+        }),
+        ..PreferencesPatch::default()
+    }
+}
+
+pub fn patch_timeline(
+    commit_order: Option<CommitOrder>,
+    timestamp_source: Option<TimestampSource>,
+    date_display: Option<DateDisplay>,
+) -> PreferencesPatch {
+    PreferencesPatch {
+        timeline: Some(TimelinePatch { commit_order, timestamp_source, date_display }),
+        ..PreferencesPatch::default()
+    }
+}
+
+/// One complete confirmed reply from core.
 #[derive(Clone, Debug)]
 pub struct Confirmed {
-    pub graph: GraphSettings,
-    pub ui: UiState,
-    pub date_format: DateFormat,
-    pub show_author: bool,
-    pub show_date: bool,
-    pub show_commit: bool,
+    pub preferences: Preferences,
     pub find_letter: Option<char>,
 }
 
 impl Default for Confirmed {
     fn default() -> Self {
-        Self {
-            graph: default_graph_settings(),
-            ui: UiState::default(),
-            date_format: DateFormat::DateTime,
-            show_author: true,
-            show_date: true,
-            show_commit: true,
-            find_letter: Some('F'),
-        }
+        Self { preferences: Preferences::default(), find_letter: Some('F') }
     }
 }
 
 impl Confirmed {
     pub fn from_result(result: &SettingsResult) -> Self {
-        let graph =
-            GraphSettings::from_values(&result.values).unwrap_or_else(|_| default_graph_settings());
-        let date_format = result
-            .values
-            .get(KEY_DATE_FORMAT)
-            .and_then(|value| value.as_str())
-            .map(DateFormat::from_setting)
-            .unwrap_or(DateFormat::DateTime);
-        let columns = result
-            .values
-            .get(KEY_COLUMNS)
-            .and_then(|value| value.as_object());
-        let column = |name: &str| {
-            columns
-                .and_then(|object| object.get(name))
-                .and_then(|value| value.as_bool())
-                .unwrap_or(true)
-        };
-        let find_letter = result
-            .values
-            .get(KEY_FIND_SHORTCUT)
-            .and_then(|value| value.as_str())
-            .and_then(find_binding_letter);
-        Self {
-            graph,
-            ui: result.ui_state.clone(),
-            date_format,
-            show_author: column("Author"),
-            show_date: column("Date"),
-            show_commit: column("Commit"),
-            find_letter,
-        }
+        let find_letter = find_binding_letter(&result.preferences.search.find_shortcut);
+        Self { preferences: result.preferences.clone(), find_letter }
     }
 
     pub fn display(&self) -> GraphDisplay {
         GraphDisplay {
-            show_author: self.show_author,
-            show_date: self.show_date,
-            format_date: self.date_format.formatter(),
+            show_author: self.preferences.rows.show_author,
+            show_date: self.preferences.rows.show_date,
+            format_date: date_display_formatter(self.preferences.timeline.date_display),
         }
     }
 
-    /// Build the graph request from the supported subset, keeping #29's
-    /// read defaults for every option this toolbar does not expose.
+    /// Build the graph request from the current preferences. `branch` is the
+    /// toolbar's raw ref identity; unrelated read defaults stay in core.
     pub fn query(&self, branch: Option<&[u8]>) -> GraphQuery {
-        let mut options = graph_options(&self.graph, None, None);
-        let defaults = default_graph_options();
-        options.include_reflogs = defaults.include_reflogs;
-        options.hidden_remotes = defaults.hidden_remotes;
-        options.show_remote_heads = defaults.show_remote_heads;
-        options.show_commits_only_referenced_by_tags =
-            defaults.show_commits_only_referenced_by_tags;
-        options.show_stashes = defaults.show_stashes;
-        options.show_uncommitted = defaults.show_uncommitted;
-        options.show_untracked = defaults.show_untracked;
-        options.use_mailmap = defaults.use_mailmap;
         GraphQuery {
-            options,
+            options: treering_core::settings::graph_options(&self.preferences, None, None),
             branches: branch.map(|raw| vec![raw.to_vec()]),
         }
     }
 
-    /// Apply a typed setting to the local confirmed copy when no core store is
-    /// available (unit tests and an unavailable user data directory).
-    pub fn set_text(&mut self, key: &str, value: &str) -> bool {
-        match key {
-            KEY_DATE_FORMAT => {
-                self.date_format = DateFormat::from_setting(value);
-                true
-            }
-            KEY_DATE_TYPE => match value {
-                "Author Date" => {
-                    self.graph.date_type = DateTypeSetting::AuthorDate;
-                    true
-                }
-                "Commit Date" => {
-                    self.graph.date_type = DateTypeSetting::CommitDate;
-                    true
-                }
-                _ => false,
-            },
-            KEY_ORDER => match value {
-                "date" => {
-                    self.graph.commit_order = CommitOrderSetting::Date;
-                    true
-                }
-                "author-date" => {
-                    self.graph.commit_order = CommitOrderSetting::AuthorDate;
-                    true
-                }
-                "topo" => {
-                    self.graph.commit_order = CommitOrderSetting::Topo;
-                    true
-                }
-                _ => false,
-            },
-            _ => false,
-        }
-    }
-
-    pub fn set_bool(&mut self, key: &str, value: bool) -> bool {
-        match key {
-            KEY_FIRST_PARENT => {
-                self.graph.only_follow_first_parent = value;
-                true
-            }
-            KEY_REMOTE_BRANCHES => {
-                self.graph.show_remote_branches = value;
-                true
-            }
-            KEY_TAGS => {
-                self.graph.show_tags = value;
-                true
-            }
-            _ => false,
-        }
-    }
-
-    pub fn set_columns(&mut self, show_date: bool, show_author: bool, show_commit: bool) {
-        self.show_date = show_date;
-        self.show_author = show_author;
-        self.show_commit = show_commit;
+    pub fn apply_patch(&mut self, patch: &PreferencesPatch) {
+        self.preferences.apply_patch(patch);
+        self.find_letter = find_binding_letter(&self.preferences.search.find_shortcut);
     }
 }
 
-/// `CTRL/CMD + F` (or UNASSIGNED) exactly as the keyboard settings schema stores
-/// it. Only a single ASCII letter is actionable.
+/// A TreeRing-native shortcut stores one uppercase ASCII letter. Only that
+/// single letter is actionable.
 pub fn find_binding_letter(value: &str) -> Option<char> {
-    let rest = value.strip_prefix("CTRL/CMD + ")?;
-    let mut chars = rest.chars();
+    let mut chars = value.chars();
     let letter = chars.next()?;
     if chars.next().is_some() || !letter.is_ascii_uppercase() {
         return None;
@@ -298,35 +156,15 @@ struct DataLock {
     _file: File,
 }
 
-/// The one existing core settings service, bound to an explicit directory. The
-/// caller owns discovery; tests pass a temporary directory and never touch the
-/// real application data directory. The lock file stays in place; the kernel
-/// releases `flock` ownership when the handle drops.
+/// The one existing core preferences service, bound to an explicit directory.
+/// The caller owns discovery; tests pass a temporary directory and never touch
+/// the real application data directory. The lock file stays in place; the
+/// kernel releases `flock` ownership when the handle drops.
 pub struct CoreSettings {
     service: Arc<Service>,
     last: Mutex<SettingsResult>,
     _lock: DataLock,
 }
-
-macro_rules! commit {
-    ($self:expr, $changes:expr, $ui:expr) => {{
-        let result = $self
-            .service
-            .update_settings(UpdateSettingsRequest {
-                request_id: "find-bar-save".to_string(),
-                changes: $changes,
-                ui_state: $ui,
-            })
-            .map_err(|error| error.message)?;
-        let confirmed = Confirmed::from_result(&result);
-        *$self
-            .last
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = result;
-        Ok(confirmed)
-    }};
-}
-
 
 impl CoreSettings {
     pub fn open(dir: PathBuf) -> Result<Self, String> {
@@ -335,7 +173,7 @@ impl CoreSettings {
         builder
             .create(&dir)
             .map_err(|_| "find settings directory cannot be created".to_string())?;
-        // Binding may quarantine invalid settings, so it is a writer operation.
+        // Hold the writer lock before capturing the on-disk snapshot.
         let lock = acquire_lock(&dir)?;
         let service = Service::new(
             Runner::new(),
@@ -381,72 +219,24 @@ impl CoreSettings {
         Ok(confirmed)
     }
 
-    pub fn update_ui(&self, ui: UiState) -> Result<Confirmed, String> {
-        let mut changes = self
+    /// Save one sparse typed patch. Untouched preference fields survive in the
+    /// service and in the native file.
+    pub fn update(&self, patch: PreferencesPatch) -> Result<Confirmed, String> {
+        let result = self
+            .service
+            .update_settings(UpdateSettingsRequest {
+                request_id: "find-bar-save".to_string(),
+                changes: patch,
+            })
+            .map_err(|error| error.message)?;
+        let confirmed = Confirmed::from_result(&result);
+        *self
             .last
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .values
-            .clone();
-        changes.clear();
-        commit!(self, changes, Some(ui))
-    }
-
-    pub fn update_bool(&self, key: &str, value: bool) -> Result<Confirmed, String> {
-        let mut changes = self
-            .last
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .values
-            .clone();
-        changes.clear();
-        changes.insert(key.to_string(), value.into());
-        commit!(self, changes, None)
-    }
-
-    pub fn update_text(&self, key: &str, value: &str) -> Result<Confirmed, String> {
-        let mut changes = self
-            .last
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .values
-            .clone();
-        changes.clear();
-        changes.insert(key.to_string(), value.to_string().into());
-        commit!(self, changes, None)
-    }
-
-    pub fn update_columns(
-        &self,
-        show_date: bool,
-        show_author: bool,
-        show_commit: bool,
-    ) -> Result<Confirmed, String> {
-        let mut changes = self
-            .last
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .values
-            .clone();
-        changes.clear();
-        let mut columns = self
-            .last
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .values
-            .get(KEY_COLUMNS)
-            .cloned()
-            .unwrap_or_default();
-        if let Some(object) = columns.as_object_mut() {
-            object.insert("Date".to_string(), show_date.into());
-            object.insert("Author".to_string(), show_author.into());
-            object.insert("Commit".to_string(), show_commit.into());
-        }
-        changes.insert(KEY_COLUMNS.to_string(), columns);
-        commit!(self, changes, None)
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = result;
+        Ok(confirmed)
     }
 }
-
 
 fn acquire_lock(dir: &Path) -> Result<DataLock, String> {
     let path = dir.join(LOCK_FILE_NAME);
@@ -501,7 +291,7 @@ fn default_data_dir() -> Option<PathBuf> {
 #[allow(dead_code)]
 mod tests {
     use super::*;
-    use treering_core::types::{GraphDateType, GraphOrder};
+    use treering_core::types::{GraphOrder, TimestampSource};
     use std::fs;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -536,124 +326,103 @@ mod tests {
         let confirmed = defaults();
         assert_eq!(confirmed.query(None), GraphQuery::default());
         assert_eq!(
-            (confirmed.date_format.formatter())(1_700_000_000),
-            format_date_time(1_700_000_000)
+            (confirmed.display().format_date)(1_700_000_000),
+            format_date_only(1_700_000_000),
+            "the visible date defaults to the UTC calendar day"
         );
-        assert!(confirmed.show_author);
-        assert!(confirmed.show_date);
+        assert!(confirmed.display().show_author);
+        assert!(confirmed.display().show_date);
     }
 
     #[test]
     fn supported_graph_options_change_the_query_without_touching_read_defaults() {
         let mut confirmed = defaults();
-        assert!(confirmed.set_text(KEY_ORDER, "topo"));
-        assert!(confirmed.set_bool(KEY_FIRST_PARENT, true));
-        assert!(confirmed.set_text(KEY_DATE_TYPE, "Commit Date"));
-        assert!(confirmed.set_bool(KEY_REMOTE_BRANCHES, false));
-        assert!(confirmed.set_bool(KEY_TAGS, false));
+        confirmed.apply_patch(&patch_timeline(Some(CommitOrder::Topo), Some(TimestampSource::Commit), None));
+        confirmed.apply_patch(&patch_rows(None, None, Some(false), Some(false), Some(true)));
 
         let query = confirmed.query(Some(b"refs/heads/main"));
         assert_eq!(query.options.order, GraphOrder::Topo);
         assert!(query.options.first_parent);
-        assert_eq!(query.options.date_type, GraphDateType::Commit);
+        assert_eq!(query.options.timestamp_source, TimestampSource::Commit);
         assert!(!query.options.show_remote_branches);
         assert!(!query.options.show_tags);
         assert_eq!(query.branches, Some(vec![b"refs/heads/main".to_vec()]));
-        let defaults = default_graph_options();
-        assert_eq!(query.options.show_uncommitted, defaults.show_uncommitted);
-        assert_eq!(query.options.show_stashes, defaults.show_stashes);
-        assert_eq!(query.options.show_untracked, defaults.show_untracked);
-        assert_eq!(query.options.include_reflogs, defaults.include_reflogs);
-        assert_eq!(query.options.use_mailmap, defaults.use_mailmap);
-        assert_eq!(query.options.show_remote_heads, defaults.show_remote_heads);
+        let defaults = GraphQuery::default();
+        assert_eq!(query.options.show_uncommitted, defaults.options.show_uncommitted);
+        assert_eq!(query.options.show_stashes, defaults.options.show_stashes);
+        assert_eq!(query.options.show_untracked, defaults.options.show_untracked);
+        assert_eq!(query.options.include_reflogs, defaults.options.include_reflogs);
+        assert_eq!(query.options.use_mailmap, defaults.options.use_mailmap);
+        assert_eq!(query.options.show_remote_heads, defaults.options.show_remote_heads);
         assert_eq!(
             query.options.show_commits_only_referenced_by_tags,
-            defaults.show_commits_only_referenced_by_tags
+            defaults.options.show_commits_only_referenced_by_tags
         );
     }
 
     #[test]
-    fn columns_and_date_formats_round_trip_locally() {
+    fn columns_and_date_displays_round_trip_locally() {
         let mut confirmed = defaults();
-        confirmed.set_columns(false, true, false);
-        assert!(!confirmed.show_date);
-        assert!(confirmed.show_author);
-        assert!(!confirmed.show_commit);
-        assert!(confirmed.set_text(KEY_DATE_FORMAT, "Relative"));
-        assert_eq!(confirmed.date_format, DateFormat::Relative);
-        assert_eq!(DateFormat::Relative.next(), DateFormat::DateTime);
-    }
-
-    #[test]
-    fn invalid_values_are_refused() {
-        let mut confirmed = defaults();
-        assert!(!confirmed.set_text(KEY_ORDER, "sideways"));
-        assert!(!confirmed.set_text(KEY_FIRST_PARENT, "yes"));
+        confirmed.apply_patch(&patch_rows(None, Some(false), None, None, None));
+        assert!(!confirmed.display().show_date);
+        assert!(confirmed.display().show_author);
+        confirmed.apply_patch(&patch_timeline(None, None, Some(DateDisplay::Relative)));
+        assert_eq!(confirmed.preferences.timeline.date_display, DateDisplay::Relative);
+        assert_eq!(next_date_display(DateDisplay::Relative), DateDisplay::UtcDay);
+        assert_eq!(date_display_label(DateDisplay::UtcDay), "Day");
     }
 
     #[test]
     fn keyboard_binding_requires_one_letter_and_respects_reserved_keys() {
-        assert_eq!(find_binding_letter("CTRL/CMD + F"), Some('F'));
-        assert_eq!(find_binding_letter("UNASSIGNED"), None);
-        assert_eq!(find_binding_letter("CTRL/CMD + FOO"), None);
+        assert_eq!(find_binding_letter("F"), Some('F'));
+        assert_eq!(find_binding_letter("FOO"), None);
+        assert_eq!(find_binding_letter("f"), None);
         assert!(is_reserved_find_letter('W'));
         assert!(!is_reserved_find_letter('F'));
     }
 
     #[test]
-    fn settings_persist_only_through_an_explicit_isolated_directory() {
+    fn preferences_persist_only_through_an_explicit_isolated_directory() {
         let dir = TempDir::new();
-        let backend = CoreSettings::open(dir.0.clone()).expect("open isolated settings");
+        let backend = CoreSettings::open(dir.0.clone()).expect("open isolated preferences");
         let loaded = backend.load().expect("load defaults");
-        assert_eq!(loaded.ui, UiState::default());
+        assert_eq!(loaded.preferences, Preferences::default());
         assert_eq!(loaded.query(None), GraphQuery::default());
 
-        let mut ui = loaded.ui.clone();
-        ui.find_case_sensitive = true;
-        ui.find_regex = true;
-        let confirmed = backend.update_ui(ui.clone()).expect("save settings");
-        assert_eq!(confirmed.ui, ui);
-        assert!(
-            backend.update_bool(KEY_FIRST_PARENT, true).is_ok(),
-            "the locked owner can save"
-        );
-        assert!(
-            backend.update_text(KEY_ORDER, "author-date").is_ok(),
-            "the locked owner can save"
-        );
-        assert!(
-            backend
-                .update_text(KEY_DATE_FORMAT, "ISO Date Only")
-                .is_ok()
-        );
-        assert!(
-            backend.update_columns(true, false, true).is_ok(),
-            "column visibility is a typed save"
-        );
+        let confirmed = backend
+            .update(patch_search(Some(true), Some(true)))
+            .expect("save search preferences");
+        assert!(confirmed.preferences.search.case_sensitive);
+        assert!(confirmed.preferences.search.regex);
+        assert!(backend.update(patch_rows(None, None, None, Some(false), Some(true))).is_ok());
+        assert!(backend.update(patch_timeline(Some(CommitOrder::AuthorDate), None, None)).is_ok());
+        assert!(backend.update(patch_timeline(None, None, Some(DateDisplay::UtcTimestamp))).is_ok());
 
         drop(backend);
-        let reopened = CoreSettings::open(dir.0.clone()).expect("reopen isolated settings");
-        let loaded = reopened.load().expect("reload persisted settings");
-        assert!(loaded.ui.find_case_sensitive);
-        assert!(loaded.ui.find_regex);
-        assert!(loaded.graph.only_follow_first_parent);
-        assert_eq!(loaded.graph.commit_order, CommitOrderSetting::AuthorDate);
-        assert_eq!(loaded.date_format, DateFormat::IsoOnly);
-        assert!(!loaded.show_author);
+        let reopened = CoreSettings::open(dir.0.clone()).expect("reopen isolated preferences");
+        let loaded = reopened.load().expect("reload persisted preferences");
+        assert!(loaded.preferences.search.case_sensitive);
+        assert!(loaded.preferences.search.regex);
+        assert!(loaded.preferences.rows.first_parent_only);
+        assert!(!loaded.preferences.rows.show_tags);
+        assert_eq!(loaded.preferences.timeline.commit_order, CommitOrder::AuthorDate);
+        assert_eq!(loaded.preferences.timeline.date_display, DateDisplay::UtcTimestamp);
         assert!(
-            dir.0.join("settings.json").exists(),
-            "the confirmed settings file lives in the injected directory"
+            dir.0.join(PREFERENCES_FILE_NAME).exists(),
+            "the confirmed preferences file lives in the injected directory"
         );
+        assert!(!dir.0.join("settings.json").exists(), "the legacy settings file is never created");
     }
 
     #[test]
     fn a_contending_instance_cannot_open_or_quarantine_the_owners_store() {
         let dir = TempDir::new();
         let owner = CoreSettings::open(dir.0.clone()).expect("open owner");
-        // A bind without the lock quarantines malformed data, even without a save.
-        let settings = dir.0.join("settings.json");
-        let invalid = b"invalid settings from the locked instance";
-        fs::write(&settings, invalid).expect("seed malformed settings under the lock");
+        let preferences = dir.0.join(PREFERENCES_FILE_NAME);
+        owner.update(patch_search(Some(true), None)).expect("owner can write");
+        let original = fs::read(&preferences).unwrap();
+        let invalid = b"invalid preferences from an external editor";
+        fs::write(&preferences, invalid).expect("replace preferences outside the writer lock");
         let files = || {
             fs::read_dir(&dir.0)
                 .unwrap()
@@ -663,14 +432,18 @@ mod tests {
         let before = files();
         let blocked = CoreSettings::open(dir.0.clone());
         assert_eq!(files(), before, "the contender must not quarantine any file");
-        assert_eq!(fs::read(&settings).unwrap(), invalid);
+        assert_eq!(fs::read(&preferences).unwrap(), invalid);
         assert_eq!(blocked.err().as_deref(), Some(READ_ONLY));
-        assert!(
-            owner.update_bool(KEY_TAGS, false).is_ok(),
-            "the owner remains writable"
-        );
+        let update = patch_rows(None, None, None, Some(false), None);
+        assert!(owner.update(update.clone()).is_err(), "even the owner must preserve an external change");
+        assert_eq!(fs::read(&preferences).unwrap(), invalid);
+        assert!(owner.load().unwrap().preferences.rows.show_tags);
+        assert_eq!(files(), before);
+
+        fs::write(&preferences, original).unwrap();
+        owner.update(update).expect("owner can save once the exact snapshot is restored");
         drop(owner);
         let reopened = CoreSettings::open(dir.0.clone()).expect("lock released");
-        assert!(!reopened.load().unwrap().graph.show_tags);
+        assert!(!reopened.load().unwrap().preferences.rows.show_tags);
     }
 }

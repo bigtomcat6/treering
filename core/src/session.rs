@@ -309,7 +309,7 @@ impl Session {
         self.capacity_check()?;
         if self.epoch!=owner.0||self.bootstrap_pending!=Some(owner) {return Err(error(ErrorCode::StaleRequest,"Bootstrap operation is stale"));}
         self.bootstrap_pending=None;
-        let mut reply=Bootstrap {git:GitState::Ready,git_version:None,display_git_path:None,defaults:Defaults::default(),active_repo:(),diagnostics:vec![]};
+        let mut reply=Bootstrap {git:GitState::Ready,git_version:None,display_git_path:None,active_repo:(),diagnostics:vec![]};
         match result {
             Ok(g)=>{reply.git_version=Some(g.version.clone());reply.display_git_path=Some(display_bytes(g.path.as_os_str().as_encoded_bytes()).0);self.git=Some(g);},
             Err(e)=>{reply.git=match e.code {ErrorCode::GitMissing=>GitState::Missing,ErrorCode::GitUnsupported=>GitState::Unsupported,ErrorCode::GitUnavailable=>GitState::Error,_=>return Err(e)};

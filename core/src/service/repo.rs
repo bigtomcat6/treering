@@ -3,7 +3,6 @@
 use crate::git::{Budget, GitExec, Repo};
 use crate::review::repo_key;
 use crate::session::error;
-use crate::store::millis;
 use crate::types::*;
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
@@ -14,7 +13,6 @@ use std::time::{Duration, Instant};
 
 use super::{attach, service_checkpoint, Service, ServiceStage};
 
-const MAX_WARNINGS: usize = 32;
 const ARCHIVE_SECONDS: u64 = 600;
 const ARCHIVE_STDOUT_CAP: usize = 64 * 1024;
 const ARCHIVE_STDERR_CAP: usize = 256 * 1024;
@@ -84,19 +82,6 @@ fn archive_failure_message(status: i32, stderr: &[u8]) -> String {
     text[..end].to_owned()
 }
 
-fn ignored_config_warning(warnings: &mut Vec<Warning>, warning: Option<Warning>) {
-    if let Some(warning) = warning {
-        if warnings.len() < MAX_WARNINGS { warnings.push(warning); }
-    }
-}
-
-fn config_warning(read: crate::repo_config_file::FileRead) -> Option<Warning> {
-    match read {
-        crate::repo_config_file::FileRead::Ignored(warning) => Some(warning),
-        _ => None,
-    }
-}
-
 impl Service {
     fn repo_state_store(&self) -> Result<std::sync::MutexGuard<'_, Option<crate::repo_state::RepoStateStore>>, AppError> {
         self.data_dir()?;
@@ -113,196 +98,52 @@ impl Service {
         self.state_repo(repo_id).is_ok_and(|current| current == root)
     }
     /// Resolve the current repository together with the Git executable and
-    /// session epoch needed by the metadata guard. The caller performs every
-    /// repository file IO after releasing the session lock, then revalidates.
-    fn config_repo(&self, repo_id: &str) -> Result<(GitExec, Repo, u64), AppError> {
+    /// session epoch needed by the existing metadata guard. Storage IO happens
+    /// after the session lock is released and is revalidated below.
+    fn state_repo_with_git(&self, repo_id: &str) -> Result<(GitExec, Repo, u64), AppError> {
         let s = self.lock()?;
         let git = Self::git(&s)?;
         let repo = s.repo_binding(repo_id)?;
         Ok((git, repo, s.epoch))
     }
-    /// Capture the root identity first, then run the existing metadata guard.
-    /// The guard revokes on a replaced root; a root that became a symlink or a
-    /// non-directory is already caught by the identity read and revoked here
-    /// with the same diagnostic, so later calls only see `StaleSession`.
-    fn config_guard(&self, git: &GitExec, repo: &Repo, epoch: u64) -> Result<(u64, u64), AppError> {
-        let identity = crate::repo_config_file::root_identity(&repo.root);
-        match (identity, self.revalidate_config(git, repo, epoch)) {
-            (Some(identity), Ok(())) => Ok(identity),
-            (_, Err(e)) => Err(e),
-            (None, Ok(())) => {
-                let mut s = self.lock()?;
-                s.live()?;
-                if s.epoch != epoch {
-                    return Err(error(ErrorCode::StaleRequest, "仓库配置操作已过期"));
-                }
-                self.revoke_locked(&mut s);
-                let live = s.live();
-                drop(s);
-                self.stop_watcher_if_unbound();
-                live?;
-                Err(error(ErrorCode::RepositoryChanged, "仓库路径已变化，请重新选择"))
-            }
-        }
-    }
-    /// Revalidate through the existing metadata guard and keep the operation
-    /// diagnostic when the guard itself revokes this call's binding.
-    fn revalidate_config(&self, git: &GitExec, repo: &Repo, epoch: u64) -> Result<(), AppError> {
+    /// The same metadata authority used by graph/details reads. A replaced
+    /// root (including a symlink) revokes the session instead of serving cached
+    /// repository state from the old binding.
+    fn revalidate_state(&self, git: &GitExec, repo: &Repo, epoch: u64) -> Result<(), AppError> {
         let budget = Budget::rpc();
         self.revalidate(git, repo, epoch, &budget, &mut false)?;
-        self.finish_config_guard(epoch)
-    }
-    fn finish_config_guard(&self, epoch: u64) -> Result<(), AppError> {
         let s = self.lock()?;
         if s.epoch != epoch {
             s.live()?;
-            return Err(error(ErrorCode::StaleRequest, "仓库配置操作已过期"));
+            return Err(error(ErrorCode::StaleRequest, "仓库状态操作已过期"));
         }
         Ok(())
     }
-
     pub fn get_repo_state(&self, req: GetRepoStateRequest) -> Result<RepoStateResult, AppError> {
         let request_id = req.request_id.clone();
         let result = (|| {
             validate_id(&req.request_id, 64).map_err(|code| error(code, "请求标识不合法"))?;
             self.data_dir()?;
-            // Resolve the repository once so the store key and the configuration
-            // file can never be redirected to another repository after a page
-            // switch.
-            let (git, repo, epoch) = self.config_repo(&req.repo_id)?;
+            // Resolve the repository once so the store key can never be
+            // redirected to another repository after a page switch. The native
+            // store has no repository-file side channel, but the metadata
+            // authority still rejects a replaced root.
+            let (git, repo, epoch) = self.state_repo_with_git(&req.repo_id)?;
             let key = repo_key(&repo.root);
-            // Capture identity before the guard: if the root is swapped before
-            // the guard runs, the guard fails (and revokes) instead of adopting
-            // a new root.
-            let identity = self.config_guard(&git, &repo, epoch)?;
-            let (state, last_import_at, mut warnings) = {
+            self.revalidate_state(&git, &repo, epoch)?;
+            let (state, warnings) = {
                 let guard = self.repo_state_store()?;
                 let store = guard.as_ref().ok_or_else(|| error(ErrorCode::NotConfigured, "数据目录未初始化"))?;
                 store.get(&key)?
             };
-            let read = crate::repo_config_file::read_config_file_checked(&repo.root, Some(identity));
-            let pending_import = match &read {
-                crate::repo_config_file::FileRead::Found(value) => crate::repo_config_file::pending_import(value, last_import_at),
-                _ => None,
-            };
-            ignored_config_warning(&mut warnings, config_warning(read));
             // A root replaced during the read must not produce a stale answer.
-            self.revalidate_config(&git, &repo, epoch)?;
+            self.revalidate_state(&git, &repo, epoch)?;
             // A read never writes; the check only keeps a stale result from
             // being reported as the currently bound repository's state.
             if !self.same_state_repo(&req.repo_id, &repo.root) {
                 return Err(error(ErrorCode::StaleRequest, "仓库状态读取已过期"));
             }
-            Ok(RepoStateResult { state, last_import_at, pending_import, warnings })
-        })();
-        attach(result, &request_id)
-    }
-
-    pub fn export_repo_config(&self, req: ExportRepoConfigRequest) -> Result<ExportRepoConfigResult, AppError> {
-        let request_id = req.request_id.clone();
-        let result = (|| {
-            validate_id(&req.request_id, 64).map_err(|code| error(code, "请求标识不合法"))?;
-            self.data_dir()?;
-            let (git, repo, epoch) = self.config_repo(&req.repo_id)?;
-            let key = repo_key(&repo.root);
-            // Capture identity before the guard: if the root is swapped before
-            // the guard runs, the guard fails (and revokes) instead of adopting
-            // a new root.
-            let identity = self.config_guard(&git, &repo, epoch)?;
-            let exported_at = millis(self.now());
-            // The state is read under the store lock and the file is written
-            // outside it, so a slow filesystem never blocks other repositories.
-            let state = {
-                let guard = self.repo_state_store()?;
-                let store = guard.as_ref().ok_or_else(|| error(ErrorCode::NotConfigured, "数据目录未初始化"))?;
-                store.get(&key)?.0
-            };
-            let bytes = crate::repo_config_file::export_bytes(&state, exported_at);
-            if bytes.is_empty() {
-                return Err(error(ErrorCode::InvalidRequest, "仓库状态字段无法导出"));
-            }
-            let path = match crate::repo_config_file::write_config_file_checked(&repo.root, &bytes, Some(identity)) {
-                Ok(path) => path,
-                Err(e) => {
-                    // A root or `.vscode` swapped mid-write revokes this binding
-                    // like the guard does, so later calls only see StaleSession.
-                    if e.code == ErrorCode::RepositoryChanged {
-                        let _ = self.revalidate_config(&git, &repo, epoch);
-                    }
-                    return Err(e);
-                }
-            };
-            {
-                let guard = self.repo_state_store()?;
-                let store = guard.as_ref().ok_or_else(|| error(ErrorCode::NotConfigured, "数据目录未初始化"))?;
-                store.set_last_import(&key, exported_at)?;
-            }
-            // A root replaced after the rename still revokes this stale result.
-            self.revalidate_config(&git, &repo, epoch)?;
-            if !self.same_state_repo(&req.repo_id, &repo.root) {
-                return Err(error(ErrorCode::StaleRequest, "仓库配置导出已过期"));
-            }
-            let (display, path_encoding) = crate::git::display_bytes(path.as_os_str().as_bytes());
-            Ok(ExportRepoConfigResult { path: display, path_encoding, exported_at })
-        })();
-        attach(result, &request_id)
-    }
-
-    pub fn apply_repo_config_import(&self, req: ApplyRepoConfigImportRequest) -> Result<RepoStateResult, AppError> {
-        let request_id = req.request_id.clone();
-        let result = (|| {
-            validate_id(&req.request_id, 64).map_err(|code| error(code, "请求标识不合法"))?;
-            self.data_dir()?;
-            let (git, repo, epoch) = self.config_repo(&req.repo_id)?;
-            let key = repo_key(&repo.root);
-            // Capture identity before the guard: if the root is swapped before
-            // the guard runs, the guard fails (and revokes) instead of adopting
-            // a new root.
-            let identity = self.config_guard(&git, &repo, epoch)?;
-            let read = crate::repo_config_file::read_config_file_checked(&repo.root, Some(identity));
-            let value = match read {
-                crate::repo_config_file::FileRead::Found(value) => value,
-                _ => return Err(error(ErrorCode::RepositoryChanged, "配置文件已变化")),
-            };
-            if crate::repo_config_file::file_exported_at(&value) != Some(req.exported_at) {
-                return Err(error(ErrorCode::RepositoryChanged, "配置文件已变化"));
-            }
-            // The file bytes above are this call's single re-read. The state is
-            // loaded, validated and written under the store lock, so a rejected
-            // import cannot leave a partially applied record.
-            let (next, warnings) = {
-                let guard = self.repo_state_store()?;
-                let store = guard.as_ref().ok_or_else(|| error(ErrorCode::NotConfigured, "数据目录未初始化"))?;
-                let (state, _last_import_at, warnings) = store.get(&key)?;
-                // Validate every field present before touching the store, so an
-                // invalid file leaves the record byte-identical.
-                let next = if req.apply {
-                    crate::repo_config_file::apply_fields(&state, &value)
-                        .map_err(|field| error(ErrorCode::InvalidRequest, &format!("配置文件字段不合法：{field}")))?
-                } else {
-                    state
-                };
-                // Serialization re-runs the contract field rules, so a value
-                // the file shape accepted can never be stored in a shape the
-                // IPC contract would reject.
-                serde_json::to_value(&next)
-                    .map_err(|_| error(ErrorCode::InvalidRequest, "导入的仓库状态字段不合法"))?;
-                if req.apply { store.put(&key, &next)?; }
-                store.set_last_import(&key, req.exported_at)?;
-                (next, warnings)
-            };
-            // A root replaced during the import must not report success for the
-            // old binding; the store key came from this binding only.
-            self.revalidate_config(&git, &repo, epoch)?;
-            if !self.same_state_repo(&req.repo_id, &repo.root) {
-                return Err(error(ErrorCode::StaleRequest, "仓库配置导入已过期"));
-            }
-            Ok(RepoStateResult {
-                state: next,
-                last_import_at: req.exported_at,
-                pending_import: None,
-                warnings,
-            })
+            Ok(RepoStateResult { state, warnings })
         })();
         attach(result, &request_id)
     }
@@ -376,7 +217,7 @@ impl Service {
                     crate::integrations::terminal::ensure_supported()?;
                     let opener = self.opener.lock().unwrap_or_else(|p| p.into_inner()).clone()
                         .ok_or_else(|| error(ErrorCode::NotConfigured, "终端打开器未初始化"))?;
-                    let app = self.settings_snapshot().str("integrations.terminalApp").to_owned();
+                    let app = "Terminal".to_owned();
                     let base = self.terminal_base.lock().unwrap_or_else(|p| p.into_inner()).clone();
                     let now = self.now();
                     super::graph::metadata_gated(&self.runner, &git, &repo, &budget, &mut invalid_metadata, || {
@@ -435,9 +276,8 @@ impl Service {
                 };
                 (git, repo, target, s.epoch)
             };
-            let settings = self.settings_snapshot();
-            let app = settings.str("integrations.terminalApp").to_owned();
-            let sign = settings.bool("repository.sign.commits");
+            let app = "Terminal".to_owned();
+            let sign = false;
             let budget = Budget::with_duration(std::time::Duration::from_secs(15));
             let mut invalid_metadata = false;
             let mut command = crate::integrations::terminal::ScriptCommand::Shell;
@@ -449,7 +289,7 @@ impl Service {
                     let extras = crate::actions::ActionExtras::default();
                     let ctx = crate::actions::ActionCtx {
                         reads: &self.action_reads, ops: &self.ops, git: &git, repo: &repo, env: &env, network_env: &env,
-                        cancel: &cancel, deadline, write: crate::actions::WriteSettings::from_settings(&settings), extras: &extras,
+                        cancel: &cancel, deadline, write: crate::actions::WriteSettings::default(), extras: &extras,
                     };
                     let raw = match target {
                         crate::session::ResolvedTarget::Ref(r) => r.raw.clone(),
@@ -634,13 +474,15 @@ impl Service {
             serde_json::to_value(&state)
                 .map_err(|e| error(ErrorCode::InvalidRequest, &format!("仓库状态字段不合法：{e}")))?;
             service_checkpoint(ServiceStage::RepoStateResolved);
-            let (last_import_at, warnings) = {
+            let warnings = {
                 let guard = self.repo_state_store()?;
                 let store = guard.as_ref().ok_or_else(|| error(ErrorCode::NotConfigured, "数据目录未初始化"))?;
                 // Capture load warnings (e.g. `storeQuarantined`) before the
-                // write, then let `put` preserve the stored `lastImportAt`.
-                let warnings = store.get(&key)?.2;
-                (store.put(&key, &state)?, warnings)
+                // write. `put` preserves an obsolete `lastImportAt` on native
+                // records without exposing or interpreting it.
+                let warnings = store.get(&key)?.1;
+                store.put(&key, &state)?;
+                warnings
             };
             // The write above can only have reached the repository resolved
             // before it; if the page switched, do not report another page's
@@ -648,7 +490,7 @@ impl Service {
             if !self.same_state_repo(&req.repo_id, &root) {
                 return Err(error(ErrorCode::StaleRequest, "仓库状态写入已过期"));
             }
-            Ok(RepoStateResult { state, last_import_at, pending_import: None, warnings })
+            Ok(RepoStateResult { state, warnings })
         })();
         attach(result, &request_id)
     }
@@ -720,7 +562,6 @@ mod tests {
         assert!(repos.contains_key(&repo_key(&first.root)), "the resolved repository may receive its own write");
         let current = s.get_repo_state(GetRepoStateRequest { request_id: "get".into(), repo_id: second_repo.repo_id }).unwrap();
         assert_eq!(current.state, RepoState::default());
-        assert_eq!(current.last_import_at, 0);
     }
 
     #[test]

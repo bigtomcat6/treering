@@ -41,6 +41,14 @@ pub struct StoreLoad {
     pub warnings: Vec<Warning>,
 }
 
+/// Read-only load result that distinguishes a missing store from an invalid
+/// one without quarantining the existing bytes.
+pub(crate) enum PreservedLoad {
+    Missing,
+    Bytes(Vec<u8>),
+    Invalid,
+}
+
 enum ReadFailure {
     Invalid,
     Unreadable(AppError),
@@ -102,6 +110,28 @@ impl JsonStore {
         })
     }
 
+    /// Read the original bytes for a caller that validates its own format.
+    pub(crate) fn load_preserving(&self) -> Result<PreservedLoad, AppError> {
+        let unreadable = || storage("存储文件不可读。");
+        let file = match OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(&self.path) {
+            Ok(file) => file,
+            // A dangling symlink has no readable target, but the entry exists.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => match fs::symlink_metadata(&self.path) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(PreservedLoad::Missing),
+                _ => return Err(unreadable()),
+            },
+            Err(_) => return Err(unreadable()),
+        };
+        if !file.metadata().map_err(|_| unreadable())?.is_file() {
+            return Err(unreadable());
+        }
+        match self.read_bounded(file) {
+            Ok(bytes) => Ok(PreservedLoad::Bytes(bytes)),
+            Err(ReadFailure::Invalid) => Ok(PreservedLoad::Invalid),
+            Err(ReadFailure::Unreadable(error)) => Err(error),
+        }
+    }
+
     fn read(&self) -> Result<Option<Value>, ReadFailure> {
         let unreadable = |_| ReadFailure::Unreadable(storage("存储文件不可读。"));
         let metadata = match fs::metadata(&self.path) {
@@ -112,13 +142,7 @@ impl JsonStore {
         if metadata.len() > self.max_bytes as u64 {
             return Err(ReadFailure::Invalid);
         }
-        let mut bytes = Vec::new();
-        File::open(&self.path)
-            .and_then(|f| f.take(self.max_bytes as u64 + 1).read_to_end(&mut bytes))
-            .map_err(unreadable)?;
-        if bytes.len() > self.max_bytes {
-            return Err(ReadFailure::Invalid);
-        }
+        let bytes = self.read_bounded(File::open(&self.path).map_err(unreadable)?)?;
         let value: Value = serde_json::from_slice(&bytes).map_err(|_| ReadFailure::Invalid)?;
         let valid = value.as_object().is_some_and(|obj| {
             matches!(obj.get("version"), Some(Value::Number(n)) if n.as_u64() == Some(1))
@@ -129,13 +153,37 @@ impl JsonStore {
         Ok(Some(value))
     }
 
+    fn read_bounded(&self, file: File) -> Result<Vec<u8>, ReadFailure> {
+        let mut bytes = Vec::new();
+        file.take(self.max_bytes as u64 + 1).read_to_end(&mut bytes)
+            .map_err(|_| ReadFailure::Unreadable(storage("存储文件不可读。")))?;
+        if bytes.len() > self.max_bytes {
+            return Err(ReadFailure::Invalid);
+        }
+        Ok(bytes)
+    }
+
     pub fn save(&self, value: &Value) -> Result<(), AppError> {
         self.save_with_outcome(value).map_err(|failure| failure.error)
     }
 
     pub(crate) fn save_with_outcome(&self, value: &Value) -> Result<(), SaveFailure> {
+        let bytes = serde_json::to_vec(value).map_err(|_| SaveFailure {
+            error: storage("存储内容无法序列化。"), committed: false,
+        })?;
+        self.save_bytes(&bytes, || Ok(()))
+    }
+
+    pub(crate) fn save_if_unchanged(&self, bytes: &[u8], expected: Option<&[u8]>) -> Result<(), SaveFailure> {
+        self.save_bytes(bytes, || match self.load_preserving()? {
+            PreservedLoad::Missing if expected.is_none() => Ok(()),
+            PreservedLoad::Bytes(current) if expected == Some(current.as_slice()) => Ok(()),
+            _ => Err(storage("偏好文件已变更，已拒绝覆盖原文件。请重新启动后再试。")),
+        })
+    }
+
+    fn save_bytes(&self, bytes: &[u8], check_destination: impl FnOnce() -> Result<(), AppError>) -> Result<(), SaveFailure> {
         let not_committed = |message: &str| SaveFailure { error: storage(message), committed: false };
-        let bytes = serde_json::to_vec(value).map_err(|_| not_committed("存储内容无法序列化。"))?;
         if bytes.len() > self.max_bytes {
             return Err(not_committed("存储内容超过大小上限。"));
         }
@@ -151,7 +199,7 @@ impl JsonStore {
         let temp = parent.join(temp_name);
         let write = (|| {
             let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&temp)?;
-            file.write_all(&bytes)?;
+            file.write_all(bytes)?;
             file.sync_all()
         })();
         if let Err(_) = write {
@@ -162,6 +210,12 @@ impl JsonStore {
         if FAIL_BEFORE_RENAME.with(|f| f.replace(false)) {
             let _ = fs::remove_file(&temp);
             return Err(not_committed("存储文件替换失败。"));
+        }
+        // The caller holds its writer lock. This check is not atomic with
+        // rename against a noncooperating editor, so run it after temp fsync.
+        if let Err(error) = check_destination() {
+            let _ = fs::remove_file(&temp);
+            return Err(SaveFailure { error, committed: false });
         }
         if fs::rename(&temp, &self.path).is_err() {
             let _ = fs::remove_file(&temp);

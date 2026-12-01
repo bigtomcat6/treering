@@ -1,8 +1,9 @@
 mod common;
 
 use std::{
-    os::unix::ffi::OsStrExt,
-    path::Path,
+    fs,
+    os::unix::{ffi::OsStrExt, fs::symlink},
+    path::{Path, PathBuf},
 };
 
 use common::{TestRepo, TestService};
@@ -64,6 +65,37 @@ fn commit_one(t: &TestRepo) {
     t.commit("one");
 }
 
+enum Swap { Directory, Symlink }
+
+struct ReplacedRoot { original: PathBuf, saved: PathBuf, replacement: Option<PathBuf>, symlink: bool }
+
+impl ReplacedRoot {
+    fn new(t: &TestRepo, outside: &TestRepo, swap: Swap) -> Self {
+        let original = t.root.clone();
+        let saved = original.with_file_name(format!("{}-saved-root", original.file_name().unwrap().to_string_lossy()));
+        fs::rename(&original, &saved).unwrap();
+        match swap {
+            Swap::Directory => {
+                fs::rename(&outside.root, &original).unwrap();
+                Self { original, saved, replacement: Some(outside.root.clone()), symlink: false }
+            }
+            Swap::Symlink => {
+                symlink(&outside.root, &original).unwrap();
+                Self { original, saved, replacement: None, symlink: true }
+            }
+        }
+    }
+}
+
+impl Drop for ReplacedRoot {
+    fn drop(&mut self) {
+        if self.symlink { let _ = fs::remove_file(&self.original); }
+        else if let Some(replacement) = &self.replacement { let _ = fs::rename(&self.original, replacement); }
+        else { let _ = fs::remove_dir_all(&self.original); }
+        let _ = fs::rename(&self.saved, &self.original);
+    }
+}
+
 #[test]
 fn default_without_record_does_not_write() {
     let t = TestRepo::new(ObjectFormat::Sha1);
@@ -73,8 +105,6 @@ fn default_without_record_does_not_write() {
     let repo = open(&service, &t);
     let result = get(&service, &repo.repo_id).unwrap();
     assert_eq!(result.state, RepoState::default());
-    assert_eq!(result.last_import_at, 0);
-    assert!(result.pending_import.is_none());
     assert!(result.warnings.is_empty());
     assert!(!data.root.join("repo-states.json").exists(), "a default read must not create the store");
 }
@@ -87,6 +117,26 @@ fn default_fields_are_explicit_nulls() {
     for name in ["name", "onRepoLoadShowSpecificBranches", "issueLinkingConfig", "pullRequestConfig"] {
         assert!(object.contains_key(name), "missing explicit null field {name}");
         assert_eq!(object[name], serde_json::Value::Null, "{name} must be explicit null");
+    }
+}
+
+#[test]
+fn replaced_root_blocks_repo_state_read() {
+    for swap in [Swap::Directory, Swap::Symlink] {
+        let t = TestRepo::new(ObjectFormat::Sha1);
+        commit_one(&t);
+        let outside = TestRepo::new(ObjectFormat::Sha1);
+        commit_one(&outside);
+        let data = TestRepo::empty();
+        let service = bound_service(&data);
+        let repo = open(&service, &t);
+        let _swap = ReplacedRoot::new(&t, &outside, swap);
+
+        let error = get(&service, &repo.repo_id).unwrap_err();
+        assert_eq!(error.code, ErrorCode::RepositoryChanged);
+        assert_eq!(error.request_id, "get");
+        let stale = get(&service, &repo.repo_id).unwrap_err();
+        assert_eq!(stale.code, ErrorCode::StaleSession);
     }
 }
 
@@ -105,15 +155,12 @@ fn update_then_read_and_persist() {
 
     let updated = update(&service, &repo.repo_id, state).unwrap();
     assert_eq!(updated.state, expected);
-    assert_eq!(updated.last_import_at, 0);
-    assert!(updated.pending_import.is_none());
     assert_eq!(get(&service, &repo.repo_id).unwrap().state, expected);
 
     let reopened = bound_service(&data);
     let reopened_repo = open(&reopened, &t);
     let result = get(&reopened, &reopened_repo.repo_id).unwrap();
     assert_eq!(result.state, expected);
-    assert_eq!(result.last_import_at, 0);
     assert!(result.warnings.is_empty());
 }
 
@@ -134,7 +181,6 @@ fn repos_isolated() {
     let second_repo = open(&service, &second);
     let result = get(&service, &second_repo.repo_id).unwrap();
     assert_eq!(result.state, RepoState::default());
-    assert_eq!(result.last_import_at, 0);
 
     let mut second_state = RepoState::default();
     second_state.name = Some("Second".into());
@@ -167,7 +213,7 @@ fn not_bound_is_not_configured() {
 }
 
 #[test]
-fn field_rejections_name_the_field() {
+fn field_rejections_name_the_field_and_never_write() {
     let t = TestRepo::new(ObjectFormat::Sha1);
     commit_one(&t);
     let data = TestRepo::empty();
@@ -187,18 +233,34 @@ fn field_rejections_name_the_field() {
     assert_eq!(error.request_id, "update");
     assert_eq!(std::fs::read(&path).unwrap(), before, "invalid hideRemotes must not write");
 
+    let mut nested = RepoState::default();
     let mut depth = serde_json::Map::new();
     depth.insert("a".into(), serde_json::json!({"b":{"c":{"d":{}}}}));
-    let mut nested = RepoState::default();
     nested.view = ViewState(depth);
     let error = update(&service, &repo.repo_id, nested).unwrap_err();
     assert_eq!(error.code, ErrorCode::InvalidRequest);
     assert!(error.message.contains("view"), "{error:?}");
     assert_eq!(std::fs::read(&path).unwrap(), before, "invalid view must not write");
+
+    // Security-relevant URL validation is exercised through the native
+    // repository-state updater rather than the removed settings UI state.
+    for url in ["https://example.invalid/\u{7}", &"x".repeat(2049)] {
+        let mut state = RepoState::default();
+        state.issue_linking_config = Some(IssueLinkingConfig { issue: "#1".into(), url: url.into() });
+        let error = update(&service, &repo.repo_id, state).unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidRequest);
+        assert!(error.message.contains("issue url"), "{error:?}");
+        assert_eq!(std::fs::read(&path).unwrap(), before, "an invalid issue URL must not write");
+    }
+
+    let mut state = RepoState::default();
+    state.issue_linking_config = Some(IssueLinkingConfig { issue: "#1".into(), url: "https://example.invalid/issues/${issue}".into() });
+    let saved = update(&service, &repo.repo_id, state).unwrap();
+    assert_eq!(saved.state.issue_linking_config.unwrap().url, "https://example.invalid/issues/${issue}");
 }
 
 #[test]
-fn update_keeps_existing_last_import_at() {
+fn obsolete_import_field_is_ignored_and_preserved_on_update() {
     let t = TestRepo::new(ObjectFormat::Sha1);
     commit_one(&t);
     let data = TestRepo::empty();
@@ -211,16 +273,17 @@ fn update_keeps_existing_last_import_at() {
     let service = bound_service(&data);
     let repo = open(&service, &t);
     let before = get(&service, &repo.repo_id).unwrap();
-    assert_eq!(before.last_import_at, 42);
     assert_eq!(before.state, stored);
+    assert!(before.warnings.is_empty(), "obsolete import data must not invalidate the record");
 
     let mut next = RepoState::default();
     next.name = Some("Next".into());
     let updated = update(&service, &repo.repo_id, next.clone()).unwrap();
     assert_eq!(updated.state, next);
-    assert_eq!(updated.last_import_at, 42, "update must preserve the stored import mark");
-    let after = get(&service, &repo.repo_id).unwrap();
-    assert_eq!(after.last_import_at, 42);
+    let saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(data.root.join("repo-states.json")).unwrap()).unwrap();
+    assert_eq!(saved["repos"][repo_key(&t.root)]["lastImportAt"], 42, "unrelated writes preserve the obsolete native field");
+    assert_eq!(saved["repos"][repo_key(&t.root)]["state"]["name"], "Next");
 }
 
 #[test]
@@ -248,19 +311,17 @@ fn invalid_entry_dropped_with_warning() {
     let bad = open(&service, &bad_repo);
     let result = get(&service, &bad.repo_id).unwrap();
     assert_eq!(result.state, RepoState::default());
-    assert_eq!(result.last_import_at, 0);
     assert_eq!(result.warnings.len(), 1);
     assert_eq!(result.warnings[0].code, "invalidRepoState");
 
     let good = open(&service, &good_repo);
     let result = get(&service, &good.repo_id).unwrap();
     assert_eq!(result.state.name.as_deref(), Some("Valid"));
-    assert_eq!(result.last_import_at, 42);
     assert!(result.warnings.is_empty());
 }
 
 #[test]
-fn name_null_clears_on_reopen_without_moving_import_mark() {
+fn name_null_clears_on_reopen_without_touching_the_import_field() {
     let t = TestRepo::new(ObjectFormat::Sha1);
     commit_one(&t);
     let data = TestRepo::empty();
@@ -270,8 +331,7 @@ fn name_null_clears_on_reopen_without_moving_import_mark() {
     std::fs::write(
         data.root.join("repo-states.json"),
         serde_json::to_vec(&serde_json::json!({"version":1,"repos":repos})).unwrap(),
-    )
-    .unwrap();
+    ).unwrap();
     let file = data.root.join("repo-states.json");
     let before = std::fs::read(&file).unwrap();
 
@@ -279,7 +339,6 @@ fn name_null_clears_on_reopen_without_moving_import_mark() {
     let repo = open(&service, &t);
     let read = get(&service, &repo.repo_id).unwrap();
     assert_eq!(read.state.name.as_deref(), Some("Persisted"));
-    assert_eq!(read.last_import_at, 42);
     assert_eq!(
         std::fs::read(&file).unwrap(), before,
         "reading a stored name must not rewrite the store"
@@ -292,13 +351,8 @@ fn name_null_clears_on_reopen_without_moving_import_mark() {
     update(&reopened, &reopened_repo.repo_id, state).unwrap();
     let read_back = get(&reopened, &reopened_repo.repo_id).unwrap();
     assert_eq!(read_back.state.name, None, "name:null must clear the stored name");
-    assert_eq!(read_back.last_import_at, 42, "clearing a name must not move lastImportAt");
-
-    let reopened_again = bound_service(&data);
-    let repo_again = open(&reopened_again, &t);
-    let final_read = get(&reopened_again, &repo_again.repo_id).unwrap();
-    assert_eq!(final_read.state.name, None);
-    assert_eq!(final_read.last_import_at, 42, "reopened store must retain lastImportAt");
+    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    assert_eq!(saved["repos"][repo_key(&t.root)]["lastImportAt"], 42, "clearing a name must not drop the obsolete native field");
 }
 
 #[test]

@@ -108,9 +108,6 @@ impl Service {
         self.remove_tree_project_inner(lease,id)
     }
     pub fn reorder_projects(&self,lease:&MutationLease,project_id:Option<&str>,order:&[String])->Result<ProjectSnapshot,AppError> {
-        if project_id.is_some() && self.settings_snapshot().str("repositoryDropdownOrder") != "Manual" {
-            return Err(error(ErrorCode::InvalidRequest,"仓库层顺序只能在手动排序模式下修改"));
-        }
         {let s=self.lock()?;self.check_project_operation(&s,lease)?;}
         service_checkpoint(ServiceStage::BeforeProjectLock);
         self.reorder_tree_projects_inner(lease,project_id,order)
@@ -399,7 +396,7 @@ impl Service {
 }
 
 #[derive(Clone,Copy,PartialEq,Eq)]
-enum ServiceStage {BeforeProjectLock,Selected,DropSelected,DropDraining,DropReleased,ChangeDiffPostRead,SettingsEnvironment,ProcessEnvironment,RepoStateResolved,Revoked,ArchiveRenamed,RepoNamesBeforeStore,RepoNamesAfterStore}
+enum ServiceStage {BeforeProjectLock,Selected,DropSelected,DropDraining,DropReleased,ChangeDiffPostRead,ProcessEnvironment,RepoStateResolved,Revoked,ArchiveRenamed,RepoNamesBeforeStore,RepoNamesAfterStore}
 #[cfg(test)]
 thread_local! {static SERVICE_HOOK:std::cell::RefCell<Option<Box<dyn FnMut(ServiceStage)>>>=std::cell::RefCell::new(None);}
 fn service_checkpoint(stage:ServiceStage) {#[cfg(test)] SERVICE_HOOK.with(|h| {if let Some(h)=h.borrow_mut().as_mut() {h(stage);}});let _=stage;}

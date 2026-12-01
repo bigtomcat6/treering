@@ -15,7 +15,6 @@
 //! [`GraphLayout::ignored_backward_parents`] without reordering rows.
 
 mod graph_layout;
-mod graph_options;
 mod graph_rows;
 mod virtual_layout;
 
@@ -23,11 +22,6 @@ pub use graph_layout::{
     BranchPath, BranchStyle, GraphGrid, GraphLayout, LayoutBranch, LayoutCommit, LayoutDiagnostics,
     LayoutLine, LayoutPoint, LayoutRun, LayoutSegment, LayoutVertex, branch_paths,
     build_graph_layout, build_graph_layout_with_diagnostics, graph_window,
-};
-pub use graph_options::{
-    CommitOrderSetting, DateTypeSetting, EffectiveRepoOverrides, GraphSettings, InitialSelection,
-    UNVERIFIED_CURRENT_BRANCH, effective_repo_overrides, graph_options, initial_selection,
-    refresh_selection,
 };
 pub use graph_rows::{GraphRow, UNCOMMITTED_ROW_KEY, graph_rows, layout_graph_rows};
 pub use virtual_layout::{

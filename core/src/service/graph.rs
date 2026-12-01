@@ -134,10 +134,9 @@ impl Service {
     pub fn get_avatars(&self,request:AvatarsRequest)->Result<AvatarsResult,AppError> {
         let request_id=request.request_id.clone();
         let result=(|| {
-            if !self.settings_snapshot().bool("repository.commits.fetchAvatars") {
+            let Some(avatars)=self.avatars.lock().unwrap_or_else(|p|p.into_inner()).clone() else {
                 return Ok(AvatarsResult {enabled:false,avatars:Vec::new(),pending:0});
-            }
-            let avatars=self.avatars.lock().unwrap_or_else(|p|p.into_inner()).clone().ok_or_else(||error(ErrorCode::NotConfigured,"头像服务未初始化"))?;
+            };
             let mut seen=std::collections::HashSet::new();
             let mut emails=Vec::new();
             for email in &request.emails {if seen.insert(email.clone()) {emails.push(email.clone());}}
@@ -215,12 +214,19 @@ impl Service {
                         let comparison=Some(data.comparison.clone());
                         let mut commit=change_commit(&data,&extra,mailmap);
                         let mut warnings=data.warnings;
-                        if self.settings_snapshot().bool("repository.commits.showSignatureStatus") {
-                            let user=self.current_user_env()?;
-                            let env=verify_env(&self.runner,&git,&repo,&user,&budget)?;
-                            let (signature,signature_warnings)=commit_signature(&self.runner,&git,&repo,&env,&oid,&budget)?;
-                            commit.signature=signature;
-                            warnings.extend(signature_warnings);
+                        // Signature display is not a stored preference; the
+                        // details surface reports what Git can verify. Without
+                        // a verifier environment this optional check is
+                        // skipped, so an unsigned commit remains readable.
+                        match self.current_user_env() {
+                            Ok(user) => {
+                                let env=verify_env(&self.runner,&git,&repo,&user,&budget)?;
+                                let (signature,signature_warnings)=commit_signature(&self.runner,&git,&repo,&env,&oid,&budget)?;
+                                commit.signature=signature;
+                                warnings.extend(signature_warnings);
+                            }
+                            Err(error) if error.code==ErrorCode::NotConfigured => {}
+                            Err(error) => return Err(error),
                         }
                         Ok(ChangeCandidate {target:ResolvedChangeTarget::Commit {oid},commit:Some(commit),comparison,files,warnings})
                     },
@@ -288,7 +294,7 @@ impl Service {
             validate_id(&request.request_id,64).map_err(|code|error(code,"Invalid identifier"))?;
             let (git,repo,bound,epoch)={let s=self.lock()?;let git=Self::git(&s)?;let (repo,_target,bound,_options)=s.bound_file(&request.repo_id,&request.query_id,&request.details_id,&request.file_id)?;(git,repo,bound,s.epoch)};
             let budget=Budget::rpc();let mut invalid_metadata=false;
-            let decoder=crate::encoding::TextDecoder::from_setting(self.settings_snapshot().str("fileEncoding"));
+            let decoder=crate::encoding::TextDecoder::from_setting("utf8");
             let response:Result<ChangeDiffResult,AppError>=(|| {
                 match &bound.change {
                     BoundChange::Tree {comparison,change}=>{

@@ -255,10 +255,10 @@ fn mounted_toolbar_shortcuts_and_settings_use_isolated_store(cx: &mut TestAppCon
         .map(PathBuf::from)
         .expect("child XDG_DATA_HOME")
         .join("io.github.bigtomcat6.treering-find");
-    let settings = find_dir.join("settings.json");
-    let contents = fs::read_to_string(&settings).expect("find settings written to isolated store");
+    let settings = find_dir.join("preferences-v1.json");
+    let contents = fs::read_to_string(&settings).expect("find preferences written to isolated store");
     assert!(
-        contents.contains("\"findRegex\":true"),
+        contents.contains("\"regex\":true"),
         "confirmed regex option missing from {contents}"
     );
     assert!(

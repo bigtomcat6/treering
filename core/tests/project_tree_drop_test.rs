@@ -289,17 +289,7 @@ fn reorder_two_layers_complete_hidden_and_manual_leaf_only() {
     assert_eq!(ordered.tree.unwrap().repositories.iter().map(|repository| repository.repository_id.clone()).collect::<Vec<_>>(), ids);
     // A filtered/subset leaf order is never a legal permutation.
     assert_eq!(s.reorder_projects(&s.begin_project_operation().unwrap(), Some(&project_id), &ids[..1]).unwrap_err().code, ErrorCode::InvalidRequest);
-    // Non-Manual derived sorting may not write manual leaf order.
-    let mut changes = serde_json::Map::new();
-    changes.insert("repositoryDropdownOrder".into(), serde_json::json!("Name"));
-    s.update_settings(UpdateSettingsRequest { request_id: "sort".into(), changes, ui_state: None }).unwrap();
-    assert_eq!(s.reorder_projects(&s.begin_project_operation().unwrap(), Some(&project_id), &ids).unwrap_err().code, ErrorCode::InvalidRequest);
-    // Parent order still works while leaf sorting is derived.
-    s.reorder_projects(&s.begin_project_operation().unwrap(), None, &[project_id.clone()]).unwrap();
     // Hidden leaves remain part of the complete manual set.
-    let mut changes = serde_json::Map::new();
-    changes.insert("repositoryDropdownOrder".into(), serde_json::json!("Manual"));
-    s.update_settings(UpdateSettingsRequest { request_id: "manual".into(), changes, ui_state: None }).unwrap();
     let hide = UpdateProjectTreeStateRequest { request_id:"hide".into(),project_id:project_id.clone(),change:TreeStateChange::Hidden { repository_id:ids[0].clone(), hidden:true } };
     let hidden = s.update_project_tree_state(&s.begin_project_operation().unwrap(), &hide).unwrap();
     assert!(hidden.tree.unwrap().repositories.iter().find(|repository| repository.repository_id == ids[0]).unwrap().hidden);

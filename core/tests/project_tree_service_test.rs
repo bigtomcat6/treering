@@ -1419,10 +1419,12 @@ fn depth_setting_is_used_by_scans_and_revokes_old_generation() {
     assert_eq!(complete.list.projects[0].scan.cached_count, 1);
 
     let set_depth = |depth: u8| {
-        let mut changes = serde_json::Map::new();
-        changes.insert("maxDepthOfRepoSearch".into(), serde_json::json!(depth));
+        let changes = treering_core::types::PreferencesPatch {
+            discovery: Some(treering_core::types::DiscoveryPatch { scan_depth: Some(depth) }),
+            ..treering_core::types::PreferencesPatch::default()
+        };
         f.service.update_settings(treering_core::types::UpdateSettingsRequest {
-            request_id: "depth".into(), changes, ui_state: None,
+            request_id: "depth".into(), changes,
         }).unwrap();
     };
     set_depth(0);

@@ -48,16 +48,6 @@ impl Opened {
     fn path(&self, query_id: &str, details_id: &str, file_id: &str, absolute: bool) -> FilePathResult {
         self.path_result(query_id, details_id, file_id, absolute).unwrap()
     }
-    fn set_file_encoding(&self, value: &str) {
-        let mut changes = serde_json::Map::new();
-        changes.insert("fileEncoding".into(), serde_json::json!(value));
-        self.service.update_settings(UpdateSettingsRequest { request_id: "settings".into(), changes, ui_state: None }).unwrap();
-    }
-    fn set_open_file_app(&self, value: &str) {
-        let mut changes = serde_json::Map::new();
-        changes.insert("integrations.openFileApp".into(), serde_json::json!(value));
-        self.service.update_settings(UpdateSettingsRequest { request_id: "settings".into(), changes, ui_state: None }).unwrap();
-    }
     fn working_result(&self, query_id: &str, details_id: &str, file_id: &str) -> Result<WorkingFileDiffResult, AppError> {
         self.service.get_working_file_diff(WorkingFileDiffRequest {
             request_id: "working".into(), repo_id: self.repo.repo_id.clone(), query_id: query_id.into(),
@@ -107,7 +97,7 @@ fn find_file<'a>(files: &'a [ChangeFile], path: &str) -> &'a ChangeFile {
 }
 
 #[test]
-fn latin1_patch_decoded_with_setting() {
+fn non_utf8_working_patch_is_unsupported_by_default() {
     let t = TestRepo::new(ObjectFormat::Sha1);
     t.write(b"tracked", b"one\n");
     t.commit("base");
@@ -121,14 +111,7 @@ fn latin1_patch_decoded_with_setting() {
     for file in [tracked, untracked] {
         let diff = o.diff(&graph.query_id, &details.details_id, &file.file_id);
         assert_eq!(diff.status, DiffStatus::UnsupportedEncoding);
-        assert_eq!(diff.patch, None, "default UTF-8 must not produce a patch");
-    }
-    o.set_file_encoding("latin1");
-    for file in [tracked, untracked] {
-        let diff = o.diff(&graph.query_id, &details.details_id, &file.file_id);
-        assert_eq!(diff.status, DiffStatus::Text);
-        let patch = diff.patch.expect("latin1 patch");
-        assert!(patch.contains("+café"), "{patch}");
+        assert_eq!(diff.patch, None, "strict UTF-8 must not produce a patch");
     }
 }
 
@@ -228,22 +211,17 @@ fn content_binary_large_and_submodule() {
 }
 
 #[test]
-fn content_latin1_and_bad_label() {
+fn content_is_strict_utf8() {
     let t = TestRepo::new(ObjectFormat::Sha1);
-    t.write(b"caf.txt", b"caf\xe9\n");
-    let commit = t.commit("latin1");
+    t.write(b"caf.txt", "café\n".as_bytes());
+    let commit = t.commit("utf8");
     let o = open(&t);
     let graph = o.load();
     let details = o.details(&graph.query_id, ChangeTarget::Commit { oid: commit });
     let file = find_file(&details.files, "caf.txt");
-    o.set_file_encoding("latin1");
-    let latin1 = o.content(&graph.query_id, &details.details_id, &file.file_id, FileSideKind::To);
-    assert_eq!(latin1.status, DiffStatus::Text);
-    assert_eq!(latin1.content.as_deref(), Some("café\n"));
-    o.set_file_encoding("no-such-enc");
-    let bad = o.content(&graph.query_id, &details.details_id, &file.file_id, FileSideKind::To);
-    assert_eq!(bad.status, DiffStatus::UnsupportedEncoding);
-    assert_eq!(bad.content, None);
+    let text = o.content(&graph.query_id, &details.details_id, &file.file_id, FileSideKind::To);
+    assert_eq!(text.status, DiffStatus::Text);
+    assert_eq!(text.content.as_deref(), Some("café\n"));
 }
 
 #[test]
@@ -560,7 +538,7 @@ fn assert_default_app_rejects(t: &TestRepo, path: &str) {
     o.service.set_opener(opener.clone());
     let e = o.open_result(&query_id, &details_id, &file_id).unwrap_err();
     assert_eq!(e.code, ErrorCode::InvalidFile, "{path}");
-    assert_eq!(e.message, "这个文件可能会被系统直接运行，已拒绝打开。可在设置里指定打开文件的应用。", "{path}");
+    assert_eq!(e.message, "这个文件可能会被系统直接运行，已拒绝打开。", "{path}");
     assert!(opener.calls().is_empty(), "opener ran for {path}");
 }
 fn link(t: &TestRepo, path: &[u8], target: &Path) {
@@ -641,19 +619,6 @@ fn open_file_default_opens_plain_text_once() {
 }
 
 #[test]
-fn open_file_configured_app_skips_default_app_checks() {
-    let t = TestRepo::new(ObjectFormat::Sha1);
-    base_commit(&t);
-    t.write(b"run.command", b"echo hi\n");
-    let (o, query_id, details_id, file_id) = untracked_target(&t, "run.command");
-    o.set_open_file_app("TextEdit");
-    let opener = Arc::new(FakeOpener::default());
-    o.service.set_opener(opener.clone());
-    assert_eq!(o.open_handle(&query_id, &details_id, &file_id), OpenedResult { opened: true });
-    assert_eq!(opener.calls(), vec![(t.root.join("run.command"), Some("TextEdit".into()))]);
-}
-
-#[test]
 fn open_file_paths() {
     let t = TestRepo::new(ObjectFormat::Sha1);
     t.write(b"a.txt", b"one\n");
@@ -683,11 +648,4 @@ fn open_file_paths() {
 
     std::fs::remove_file(t.root.join("b.txt")).unwrap();
     assert_eq!(o.open_result(&graph.query_id, &details.details_id, &file).unwrap_err().code, ErrorCode::InvalidFile);
-
-    t.write(b"a.txt", b"one\n");
-    o.set_open_file_app("TextEdit");
-    assert_eq!(o.open_handle(&graph.query_id, &details.details_id, &file), OpenedResult { opened: true });
-    let calls = opener.calls();
-    assert_eq!(calls[2].0, t.root.join("a.txt"));
-    assert_eq!(calls[2].1.as_deref(), Some("TextEdit"));
 }

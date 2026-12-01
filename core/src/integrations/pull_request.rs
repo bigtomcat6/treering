@@ -1,6 +1,5 @@
 use crate::integrations::url::percent_encode;
 use crate::session::error;
-use crate::settings::Settings;
 use crate::types::{AppError, CustomPullRequestTemplate, ErrorCode, PullRequestConfig, PullRequestProvider};
 
 /// Substitute `$1`–`$8` in one pass. Inserted values are never rescanned, so a
@@ -60,13 +59,6 @@ pub fn pull_request_url(
         return Err(error(ErrorCode::InvalidRequest, "生成的 PR URL 无效"));
     }
     Ok(url)
-}
-
-#[allow(dead_code)] // consumed by Task 6 (create PR action)
-pub(crate) fn custom_providers(s: &Settings) -> Vec<CustomPullRequestTemplate> {
-    s.value("customPullRequestProviders").as_array().map(|items| {
-        items.iter().filter_map(|item| serde_json::from_value(item.clone()).ok()).collect()
-    }).unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -186,18 +178,5 @@ mod tests {
             pull_request_url(&config, &[], "so", "sr", "feat/x#1").unwrap(),
             "https://t/https://h/$2/so"
         );
-    }
-
-    #[test]
-    fn custom_providers_reads_settings() {
-        let t = crate::test_common::TestRepo::empty();
-        let mut state = crate::settings::SettingsState::open(&t.root).unwrap();
-        let mut changes = serde_json::Map::new();
-        changes.insert(
-            "customPullRequestProviders".into(),
-            serde_json::json!([{"name": "Gitea", "templateUrl": "https://settings/$4"}]),
-        );
-        state.apply(&changes, None).unwrap();
-        assert_eq!(custom_providers(&state.effective()), vec![template("Gitea", "https://settings/$4")]);
     }
 }

@@ -436,7 +436,7 @@ mod tests {
     use super::*;
     use crate::git::{Runner,Budget,RefSnapshot,DiscoveryEnv,discover_git,read_graph_log,read_graph_refs};
     use crate::test_common::TestRepo;
-    use crate::types::{EffectiveSelection,GraphDateType,GraphOptions,GraphOrder,HeadKind,HistoryState,LoadGraphRequest,ObjectFormat};
+    use crate::types::{EffectiveSelection,TimestampSource,GraphOptions,GraphOrder,HeadKind,HistoryState,LoadGraphRequest,ObjectFormat};
 
     struct Fixture {_t:TestRepo,s:Session,info:RepoInfo,head:String}
     impl Fixture {
@@ -465,7 +465,7 @@ mod tests {
         GraphOptions{
             order:GraphOrder::Date,first_parent:false,include_reflogs:false,show_remote_branches:true,hidden_remotes:vec![],
             show_remote_heads:true,show_tags:true,show_commits_only_referenced_by_tags:true,show_stashes:true,show_uncommitted:true,
-            show_untracked:true,use_mailmap:false,date_type:GraphDateType::Author,
+            show_untracked:true,use_mailmap:false,timestamp_source:TimestampSource::Author,
         }
     }
     fn load(f:&mut Fixture,selection:GraphSelection,count:usize)->Result<(GraphLease,GraphWork),AppError> {
