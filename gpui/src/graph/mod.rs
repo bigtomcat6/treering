@@ -221,6 +221,7 @@ pub struct GraphView {
     loading_more: bool,
     limit_reached: bool,
     session_present: bool,
+    auto_load_scheduled: bool,
     columns: ColumnWidths,
     drag: Option<ColumnDrag>,
     last_render: RenderReport,
@@ -296,6 +297,7 @@ impl GraphView {
             loading_more: false,
             limit_reached: false,
             session_present: false,
+            auto_load_scheduled: false,
             columns: ColumnWidths::default(),
             drag: None,
             last_render: RenderReport::default(),
@@ -676,10 +678,10 @@ impl GraphView {
         self.more_available = self.app.read_with(cx, |state, _| state.more_available());
         self.limit_reached = self.app.read_with(cx, |state, _| state.limit_reached());
         self.session_present = self.app.read_with(cx, |state, _| state.session().is_some());
-        // A page that already ends inside the auto-load distance keeps paging
-        // from the next painted frame's `maybe_auto_load`, never from inside
-        // this observer notification, so a fast session cannot append in a
-        // loop that never yields a frame.
+        // The next painted frame decides whether another page is still inside
+        // the auto-load distance; paging is never requested from inside this
+        // observer notification.
+        self.auto_load_scheduled = false;
     }
 
     pub fn last_render(&self) -> &RenderReport {
@@ -1319,6 +1321,32 @@ impl Render for GraphView {
             }
         };
 
+        if matches!(self.state, LoadState::Ready(_))
+            && self.auto_load
+            && self.session_present
+            && self.more_available
+            && !self.loading_more
+            && !self.more_pending
+            && self.more_error.is_none()
+            && !self.auto_load_scheduled
+            && should_auto_load(
+                self.offset,
+                self.list_height,
+                self.rows.len(),
+                self.more_available,
+                self.loading_more,
+            )
+        {
+            self.auto_load_scheduled = true;
+            cx.spawn(async move |this, cx| {
+                this.update(cx, |view, cx| {
+                    view.auto_load_scheduled = false;
+                    view.maybe_auto_load(cx);
+                })
+                .ok();
+            })
+            .detach();
+        }
         perf_trace::set_rows_drawn(report.rows);
         self.last_render = report;
 

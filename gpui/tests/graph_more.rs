@@ -229,6 +229,8 @@ fn request_more(
 
 #[gpui::test]
 fn paging_row_states_and_retry_in_app_state(cx: &mut TestAppContext) {
+    // Auto-load stays off here so the manual `Load more commits` row is what
+    // a user sees and clicks.
     let _lock = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let temp = TempDir::new("paging-ui");
     let home = temp.0.join("home");
@@ -236,6 +238,15 @@ fn paging_row_states_and_retry_in_app_state(cx: &mut TestAppContext) {
     let repo = temp.0.join("repo");
     init_repo(&repo, &home, 5);
     let session = CoreSession::open_in(temp.0.join("data")).expect("session");
+    session
+        .update_preferences(PreferencesPatch {
+            paging: Some(treering_core::types::PagingPatch {
+                auto_load: Some(false),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .expect("paging preference patch");
     let (repo_id, _) = open_registered(&session, &repo).expect("open fixture repo");
     let jobs = Jobs::default();
     let state =
@@ -303,6 +314,157 @@ fn paging_row_states_and_retry_in_app_state(cx: &mut TestAppContext) {
     assert_eq!(view.read_with(cx, |view, _| view.paging_row()), None);
     jobs.join_after_exit();
     session.shutdown();
+}
+
+#[gpui::test]
+fn auto_load_within_fifty_rows_requests_a_page_without_scroll(cx: &mut TestAppContext) {
+    // The default auto-load policy requests the next page as soon as the
+    // retained page ends inside the 50-row distance, before any user scroll.
+    let _lock = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let temp = TempDir::new("paging-auto");
+    let home = temp.0.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let repo = temp.0.join("repo");
+    init_repo(&repo, &home, 5);
+    let session = CoreSession::open_in(temp.0.join("data")).expect("session");
+    let (repo_id, _) = open_registered(&session, &repo).expect("open fixture repo");
+    let jobs = Jobs::default();
+    let state =
+        cx.new(|cx| AppState::new_launch_with_session(None, session.clone(), jobs.clone(), cx));
+    let (first, refs) = fixture_load(
+        &session,
+        &repo_id,
+        synthetic_options(false, false, false),
+        2,
+    );
+    let path = repo.clone();
+    state.update(cx, |state, cx| {
+        state.open_session_repo(
+            path.clone(),
+            repo_id.clone(),
+            Some(first.query_id.clone()),
+            cx,
+        );
+        let revision = state.graph_revision();
+        let view = repo_graph_from_result(&first, &refs, &path.display().to_string(), false)
+            .expect("projection");
+        assert!(state.publish_session_graph(
+            revision,
+            LoadedGraph {
+                view,
+                result: Arc::new(first.clone()),
+                native_refs: refs.clone(),
+            },
+            cx
+        ));
+    });
+    let (view, cx) = cx
+        .add_window_view(|window, cx| GraphView::for_state(state.clone(), LIST_HEIGHT, window, cx));
+    cx.run_until_parked();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while state.read_with(cx, |state, _| state.loading_more()) {
+        assert!(Instant::now() < deadline, "auto-load did not settle");
+        pump(cx);
+    }
+    assert_eq!(
+        state.read_with(cx, |state, _| state
+            .graph()
+            .map(|graph| graph.commits.len())),
+        Some(5),
+        "auto-load absorbs the remaining captured page without a scroll"
+    );
+    assert_eq!(
+        view.read_with(cx, |view, _| view.selected()),
+        0,
+        "auto-load does not move the selection"
+    );
+    let _ = view;
+    jobs.join_after_exit();
+    session.shutdown();
+}
+
+#[gpui::test]
+fn failed_more_keeps_the_page_and_offers_retry(cx: &mut TestAppContext) {
+    // A failed `More` must retain the visible rows and expose the retry row
+    // instead of blanking the graph.
+    let _lock = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let temp = TempDir::new("more-retry");
+    let home = temp.0.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let repo = temp.0.join("repo");
+    init_repo(&repo, &home, 5);
+    let session = CoreSession::open_in(temp.0.join("data")).expect("session");
+    session
+        .update_preferences(PreferencesPatch {
+            paging: Some(treering_core::types::PagingPatch {
+                auto_load: Some(false),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .expect("paging preference patch");
+    let (repo_id, _) = open_registered(&session, &repo).expect("open fixture repo");
+    let jobs = Jobs::default();
+    let state =
+        cx.new(|cx| AppState::new_launch_with_session(None, session.clone(), jobs.clone(), cx));
+    let (first, refs) = fixture_load(
+        &session,
+        &repo_id,
+        synthetic_options(false, false, false),
+        2,
+    );
+    let path = repo.clone();
+    state.update(cx, |state, cx| {
+        state.open_session_repo(
+            path.clone(),
+            repo_id.clone(),
+            Some(first.query_id.clone()),
+            cx,
+        );
+        let revision = state.graph_revision();
+        let view = repo_graph_from_result(&first, &refs, &path.display().to_string(), false)
+            .expect("projection");
+        assert!(state.publish_session_graph(
+            revision,
+            LoadedGraph {
+                view,
+                result: Arc::new(first.clone()),
+                native_refs: refs.clone(),
+            },
+            cx
+        ));
+    });
+    let (view, cx) = cx
+        .add_window_view(|window, cx| GraphView::for_state(state.clone(), LIST_HEIGHT, window, cx));
+    cx.run_until_parked();
+    // Make the retained query unusable so the next page must fail.
+    session.shutdown();
+    let bounds = cx.debug_bounds("treering-paging-row").expect("paging row");
+    cx.simulate_click(bounds.center(), Modifiers::none());
+    pump(cx);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while state.read_with(cx, |state, _| state.loading_more()) {
+        assert!(Instant::now() < deadline, "failed more did not settle");
+        pump(cx);
+    }
+    cx.run_until_parked();
+    assert_eq!(
+        state.read_with(cx, |state, _| state
+            .graph()
+            .map(|graph| graph.commits.len())),
+        Some(2),
+        "a failed page keeps the visible rows"
+    );
+    let paging = view.read_with(cx, |view, _| view.paging_row());
+    assert!(
+        matches!(paging, Some(PagingRow::Failed { .. })),
+        "the failed end row is drawn in place: {paging:?}"
+    );
+    assert!(
+        cx.debug_bounds("treering-paging-row").is_some(),
+        "the retry row is painted"
+    );
+    jobs.join_after_exit();
 }
 
 #[gpui::test]

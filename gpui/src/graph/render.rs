@@ -265,23 +265,14 @@ pub(super) fn render_ready(
     let mut paths: Vec<(ProjectedSegment, Hsla)> = Vec::new();
     let mut nodes: Vec<PaintedNode> = Vec::new();
     let mut dashed: Vec<DashedSegment> = Vec::new();
-    let mut count_stash = 0usize;
-    let mut count_uncommitted = 0usize;
-    let mut count_muted = 0usize;
 
     'rows: for row_index in first..last {
         let Some(row) = rows.get(row_index) else {
             continue;
         };
-        if row.muted() {
-            count_muted += 1;
-        }
         match row {
             DisplayRow::Commit { commit_index, .. } | DisplayRow::Stash { commit_index, .. } => {
                 let stash = matches!(row, DisplayRow::Stash { .. });
-                if stash {
-                    count_stash += 1;
-                }
                 if let Some(graph_row) = graph.layout.rows.get(*commit_index) {
                     let colour = lane_colour(graph_row.node_color);
                     let colour = if row.muted() {
@@ -312,7 +303,6 @@ pub(super) fn render_ready(
                 }
             }
             DisplayRow::Uncommitted { .. } => {
-                count_uncommitted += 1;
                 // The uncommitted row is inserted above its parent, so the
                 // parent is the next display row when it is loaded.
                 let parent_column = rows
@@ -354,9 +344,9 @@ pub(super) fn render_ready(
         .bg(rgb(LIST_BG));
     let mut row_texts = Vec::with_capacity(last.saturating_sub(first));
 
-    let mut used_stash = 0usize;
-    let mut used_uncommitted = 0usize;
-    let mut used_muted = 0usize;
+    let mut count_stash = 0usize;
+    let mut count_uncommitted = 0usize;
+    let mut count_muted = 0usize;
     for row_index in first..last {
         let Some(display_row) = rows.get(row_index) else {
             let Some(paging) = paging else { continue };
@@ -474,7 +464,7 @@ pub(super) fn render_ready(
                 commit_index,
                 ..
             } => {
-                used_stash += 1;
+                count_stash += 1;
                 let icon_text = "≡";
                 plain.push_str(icon_text);
                 plain.push(' ');
@@ -502,7 +492,7 @@ pub(super) fn render_ready(
                 );
             }
             DisplayRow::Uncommitted { count } => {
-                used_uncommitted += 1;
+                count_uncommitted += 1;
                 let label = DisplayRow::uncommitted_label(*count);
                 plain.push_str(&label);
                 row_div = row_div.child(
@@ -517,7 +507,7 @@ pub(super) fn render_ready(
             }
             DisplayRow::Commit { commit_index, .. } => {
                 if display_row.muted() {
-                    used_muted += 1;
+                    count_muted += 1;
                 }
                 let commit = &graph.commits[*commit_index];
                 if !commit.refs.is_empty() {
@@ -627,9 +617,8 @@ pub(super) fn render_ready(
         row_texts.push(plain);
         list = list.child(row_div);
     }
-    count_stash = used_stash;
-    count_uncommitted = used_uncommitted;
-    count_muted = used_muted;
+    // `count_stash`, `count_uncommitted` and `count_muted` are filled by the
+    // row loop above and reported below.
 
     let canvas = canvas(
         move |bounds, _, _| bounds,
