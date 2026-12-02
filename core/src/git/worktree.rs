@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::os::unix::ffi::OsStringExt;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
 use crate::types::{AppError,ChangeStatus,ErrorCode,ObjectFormat,Warning};
@@ -190,6 +190,92 @@ pub(crate) fn read_head_commit(r:&Runner,g:&GitExec,repo:&Repo,b:&Budget)->Resul
         1 if output.stdout.is_empty()&&output.stderr.is_empty()=>Err(super::process::error(ErrorCode::InvalidRequest,"HEAD 尚无提交")),
         _=>Err(super::history::failed(&output)),
     }
+}
+
+const STATUS_CAP:usize=16*1024*1024;
+const STATUS_SECONDS:u64=10;
+const INDEX_RECORD_CAP:usize=1024*1024;
+const FILE_HASH_CAP:u64=64*1024*1024;
+
+/// Exact porcelain status bytes for the tracked and untracked worktree state.
+/// This is a bounded identity, not an atomic lock: an external writer can still
+/// change the worktree after the check.
+pub(crate) fn read_status_bytes(r:&Runner,g:&GitExec,repo:&Repo,guard:&WorktreeGuard,untracked:bool,b:&Budget)->Result<Vec<u8>,AppError> {
+    let mode=if untracked {"--untracked-files=all"}else{"--untracked-files=no"};
+    let tail=vec![OsString::from("status"),OsString::from("--porcelain=v1"),OsString::from("-z"),OsString::from(mode),OsString::from("--ignore-submodules=dirty")];
+    let output=super::strict_run(r,g,repo,&guard.guarded(&tail),&[],STATUS_CAP,STATUS_SECONDS,b)?;
+    if output.status!=0 {return Err(super::history::failed(&output));}
+    if !output.stderr.is_empty() {return Err(super::history::failed(&output));}
+    super::graph::count_status_records(&output.stdout)?;
+    Ok(output.stdout)
+}
+
+/// The exact index record for one path. An empty result means no index entry.
+pub(crate) fn read_index_record(r:&Runner,g:&GitExec,repo:&Repo,path:&[u8],b:&Budget)->Result<Vec<u8>,AppError> {
+    crate::git::validate_tree_path(path)?;
+    let args=vec![OsString::from("ls-files"),OsString::from("--stage"),OsString::from("-z"),OsString::from("--"),OsString::from_vec(path.to_vec())];
+    let output=super::strict_run(r,g,repo,&args,&[],INDEX_RECORD_CAP,STATUS_SECONDS,b)?;
+    if output.status!=0||!output.stderr.is_empty() {return Err(super::history::failed(&output));}
+    Ok(output.stdout)
+}
+
+/// The complete staged index, byte-for-byte. Any staged edit, mode or conflict
+/// changes this value, so a snapshot captured before consent cannot silently
+/// describe a different index at execution.
+pub(crate) fn read_index_bytes(r:&Runner,g:&GitExec,repo:&Repo,b:&Budget)->Result<Vec<u8>,AppError> {
+    let args=vec![OsString::from("ls-files"),OsString::from("--stage"),OsString::from("-z")];
+    let output=super::strict_run(r,g,repo,&args,&[],STATUS_CAP,STATUS_SECONDS,b)?;
+    if output.status!=0||!output.stderr.is_empty() {return Err(super::history::failed(&output));}
+    Ok(output.stdout)
+}
+
+/// One worktree path's identity. Content is hashed up to a bounded size; a
+/// larger file or a missing/unusual state fails instead of guessing.
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub(crate) enum WorktreeFileState {
+    Missing,
+    File { len:u64, mode:u32, modified:(i64, u32), digest:u64 },
+    Symlink { target_len:u64, modified:(i64, u32), digest:u64 },
+}
+
+fn modified(metadata:&std::fs::Metadata)->Result<(i64,u32),AppError> {
+    let modified=metadata.modified().map_err(|_|super::process::error(ErrorCode::RepositoryChanged,"无法读取工作区文件的修改时间"))?;
+    let elapsed=modified.duration_since(std::time::UNIX_EPOCH).map_err(|_|super::process::error(ErrorCode::RepositoryChanged,"工作区文件的时间戳早于可验证范围"))?;
+    Ok((elapsed.as_secs() as i64,elapsed.subsec_nanos()))
+}
+
+fn fnv1a(bytes:&[u8],seed:u64)->u64 {
+    let mut hash=seed;
+    for byte in bytes {hash^=u64::from(*byte);hash=hash.wrapping_mul(0x100000001b3);}
+    hash
+}
+
+pub(crate) fn read_worktree_file_state(root:&Path,path:&[u8])->Result<WorktreeFileState,AppError> {
+    let full=super::validate_worktree_path(root,path)?;
+    let metadata=match std::fs::symlink_metadata(&full) {
+        Ok(metadata)=>metadata,
+        Err(e) if e.kind()==std::io::ErrorKind::NotFound=>return Ok(WorktreeFileState::Missing),
+        Err(e)=>return Err(super::process::error(ErrorCode::GitFailed,&format!("无法检查工作区文件：{e}"))),
+    };
+    let modified=modified(&metadata)?;
+    if metadata.file_type().is_symlink() {
+        let target=std::fs::read_link(&full).map_err(|e|super::process::error(ErrorCode::GitFailed,&format!("无法读取符号链接：{e}")))?.into_os_string().into_vec();
+        return Ok(WorktreeFileState::Symlink {target_len:target.len() as u64,modified,digest:fnv1a(&target,0xcbf29ce484222325)});
+    }
+    if !metadata.file_type().is_file() {
+        return Err(super::process::error(ErrorCode::InvalidFile,"工作区路径不是普通文件或符号链接"));
+    }
+    if metadata.len()>FILE_HASH_CAP {
+        return Err(super::process::error(ErrorCode::OutputLimit,"工作区文件超过 64 MiB，无法在写操作前验证"));
+    }
+    use std::io::Read;
+    let mut file=std::fs::OpenOptions::new().read(true).custom_flags(crate::sys::O_NOFOLLOW).open(&full)
+        .map_err(|e|super::process::error(ErrorCode::GitFailed,&format!("无法读取工作区文件：{e}")))?;
+    let mut bytes=Vec::with_capacity(metadata.len() as usize);
+    file.read_to_end(&mut bytes).map_err(|e|super::process::error(ErrorCode::GitFailed,&format!("无法读取工作区文件：{e}")))?;
+    // Include the length in the digest so a truncation cannot alias a shorter file.
+    let digest=fnv1a(&bytes,0xcbf29ce484222325 ^ metadata.len());
+    Ok(WorktreeFileState::File {len:metadata.len(),mode:metadata.permissions().mode(),modified,digest})
 }
 
 #[cfg(test)]

@@ -35,7 +35,7 @@ fn tagger_date(bytes: &[u8]) -> Result<i64, AppError> {
 /// prefix, so a record is usable only when its raw refname matches every byte
 /// selected by the session; a prefix child is never a substitute.
 #[derive(Debug)]
-struct TagRecord { object: String, tagger: Vec<u8>, email: Vec<u8>, date: i64 }
+struct TagRecord { object: String, annotated: bool, tagger: Vec<u8>, email: Vec<u8>, date: i64 }
 
 fn select_record(bytes: &[u8], tag: &ResolvedRef, format: ObjectFormat) -> Result<TagRecord, AppError> {
     let mut selected = None;
@@ -50,13 +50,20 @@ fn select_record(bytes: &[u8], tag: &ResolvedRef, format: ObjectFormat) -> Resul
     if fields.len() != 8 { return Err(malformed("Invalid tag record framing")); }
     let object = oid(fields[2], format)?;
     match fields[1] {
-        b"commit" => return Err(error(ErrorCode::InvalidRef, "轻量标签没有详情")),
+        // A lightweight tag stores the commit directly; it has no tagger or
+        // message, but it is still a selectable tag with a target commit.
+        b"commit" => {
+            if object != tag.oid || tag.object_oid != tag.oid {
+                return Err(error(ErrorCode::RepositoryChanged, "标签已在快照后移动"));
+            }
+            return Ok(TagRecord { object, annotated: false, tagger: Vec::new(), email: Vec::new(), date: 0 });
+        }
         b"tag" => {}
         _ => return Err(error(ErrorCode::InvalidRef, "标签不指向提交")),
     }
     if fields[3].is_empty() || fields[4] != b"commit" { return Err(error(ErrorCode::InvalidRef, "标签不指向提交")); }
     if oid(fields[3], format)? != tag.oid { return Err(error(ErrorCode::RepositoryChanged, "标签已在快照后移动")); }
-    Ok(TagRecord { object, tagger: fields[5].to_vec(), email: fields[6].to_vec(), date: tagger_date(fields[7])? })
+    Ok(TagRecord { object, annotated: true, tagger: fields[5].to_vec(), email: fields[6].to_vec(), date: tagger_date(fields[7])? })
 }
 
 fn raw_message(object: &[u8]) -> Result<&[u8], AppError> {
@@ -128,17 +135,22 @@ pub(crate) fn read_tag_details_with_sig(r: &Runner, g: &GitExec, repo: &Repo, ta
     ], &[], DETAILS_CAP, DETAILS_SECONDS, b)?;
     if list.status != 0 || !list.stderr.is_empty() { return Err(strict_failed(&list)); }
     let record = select_record(&list.stdout, tag, repo.format)?;
-    // Bind the read to the exact object selected above. Reading by refname
-    // again could follow a tag move to a different object between the calls.
-    let object = strict_run(r, g, repo, &[
-        OsString::from("cat-file"),
-        OsString::from("tag"),
-        OsString::from(record.object.clone()),
-    ], &[], DETAILS_CAP, DETAILS_SECONDS, b)?;
-    if object.status != 0 || !object.stderr.is_empty() { return Err(strict_failed(&object)); }
-    let (content, signature) = parse_message(&object.stdout)?;
-    let mut message = String::from_utf8_lossy(&content).into_owned();
     let mut warnings = Vec::new();
+    let (message, signature) = if record.annotated {
+        // Bind the read to the exact object selected above. Reading by refname
+        // again could follow a tag move to a different object between the calls.
+        let object = strict_run(r, g, repo, &[
+            OsString::from("cat-file"),
+            OsString::from("tag"),
+            OsString::from(record.object.clone()),
+        ], &[], DETAILS_CAP, DETAILS_SECONDS, b)?;
+        if object.status != 0 || !object.stderr.is_empty() { return Err(strict_failed(&object)); }
+        parse_message(&object.stdout)?
+    } else {
+        // A lightweight tag has no stored message or signature.
+        (Vec::new(), None)
+    };
+    let mut message = String::from_utf8_lossy(&message).into_owned();
     if message.len() > MESSAGE_CAP {
         let mut end = MESSAGE_CAP;
         while !message.is_char_boundary(end) { end -= 1; }

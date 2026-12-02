@@ -560,11 +560,13 @@ fn reset_file_literal_pathspec() {
     assert_eq!(read(&t, b"a.txt"), b"dirty\n");
     assert_eq!(read(&t, b"*.txt"), b"committed\n");
     assert_eq!(plain.status, ChangeFileStatus::M);
-    let checkouts = recorded_argvs(&log).into_iter().filter(|argv| has_arg(argv, "checkout")).collect::<Vec<_>>();
-    assert_eq!(checkouts.len(), 2, "reset_file must run one checkout per action: {checkouts:?}");
+    let checkouts = recorded_argvs(&log).into_iter().filter(|argv| has_arg(argv, "restore")).collect::<Vec<_>>();
+    assert_eq!(checkouts.len(), 2, "reset_file must run one restore per action: {checkouts:?}");
     for argv in &checkouts {
         assert_eq!(argv[0].to_str(), Some("--no-pager"), "{argv:?}");
         assert_eq!(argv[1].to_str(), Some("--literal-pathspecs"), "reset_file must keep literal pathspecs: {argv:?}");
+        assert!(has_arg(argv, "--worktree"), "reset_file must be worktree-only: {argv:?}");
+        assert!(!has_arg(argv, "--index") && !has_arg(argv, "--staged"), "reset_file must never restore the index: {argv:?}");
         assert!(has_arg(argv, "--"), "reset_file must separate the pathspec: {argv:?}");
     }
 }

@@ -11,7 +11,7 @@ pub(crate) use graph::{GraphWork,GraphCandidate,GraphFlags,PendingSelection,Sele
 pub(crate) use graph::{ChangeLease,ChangeWork,ChangeCandidate,CandidateFile,BoundChange,BoundFile};
 #[allow(unused_imports)] // consumed by SP2 task 5 stash bindings
 pub(crate) use graph::StashEntry;
-pub(crate) use actions::ActionSlot;
+pub(crate) use actions::{ActionSlot, preview_file_reset};
 
 #[derive(Clone)]
 pub struct OpenOwner {epoch:u64,generation:u64,pub(crate) ticket:StoreTicket}

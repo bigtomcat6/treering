@@ -6,32 +6,44 @@
 //! the trusted result. No failure path retries a write automatically.
 
 use treering_core::types::{
-    Action, ActionTarget, ActionResult, ActionStatus, Confirmation, ErrorCode, GraphResult, HeadKind, HeadState,
-    ResetMode, TagType,
+    Action, ActionTarget, ActionResult, ActionStatus, Confirmation, ErrorCode, GraphResult,
+    HeadKind, HeadState, ResetMode, SignatureInfo, TagDetailsRequest,
+    TagType, UncommittedResetMode,
 };
 use treering_core::git::NativeRef;
 use gpui::{
-    AnyElement, AnyView, App, Context, Entity, FocusHandle, IntoElement, MouseButton,
-    MouseDownEvent, Render, SharedString, Stateful, Subscription, Window, div, prelude::*, px, rgb,
-    rgba,
+    AnyElement, AnyView, App, ClipboardItem, Context, Entity, FocusHandle, IntoElement,
+    MouseButton, MouseDownEvent, Render, SharedString, Stateful, Subscription, Window, div,
+    prelude::*, px, rgb, rgba,
 };
 
-use crate::app_state::{ActionIntent, AppEvent, AppState, ContextTarget, StatusTone};
+use crate::app_state::{
+    ActionIntent, AppEvent, AppState, ContextTarget, GraphSelectionRequest, StatusTone,
+};
 use crate::jobs::{JobError, JobSlot, Jobs};
 
 use super::copy::{self, LocalActionKind};
 use super::engine::{ActionEngine, LocalAction, LocalTarget, PreparedAction, RunOutcome};
-use super::menu::{self, MenuItem};
+use super::menu::{self, MenuCommand, MenuItem};
 use super::text_field::TextField;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Phase {
+pub(crate) enum Phase {
     Idle,
     Running,
     Cancelling,
     ConfirmForce,
     Result,
     Error,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(test)]
+pub(crate) enum DialogField {
+    Name,
+    NewName,
+    BranchName,
+    Message,
 }
 
 #[derive(Clone)]
@@ -71,6 +83,15 @@ enum DialogKind {
     ResetBranch { oid: String },
     AddTag { target_oid: String },
     DeleteTag { raw_ref: Vec<u8>, name: String },
+    DropCommit { oid: String },
+    StashPush,
+    StashApply { stash_id: String, selector: String },
+    StashPop { stash_id: String, selector: String },
+    StashDrop { stash_id: String, selector: String },
+    StashBranch { stash_id: String, selector: String },
+    ResetUncommitted,
+    CleanUntracked,
+    ResetFile { display_path: String, short_hash: String },
 }
 
 impl DialogKind {
@@ -89,6 +110,15 @@ impl DialogKind {
             Self::ResetBranch { .. } => LocalActionKind::ResetBranch,
             Self::AddTag { .. } => LocalActionKind::AddTag,
             Self::DeleteTag { .. } => LocalActionKind::DeleteTag,
+            Self::DropCommit { .. } => LocalActionKind::DropCommit,
+            Self::StashPush => LocalActionKind::StashPush,
+            Self::StashApply { .. } => LocalActionKind::StashApply,
+            Self::StashPop { .. } => LocalActionKind::StashPop,
+            Self::StashDrop { .. } => LocalActionKind::StashDrop,
+            Self::StashBranch { .. } => LocalActionKind::StashBranch,
+            Self::ResetUncommitted => LocalActionKind::ResetUncommitted,
+            Self::CleanUntracked => LocalActionKind::CleanUntracked,
+            Self::ResetFile { .. } => LocalActionKind::ResetFileToRevision,
         }
     }
 }
@@ -113,6 +143,10 @@ struct DialogState {
     record_origin: bool,
     annotated: bool,
     reset_mode: ResetMode,
+    uncommitted_mode: UncommittedResetMode,
+    include_untracked: bool,
+    include_directories: bool,
+    reinstate_index: bool,
     parent_index: Option<u8>,
     trust_ack: bool,
     error: Option<String>,
@@ -127,6 +161,7 @@ impl DialogState {
     ) -> Option<Self> {
         let graph = prepared.graph.clone();
         let target = prepared.target.clone();
+        let reset_preview = prepared.reset_file.clone();
         let mut dialog = Self {
             prepared,
             title,
@@ -148,6 +183,10 @@ impl DialogState {
             record_origin: false,
             annotated: true,
             reset_mode: ResetMode::Mixed,
+            uncommitted_mode: UncommittedResetMode::Mixed,
+            include_untracked: false,
+            include_directories: false,
+            reinstate_index: true,
             parent_index: None,
             trust_ack: false,
             error: None,
@@ -280,6 +319,75 @@ impl DialogState {
                     name: ref_name(&graph, raw_ref),
                 };
             }
+            LocalAction::DropCommit { oid } => {
+                dialog.kind = DialogKind::DropCommit { oid: oid.clone() };
+            }
+            LocalAction::StashPush {
+                message,
+                include_untracked,
+            } => {
+                dialog.kind = DialogKind::StashPush;
+                dialog.message = Some(new_field(message.clone(), "stash 消息", cx));
+                dialog.include_untracked = *include_untracked;
+            }
+            LocalAction::StashApply {
+                stash_id,
+                reinstate_index,
+            } => {
+                dialog.kind = DialogKind::StashApply {
+                    stash_id: stash_id.clone(),
+                    selector: stash_selector(&graph, stash_id),
+                };
+                dialog.reinstate_index = *reinstate_index;
+            }
+            LocalAction::StashPop {
+                stash_id,
+                reinstate_index,
+            } => {
+                dialog.kind = DialogKind::StashPop {
+                    stash_id: stash_id.clone(),
+                    selector: stash_selector(&graph, stash_id),
+                };
+                dialog.reinstate_index = *reinstate_index;
+            }
+            LocalAction::StashDrop { stash_id } => {
+                dialog.kind = DialogKind::StashDrop {
+                    stash_id: stash_id.clone(),
+                    selector: stash_selector(&graph, stash_id),
+                };
+            }
+            LocalAction::StashBranch {
+                stash_id,
+                branch_name,
+            } => {
+                dialog.kind = DialogKind::StashBranch {
+                    stash_id: stash_id.clone(),
+                    selector: stash_selector(&graph, stash_id),
+                };
+                dialog.name = Some(new_field(branch_name.clone(), "分支名称", cx));
+            }
+            LocalAction::ResetUncommitted { mode } => {
+                dialog.kind = DialogKind::ResetUncommitted;
+                dialog.uncommitted_mode = *mode;
+            }
+            LocalAction::CleanUntracked { directories } => {
+                dialog.kind = DialogKind::CleanUntracked;
+                dialog.include_directories = *directories;
+            }
+            LocalAction::ResetFileToRevision {
+                details_id,
+                file_id,
+            } => {
+                let preview = reset_preview.as_ref()
+                    .filter(|preview| preview.details_id == *details_id && preview.file_id == *file_id);
+                let Some(preview) = preview else {
+                    return None;
+                };
+                dialog.kind = DialogKind::ResetFile {
+                    display_path: treering_core::git::display_bytes(&preview.path).0,
+                    short_hash: short_hash(&preview.commit_oid),
+                };
+            }
         }
         Some(dialog)
     }
@@ -339,6 +447,20 @@ fn parents_of(graph: &GraphResult, oid: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+fn stash_selector(graph: &GraphResult, stash_id: &str) -> String {
+    graph
+        .commits
+        .iter()
+        .find_map(|commit| {
+            commit
+                .stash
+                .as_ref()
+                .filter(|entry| entry.stash_id == stash_id)
+                .map(|entry| entry.selector.clone())
+        })
+        .unwrap_or_default()
+}
+
 fn target_label(graph: &GraphResult, target: &LocalTarget) -> String {
     match target {
         LocalTarget::Ref(raw) => ref_name(graph, raw),
@@ -357,18 +479,35 @@ fn raw_name(kind: treering_core::types::RefType, name: &str) -> Vec<u8> {
     raw
 }
 
-pub(super) struct ActionsController {
+#[derive(Clone)]
+struct TagDetailsState {
+    tag_name: String,
+    tag_oid: String,
+    commit_oid: String,
+    annotated: bool,
+    tagger: Option<(String, String, i64)>,
+    message: String,
+    signed: bool,
+    signature: Option<SignatureInfo>,
+    signature_unavailable: Option<String>,
+    warnings: Vec<treering_core::types::Warning>,
+}
+
+pub(crate) struct ActionsController {
     state: Entity<AppState>,
     engine: std::sync::Arc<ActionEngine>,
     jobs: Jobs,
     slot: JobSlot,
     preview_slot: JobSlot,
+    details_slot: JobSlot,
     preview_pending: Option<(u64, u64)>,
+    details_pending: Option<(u64, u64)>,
     _state_subscription: Subscription,
     _state_observer: Subscription,
     _intent_subscription: Subscription,
     menu: Option<MenuState>,
     dialog: Option<DialogState>,
+    tag_details: Option<TagDetailsState>,
     phase: Phase,
     result: Option<ActionResult>,
     error: Option<String>,
@@ -398,7 +537,7 @@ impl ActionsController {
     }
 
     #[cfg(test)]
-    pub(super) fn new_with_engine(
+    pub(crate) fn new_with_engine(
         state: Entity<AppState>,
         engine: std::sync::Arc<ActionEngine>,
         cx: &mut Context<Self>,
@@ -435,12 +574,15 @@ impl ActionsController {
             jobs,
             slot: JobSlot::default(),
             preview_slot: JobSlot::default(),
+            details_slot: JobSlot::default(),
             preview_pending: None,
+            details_pending: None,
             _state_subscription,
             _state_observer,
             _intent_subscription,
             menu: None,
             dialog: None,
+            tag_details: None,
             phase: Phase::Idle,
             result: None,
             error: None,
@@ -456,10 +598,10 @@ impl ActionsController {
     }
 
     fn on_context(&mut self, target: ContextTarget, cx: &mut Context<Self>) {
-        self.prepare_target(target, None, cx);
+        self.prepare_target(target, None, None, cx);
     }
 
-    fn prepare_target(&mut self, target: ContextTarget, intent: Option<ActionIntent>, cx: &mut Context<Self>) {
+    fn prepare_target(&mut self, target: ContextTarget, intent: Option<ActionIntent>, reset_file: Option<(String, String)>, cx: &mut Context<Self>) {
         if matches!(
             self.phase,
             Phase::Running | Phase::Cancelling | Phase::ConfirmForce
@@ -501,7 +643,9 @@ impl ActionsController {
         self.modal_focus_pending = false;
         self.focus_restore_pending = true;
         self.preview_pending = Some(target_key(&target));
+        let reset_key = reset_file.clone();
         self.preview_slot.start(&self.jobs, cx, move |cancel| {
+            let reset_pair = reset_key.as_ref().map(|(details, file)| (details.as_str(), file.as_str()));
             match (session, repo, core_graph) {
                 (Some(session), Some(repo), Some(core_graph)) => engine.prepare_retained(
                     &session,
@@ -511,9 +655,10 @@ impl ActionsController {
                     display_path,
                     &target,
                     displayed,
+                    reset_pair,
                     cancel,
                 ),
-                _ => engine.prepare(&path, &options, &target, displayed, cancel),
+                _ => engine.prepare(&path, &options, &target, displayed, reset_pair, cancel),
             }
         }, move |this, result, cx| {
             let Some(key) = this.preview_pending.take() else { return; };
@@ -541,7 +686,10 @@ impl ActionsController {
 
     fn install_menu(&mut self, prepared: std::sync::Arc<PreparedAction>, cx: &mut Context<Self>) {
         let target = prepared.target.clone();
-        let items = menu::build(&prepared.graph, &target);
+        let (request, stale) = self.state.read_with(cx, |state, _| {
+            (state.graph_request().clone(), state.graph_stale())
+        });
+        let items = menu::build(&prepared.graph, &target, &request, stale);
         if items.is_empty() {
             return;
         }
@@ -564,6 +712,11 @@ impl ActionsController {
             self.preview_pending = None;
             self.preview_slot.invalidate();
         }
+        if self.details_pending.is_some_and(|pending| pending != key) {
+            self.details_pending = None;
+            self.details_slot.invalidate();
+            self.tag_details = None;
+        }
         let target = self.menu.as_ref().map(|s| &s.prepared.target)
             .or_else(|| self.dialog.as_ref().map(|s| &s.prepared.target))
             .or_else(|| self.confirm.as_ref().map(|s| &s.prepared.target));
@@ -585,6 +738,12 @@ impl ActionsController {
     }
 
     fn on_action_intent(&mut self, intent: ActionIntent, cx: &mut Context<Self>) {
+        let reset_file = match &intent.action {
+            Action::ResetFileToRevision { details_id, file_id } => {
+                Some((details_id.clone(), file_id.clone()))
+            }
+            _ => None,
+        };
         let target = self.state.read_with(cx, |state, _| {
             if !state.action_target_is_current(&intent) || state.session().is_none() || state.repo_session().is_none() { return None; }
             let raw_ref = match action_ref_id(&intent.action) {
@@ -596,7 +755,7 @@ impl ActionsController {
                 target: intent.target.clone(), raw_ref, position: Default::default() })
         });
         if let Some(target) = target {
-            self.prepare_target(target, Some(intent), cx);
+            self.prepare_target(target, Some(intent), reset_file, cx);
         } else {
             self.preview_error(copy::STALE.to_string(), cx);
         }
@@ -607,13 +766,38 @@ impl ActionsController {
             Ok(local) => local,
             Err(error) => { self.preview_error(error.message, cx); return; }
         };
-        let item = menu::build(&prepared.graph, &prepared.target).into_iter()
-            .find(|item| std::mem::discriminant(&item.action) == std::mem::discriminant(&local));
-        let Some(item) = item else { self.preview_error(copy::STALE.to_string(), cx); return; };
+        let (request, stale) = self.state.read_with(cx, |state, _| {
+            (state.graph_request().clone(), state.graph_stale())
+        });
+        let reset_file_intent = matches!(local, LocalAction::ResetFileToRevision { .. });
+        let item = if reset_file_intent {
+            // A reset-file request is issued by the details panel, not by a
+            // row context menu; its binding lives in the prepared authority.
+            MenuItem {
+                label: "恢复文件",
+                command: MenuCommand::Write(LocalAction::ResetFileToRevision {
+                    details_id: String::new(),
+                    file_id: String::new(),
+                }),
+                disabled_reason: None,
+            }
+        } else {
+            let item = menu::build(&prepared.graph, &prepared.target, &request, stale).into_iter()
+                .find(|item| match &item.command {
+                    MenuCommand::Write(action) => std::mem::discriminant(action) == std::mem::discriminant(&local),
+                    _ => false,
+                });
+            let Some(item) = item else { self.preview_error(copy::STALE.to_string(), cx); return; };
+            item
+        };
         if let Some(reason) = item.disabled_reason { self.preview_error(reason, cx); return; }
         // All currently supported writes require an explicit trust acknowledgement.
         // A false needs_dialog can never suppress that existing confirmation.
         self.dialog = DialogState::for_action(&local, item.label, prepared, cx);
+        if self.dialog.is_none() {
+            self.preview_error(copy::STALE.to_string(), cx);
+            return;
+        }
         if let Some(dialog) = &mut self.dialog {
             dialog.intent_description = Some(if intent.needs_dialog { intent.description } else {
                 format!("{} — confirmation required", intent.description)
@@ -632,6 +816,7 @@ impl ActionsController {
         if self.menu.is_none()
             && self.dialog.is_none()
             && self.confirm.is_none()
+            && self.tag_details.is_none()
             && !matches!(
                 self.phase,
                 Phase::Running | Phase::Cancelling
@@ -673,22 +858,155 @@ impl ActionsController {
             return;
         }
         let _ = target;
-        self.dialog =
-            DialogState::for_action(&item.action, item.label, menu.prepared, cx);
-        self.modal_focus_pending = true;
-        if self.dialog.is_none() {
-            self.error = Some("该操作尚未在当前阶段提供。".to_string());
-            self.restore_focus(window);
+        match item.command {
+            MenuCommand::Write(action) => {
+                self.dialog = DialogState::for_action(&action, item.label, menu.prepared, cx);
+                self.modal_focus_pending = true;
+                if self.dialog.is_none() {
+                    self.error = Some(copy::STALE.to_string());
+                    self.restore_focus(window);
+                }
+                self.phase = Phase::Idle;
+                self.result = None;
+                self.cancel_note = None;
+            }
+            MenuCommand::Copy(kind) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(kind.text().to_string()));
+                self.phase = Phase::Idle;
+                self.restore_focus(window);
+            }
+            MenuCommand::TagDetails => {
+                self.open_tag_details(menu.prepared, cx);
+            }
+            MenuCommand::BranchFilter { raw_ref, select } => {
+                self.apply_branch_filter(raw_ref, select, cx);
+                self.phase = Phase::Idle;
+                self.restore_focus(window);
+            }
         }
-        self.phase = Phase::Idle;
-        self.result = None;
-        self.cancel_note = None;
         cx.notify();
     }
 
     fn close_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.menu = None;
         self.restore_focus(window);
+        cx.notify();
+    }
+
+    fn apply_branch_filter(&mut self, raw_ref: Vec<u8>, select: bool, cx: &mut Context<Self>) {
+        if !select {
+            let mut request = self.state.read_with(cx, |state, _| state.graph_request().clone());
+            request.selection = GraphSelectionRequest::All;
+            self.state.update(cx, |state, cx| state.set_graph_request(request, cx));
+            return;
+        }
+        // The ref id must come from the retained core page, never from a
+        // display label. A ref absent from this page cannot be selected.
+        let request = self.state.read_with(cx, |state, _| {
+            let core = state.core_graph()?;
+            let reference = core.refs.iter()
+                .zip(state.native_refs())
+                .find(|(_, native)| native.raw_name == raw_ref)?
+                .0;
+            let mut request = state.graph_request().clone();
+            request.selection = GraphSelectionRequest::Branches {
+                ref_ids: vec![reference.ref_id.clone()],
+                names: Vec::new(),
+                globs: Vec::new(),
+            };
+            Some(request)
+        });
+        match request {
+            Some(request) => {
+                self.state.update(cx, |state, cx| state.set_graph_request(request, cx));
+            }
+            None => {
+                self.state.update(cx, |state, cx| {
+                    state.post_status(copy::STALE, StatusTone::Error, cx);
+                });
+            }
+        }
+    }
+
+    fn open_tag_details(
+        &mut self,
+        prepared: std::sync::Arc<PreparedAction>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ref_id) = prepared.target_ref_id.clone() else {
+            self.preview_error(copy::STALE.to_string(), cx);
+            return;
+        };
+        let reference = prepared.graph.refs.iter()
+            .find(|reference| {
+                reference.r#type == treering_core::types::RefType::Tag
+                    && reference.ref_id == ref_id
+            });
+        let Some(reference) = reference else {
+            self.preview_error(copy::STALE.to_string(), cx);
+            return;
+        };
+        let annotated = reference.annotated;
+        self.details_pending = Some(target_key(&prepared.target));
+        let request_id = format!("tag_details_{}", self.next_request);
+        self.next_request = self.next_request.wrapping_add(1);
+        let request = TagDetailsRequest {
+            request_id,
+            repo_id: prepared.repo_id.clone(),
+            query_id: prepared.query_id.clone(),
+            ref_id,
+        };
+        let service = prepared.service.clone();
+        self.details_slot.start(&self.jobs, cx, move |_| {
+            service.get_tag_details(request)
+        }, move |this, result, cx| {
+            let Some(key) = this.details_pending.take() else { return; };
+            if this.state.read_with(cx, |state, _| (state.repo_epoch(), state.graph_revision())) != key {
+                return;
+            }
+            match result {
+                Ok(Ok(details)) => {
+                    this.tag_details = Some(TagDetailsState {
+                        tag_name: details.name,
+                        tag_oid: details.tag_oid,
+                        commit_oid: details.commit_oid,
+                        annotated,
+                        tagger: if details.tagger.is_empty() {
+                            None
+                        } else {
+                            Some((details.tagger, details.tagger_email, details.tagger_date))
+                        },
+                        message: details.message,
+                        signed: details.signed,
+                        signature: details.signature,
+                        signature_unavailable: details.warnings.iter()
+                            .find(|warning| warning.code == "signatureUnavailable")
+                            .map(|warning| warning.message.clone()),
+                        warnings: details.warnings,
+                    });
+                    this.phase = Phase::Idle;
+                    this.modal_focus_pending = true;
+                    this.focus_restore_pending = false;
+                }
+                Ok(Err(error)) => {
+                    this.error = Some(error.message);
+                    this.phase = Phase::Error;
+                    this.focus_restore_pending = true;
+                }
+                Err(JobError::Spawn(error)) => {
+                    this.error = Some(error);
+                    this.phase = Phase::Error;
+                    this.focus_restore_pending = true;
+                }
+                Err(JobError::Disconnected) => {
+                    this.error = Some(copy::UNCERTAIN.to_string());
+                    this.phase = Phase::Error;
+                    this.focus_restore_pending = true;
+                }
+                Err(JobError::Shutdown) => {}
+            }
+            cx.notify();
+        });
         cx.notify();
     }
 
@@ -715,6 +1033,15 @@ impl ActionsController {
         }
         if !self.prepared_is_current(&prepared, cx) {
             self.error = Some(copy::STALE.to_string());
+            cx.notify();
+            return Err(());
+        }
+        // `graph_stale()` means a repository change has not been re-read yet.
+        // Writes stay refused until the refreshed graph is published; T6's
+        // `finish_action(repo_epoch, refresh_needed, cx)` will own the single
+        // completion path once integrated.
+        if self.state.read_with(cx, |state, _| state.graph_stale()) {
+            self.error = Some(copy::GRAPH_STALE.to_string());
             cx.notify();
             return Err(());
         }
@@ -924,6 +1251,10 @@ impl ActionsController {
             self.set_dialog_error(copy::STALE, cx);
             return;
         }
+        if self.state.read_with(cx, |state, _| state.graph_stale()) {
+            self.set_dialog_error(copy::GRAPH_STALE, cx);
+            return;
+        }
         let errors = validate_dialog(&dialog, &dialog.prepared.graph, cx);
         if !errors.is_empty() {
             self.set_dialog_error(&errors.join(" "), cx);
@@ -947,27 +1278,27 @@ impl ActionsController {
     }
 
     #[cfg(test)]
-    pub(super) fn phase(&self) -> Phase {
+    pub(crate) fn phase(&self) -> Phase {
         self.phase
     }
 
     #[cfg(test)]
-    pub(super) fn result(&self) -> Option<&ActionResult> {
+    pub(crate) fn result(&self) -> Option<&ActionResult> {
         self.result.as_ref()
     }
 
     #[cfg(test)]
-    pub(super) fn error(&self) -> Option<&str> {
+    pub(crate) fn error(&self) -> Option<&str> {
         self.error.as_deref()
     }
 
     #[cfg(test)]
-    pub(super) fn confirm_branch(&self) -> Option<&str> {
+    pub(crate) fn confirm_branch(&self) -> Option<&str> {
         self.confirm.as_ref().map(|confirm| confirm.branch.as_str())
     }
 
     #[cfg(test)]
-    pub(super) fn start_for_test(
+    pub(crate) fn start_for_test(
         &mut self,
         target: ContextTarget,
         intent: LocalAction,
@@ -986,7 +1317,7 @@ impl ActionsController {
     }
 
     #[cfg(test)]
-    pub(super) fn prepared_for_test(
+    pub(crate) fn prepared_for_test(
         &self,
         target: ContextTarget,
         cx: &App,
@@ -1006,6 +1337,7 @@ impl ActionsController {
                 s.requested_path().display().to_string(),
                 target,
                 displayed_ref(s, target),
+                None,
                 Default::default(),
             ),
             _ => self.engine.prepare(
@@ -1013,13 +1345,41 @@ impl ActionsController {
                 &s.graph_query().options,
                 target,
                 displayed_ref(s, target),
+                None,
                 Default::default(),
             ),
         }
     }
 
     #[cfg(test)]
-    pub(super) fn start_prepared_for_test(
+    fn prepare_for_test_with_reset(&self, target: &ContextTarget, reset: Option<(String, String)>, cx: &App) -> Result<std::sync::Arc<PreparedAction>, treering_core::types::AppError> {
+        let s = self.state.read(cx);
+        let reset_pair = reset.as_ref().map(|(details, file)| (details.as_str(), file.as_str()));
+        match (s.session(), s.repo_session().cloned(), s.core_graph()) {
+            (Some(session), Some(repo), Some(core_graph)) => self.engine.prepare_retained(
+                &session,
+                &repo,
+                core_graph,
+                s.requested_path().to_path_buf(),
+                s.requested_path().display().to_string(),
+                target,
+                displayed_ref(s, target),
+                reset_pair,
+                Default::default(),
+            ),
+            _ => self.engine.prepare(
+                s.requested_path(),
+                &s.graph_query().options,
+                target,
+                displayed_ref(s, target),
+                reset_pair,
+                Default::default(),
+            ),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn start_prepared_for_test(
         &mut self,
         prepared: std::sync::Arc<PreparedAction>,
         intent: LocalAction,
@@ -1029,30 +1389,45 @@ impl ActionsController {
     }
 
     #[cfg(test)]
-    pub(super) fn cancel_for_test(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn cancel_for_test(&mut self, cx: &mut Context<Self>) {
         self.cancel(None, cx);
     }
 
     #[cfg(test)]
-    pub(super) fn focus_handle_for_test(&self) -> FocusHandle {
+    pub(crate) fn focus_handle_for_test(&self) -> FocusHandle {
         self.focus_handle.clone()
     }
 
     #[cfg(test)]
-    pub(super) fn open_menu_for_test(&mut self, target: ContextTarget, cx: &mut Context<Self>) {
+    pub(crate) fn open_menu_for_test(&mut self, target: ContextTarget, cx: &mut Context<Self>) {
         match self.prepare_for_test(&target, cx) {
             Ok(prepared) => self.install_menu(prepared, cx),
             Err(error) => self.preview_error(error.message, cx),
         }
     }
 
+    /// Open the menu for a stash or uncommitted row with a graph page that was
+    /// prepared with those rows enabled.
     #[cfg(test)]
-    pub(super) fn dialog_open(&self) -> bool {
+    pub(crate) fn open_menu_for_test_with_reset(
+        &mut self,
+        target: ContextTarget,
+        reset: Option<(String, String)>,
+        cx: &mut Context<Self>,
+    ) {
+        match self.prepare_for_test_with_reset(&target, reset, cx) {
+            Ok(prepared) => self.install_menu(prepared, cx),
+            Err(error) => self.preview_error(error.message, cx),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn dialog_open(&self) -> bool {
         self.dialog.is_some()
     }
 
     #[cfg(test)]
-    pub(super) fn menu_labels(&self) -> Vec<&'static str> {
+    pub(crate) fn menu_labels(&self) -> Vec<&'static str> {
         self.menu
             .as_ref()
             .map(|menu| menu.items.iter().map(|item| item.label).collect())
@@ -1060,7 +1435,209 @@ impl ActionsController {
     }
 
     #[cfg(test)]
-    pub(super) fn confirm_force_for_test(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn menu_count(&self) -> usize {
+        self.menu.as_ref().map(|menu| menu.items.len()).unwrap_or(0)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn menu_disabled_reason(&self, index: usize) -> Option<String> {
+        self.menu
+            .as_ref()
+            .and_then(|menu| menu.items.get(index))
+            .and_then(|item| item.disabled_reason.clone())
+    }
+
+    /// Run one menu entry without a window, exactly like a click would. The
+    /// test target uses this for copy, tag details, filter and dialog flows.
+    #[cfg(test)]
+    pub(crate) fn choose_menu_for_test(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(menu) = self.menu.take() else {
+            return;
+        };
+        let Some(item) = menu.items.get(index).cloned() else {
+            self.menu = Some(menu);
+            return;
+        };
+        if item.disabled_reason.is_some() {
+            self.error = item.disabled_reason;
+            self.phase = Phase::Error;
+            self.menu = Some(menu);
+            cx.notify();
+            return;
+        }
+        if !self.prepared_is_current(&menu.prepared, cx) {
+            self.error = Some(copy::STALE.to_string());
+            self.phase = Phase::Error;
+            cx.notify();
+            return;
+        }
+        match item.command {
+            MenuCommand::Write(action) => {
+                self.dialog = DialogState::for_action(&action, item.label, menu.prepared, cx);
+                self.phase = Phase::Idle;
+                self.result = None;
+                self.cancel_note = None;
+            }
+            MenuCommand::Copy(kind) => {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(kind.text().to_string()));
+                self.phase = Phase::Idle;
+            }
+            MenuCommand::TagDetails => self.open_tag_details(menu.prepared, cx),
+            MenuCommand::BranchFilter { raw_ref, select } => {
+                self.apply_branch_filter(raw_ref, select, cx);
+                self.phase = Phase::Idle;
+            }
+        }
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn dialog_open_for_test(&self) -> bool {
+        self.dialog.is_some()
+    }
+
+    /// Open a reset-file confirmation from an authority that was already
+    /// prepared against the core details binding (test seam for T10).
+    #[cfg(test)]
+    pub(crate) fn open_bound_reset_dialog_for_test(
+        &mut self,
+        prepared: std::sync::Arc<PreparedAction>,
+        details_id: String,
+        file_id: String,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let bound = match prepared.bind_reset_for_test(&details_id, &file_id) {
+            Ok(bound) => bound,
+            Err(error) => {
+                self.preview_error(error.message, cx);
+                return false;
+            }
+        };
+        let intent = ActionIntent {
+            repo_epoch: bound.target.repo_epoch,
+            graph_revision: bound.target.graph_revision,
+            action: Action::ResetFileToRevision { details_id, file_id },
+            target: bound.target.target.clone(),
+            description: "恢复文件".into(),
+            needs_dialog: true,
+        };
+        self.install_intent(bound, intent, cx);
+        self.dialog.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn dialog_accepts_trust(&mut self, cx: &mut Context<Self>) {
+        if let Some(dialog) = self.dialog.as_mut() {
+            dialog.trust_ack = true;
+        }
+        cx.notify();
+    }
+
+    /// Set a dialog's field value (the same entity the rendered input edits).
+    #[cfg(test)]
+    pub(crate) fn set_dialog_field_for_test(&mut self, field: DialogField, value: &str, cx: &mut Context<Self>) {
+        if let Some(dialog) = self.dialog.as_mut() {
+            let target = match field {
+                DialogField::Name => dialog.name.as_ref(),
+                DialogField::NewName => dialog.new_name.as_ref(),
+                DialogField::BranchName => dialog.branch_name.as_ref(),
+                DialogField::Message => dialog.message.as_ref(),
+            };
+            if let Some(target) = target {
+                target.update(cx, |input, cx| input.set_value(value, cx));
+            }
+        }
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_dialog_untracked_for_test(&mut self, include: bool, cx: &mut Context<Self>) {
+        if let Some(dialog) = self.dialog.as_mut() {
+            dialog.include_untracked = include;
+        }
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_dialog_directories_for_test(&mut self, include: bool, cx: &mut Context<Self>) {
+        if let Some(dialog) = self.dialog.as_mut() {
+            dialog.include_directories = include;
+        }
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_dialog_reinstate_index_for_test(&mut self, include: bool, cx: &mut Context<Self>) {
+        if let Some(dialog) = self.dialog.as_mut() {
+            dialog.reinstate_index = include;
+        }
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_dialog_uncommitted_hard_for_test(&mut self, hard: bool, cx: &mut Context<Self>) {
+        if let Some(dialog) = self.dialog.as_mut() {
+            dialog.uncommitted_mode = if hard {
+                UncommittedResetMode::Hard
+            } else {
+                UncommittedResetMode::Mixed
+            };
+        }
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn submit_dialog_for_test(&mut self, cx: &mut Context<Self>) {
+        self.submit_dialog(cx);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tag_details_for_test(&self) -> Option<&TagDetailsState> {
+        self.tag_details.as_ref()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn dismiss_tag_details_for_test(&mut self, cx: &mut Context<Self>) {
+        self.tag_details = None;
+        self.phase = Phase::Idle;
+        cx.notify();
+    }
+
+    /// Open a reset-file confirmation directly from the core details binding,
+    /// the same request shape T8 sends through `request_action`.
+    #[cfg(test)]
+    pub(crate) fn open_reset_file_dialog_for_test(
+        &mut self,
+        target: ContextTarget,
+        details_id: String,
+        file_id: String,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let prepared = match self.prepare_for_test_with_reset(
+            &target,
+            Some((details_id.clone(), file_id.clone())),
+            cx,
+        ) {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                self.preview_error(error.message, cx);
+                return false;
+            }
+        };
+        let intent = ActionIntent {
+            repo_epoch: target.repo_epoch,
+            graph_revision: target.graph_revision,
+            action: Action::ResetFileToRevision { details_id, file_id },
+            target: target.target.clone(),
+            description: "恢复文件".into(),
+            needs_dialog: true,
+        };
+        self.install_intent(prepared, intent, cx);
+        self.dialog.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn confirm_force_for_test(&mut self, cx: &mut Context<Self>) {
         self.confirm_force(cx);
     }
 }
@@ -1198,6 +1775,44 @@ fn validate_dialog(
             }
         }
         DialogKind::DeleteTag { .. } => {}
+        DialogKind::DropCommit { oid } => {
+            // Core decides the actual eligibility; this only blocks obviously
+            // invalid inputs early with the target still in the snapshot.
+            let Some(commit) = graph.commits.iter().find(|commit| &commit.hash == oid) else {
+                errors.push(copy::STALE.to_string());
+                return errors;
+            };
+            if commit.parents.len() > 1 {
+                errors.push("合并提交不能丢弃。".to_string());
+            } else if commit.parents.is_empty() {
+                errors.push("根提交不能丢弃。".to_string());
+            } else if graph.head.kind == HeadKind::Unborn {
+                errors.push("当前分支还没有提交，无法丢弃提交。".to_string());
+            }
+        }
+        DialogKind::StashPush => {
+            if let Some(field) = &dialog.message {
+                let message = field.read(cx).value();
+                if message.len() > 65_536 {
+                    errors.push("stash 消息不能超过 64 KiB。".to_string());
+                } else if message.contains('\0') {
+                    errors.push("stash 消息不能包含 NUL 字符。".to_string());
+                }
+            }
+        }
+        DialogKind::StashBranch { .. } => {
+            if let Some(field) = &dialog.name {
+                let name = field.read(cx).value();
+                if let Some(error) = reference_name_error(&name) {
+                    errors.push(error.to_string());
+                } else if local_branch_collision(graph, &name) {
+                    errors.push("本地分支已存在。".to_string());
+                }
+            }
+        }
+        DialogKind::StashApply { .. } | DialogKind::StashPop { .. }
+        | DialogKind::StashDrop { .. } | DialogKind::ResetUncommitted
+        | DialogKind::CleanUntracked | DialogKind::ResetFile { .. } => {}
     }
     if !dialog.trust_ack {
         errors.push(copy::TRUST_REQUIRED.to_string());
@@ -1292,6 +1907,39 @@ fn build_intent(
         DialogKind::DeleteTag { raw_ref, .. } => LocalAction::DeleteTag {
             raw_ref: raw_ref.clone(),
         },
+        DialogKind::DropCommit { oid } => LocalAction::DropCommit { oid: oid.clone() },
+        DialogKind::StashPush => LocalAction::StashPush {
+            message: field_value(&dialog.message),
+            include_untracked: dialog.include_untracked,
+        },
+        DialogKind::StashApply { stash_id, .. } => LocalAction::StashApply {
+            stash_id: stash_id.clone(),
+            reinstate_index: dialog.reinstate_index,
+        },
+        DialogKind::StashPop { stash_id, .. } => LocalAction::StashPop {
+            stash_id: stash_id.clone(),
+            reinstate_index: dialog.reinstate_index,
+        },
+        DialogKind::StashDrop { stash_id, .. } => LocalAction::StashDrop {
+            stash_id: stash_id.clone(),
+        },
+        DialogKind::StashBranch { stash_id, .. } => LocalAction::StashBranch {
+            stash_id: stash_id.clone(),
+            branch_name: field_value(&dialog.name),
+        },
+        DialogKind::ResetUncommitted => LocalAction::ResetUncommitted {
+            mode: dialog.uncommitted_mode,
+        },
+        DialogKind::CleanUntracked => LocalAction::CleanUntracked {
+            directories: dialog.include_directories,
+        },
+        DialogKind::ResetFile { .. } => {
+            let preview = dialog.prepared.reset_file.as_ref()?;
+            LocalAction::ResetFileToRevision {
+                details_id: preview.details_id.clone(),
+                file_id: preview.file_id.clone(),
+            }
+        }
     };
     Some(action)
 }
@@ -1379,6 +2027,10 @@ impl Render for ActionsController {
         }
         if self.confirm.is_some() {
             root = root.child(self.render_confirm(cx));
+            modal = true;
+        }
+        if self.tag_details.is_some() {
+            root = root.child(self.render_tag_details(cx));
             modal = true;
         }
         if matches!(
@@ -1828,6 +2480,130 @@ impl ActionsController {
                         copy::DELETE_TAG_NOTE
                     ))),
             ),
+            DialogKind::DropCommit { oid } => panel
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(0xc8ced6))
+                        .child(SharedString::from(format!(
+                            "提交：{}",
+                            short_hash(oid)
+                        ))),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(0xe07b7b))
+                        .child(SharedString::from(copy::DROP_COMMIT_WARNING)),
+                ),
+            DialogKind::StashPush => panel
+                .child(field_label(copy::FIELD_STASH_MESSAGE))
+                .child(field_element(&dialog.message))
+                .child(toggle_row(
+                    copy::STASH_INCLUDE_UNTRACKED,
+                    dialog.include_untracked,
+                    cx.listener(|this, _: &gpui::ClickEvent, _, cx| {
+                        if let Some(dialog) = this.dialog.as_mut() {
+                            dialog.include_untracked = !dialog.include_untracked;
+                        }
+                        cx.notify();
+                    }),
+                ))
+                .child(dialog_note(copy::STASH_EMPTY_NOTE)),
+            DialogKind::StashApply { selector, .. }
+            | DialogKind::StashPop { selector, .. } => panel
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(0xc8ced6))
+                        .child(SharedString::from(format!("stash：{selector}"))),
+                )
+                .child(toggle_row(
+                    copy::STASH_REINSTATE_INDEX,
+                    dialog.reinstate_index,
+                    cx.listener(|this, _: &gpui::ClickEvent, _, cx| {
+                        if let Some(dialog) = this.dialog.as_mut() {
+                            dialog.reinstate_index = !dialog.reinstate_index;
+                        }
+                        cx.notify();
+                    }),
+                )),
+            DialogKind::StashBranch { selector, .. } => panel
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(0xc8ced6))
+                        .child(SharedString::from(format!("stash：{selector}"))),
+                )
+                .child(field_label(copy::FIELD_BRANCH_NAME))
+                .child(field_element(&dialog.name)),
+            DialogKind::StashDrop { selector, .. } => panel.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(0xe07b7b))
+                    .child(SharedString::from(format!(
+                        "stash：{selector}。{}",
+                        copy::STASH_DROP_WARNING
+                    ))),
+            ),
+            DialogKind::ResetUncommitted => {
+                let mut next = panel
+                    .child(field_label(copy::RESET_UNCOMMITTED_LABEL))
+                    .child(uncommitted_mode_row(
+                        copy::RESET_UNCOMMITTED_MIXED,
+                        dialog.uncommitted_mode == UncommittedResetMode::Mixed,
+                        UncommittedResetMode::Mixed,
+                        cx,
+                    ))
+                    .child(uncommitted_mode_row(
+                        copy::RESET_UNCOMMITTED_HARD,
+                        dialog.uncommitted_mode == UncommittedResetMode::Hard,
+                        UncommittedResetMode::Hard,
+                        cx,
+                    ))
+                    .child(dialog_note(copy::RESET_UNCOMMITTED_MIXED_HELP));
+                if dialog.uncommitted_mode == UncommittedResetMode::Hard {
+                    next = next
+                        .child(dialog_note(copy::RESET_UNCOMMITTED_HARD_HELP))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(0xe07b7b))
+                                .child(SharedString::from(copy::RESET_UNCOMMITTED_HARD_WARNING)),
+                        );
+                }
+                next
+            }
+            DialogKind::CleanUntracked => panel
+                .child(toggle_row(
+                    copy::CLEAN_DIRECTORIES,
+                    dialog.include_directories,
+                    cx.listener(|this, _: &gpui::ClickEvent, _, cx| {
+                        if let Some(dialog) = this.dialog.as_mut() {
+                            dialog.include_directories = !dialog.include_directories;
+                        }
+                        cx.notify();
+                    }),
+                ))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(0xe07b7b))
+                        .child(SharedString::from(copy::CLEAN_WARNING)),
+                ),
+            DialogKind::ResetFile { display_path, short_hash } => panel.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(0xe0c27b))
+                    .child(SharedString::from(format!(
+                        "{}{}{}{}{}",
+                        copy::RESET_FILE_PREFIX,
+                        display_path,
+                        copy::RESET_FILE_MIDDLE,
+                        short_hash,
+                        copy::RESET_FILE_SUFFIX
+                    ))),
+            ),
         };
 
         if let Some(error) = &dialog.error {
@@ -2056,6 +2832,132 @@ impl ActionsController {
         }
         panel.into_any_element()
     }
+
+    fn render_tag_details(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(details) = self.tag_details.clone() else {
+            return div().into_any_element();
+        };
+        let mut panel = div()
+            .id("tag-details")
+            .debug_selector(|| "treering-tag-details".to_string())
+            .w(px(520.0))
+            .max_h(px(660.0))
+            .overflow_y_scroll()
+            .p_4()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .bg(rgb(0x1f2329))
+            .border_1()
+            .border_color(rgb(0x3b414a))
+            .rounded_lg()
+            .text_sm()
+            .child(div().text_lg().child(SharedString::from(format!("标签：{}", details.tag_name))))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(0x9aa1aa))
+                    .child(SharedString::from(format!("指向提交：{}", details.commit_oid))),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(0x9aa1aa))
+                    .child(SharedString::from(if details.annotated {
+                        format!("类型：附注标签（对象 {}）", details.tag_oid)
+                    } else {
+                        format!("类型：轻量标签（直接指向提交 {}）", details.commit_oid)
+                    })),
+            );
+        if let Some((tagger, email, date)) = &details.tagger {
+            panel = panel.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(0xb8c0ca))
+                    .child(SharedString::from(format!(
+                        "打标签：{tagger} <{email}> {}",
+                        crate::data::format_date(*date)
+                    ))),
+            );
+        }
+        panel = panel.child(
+            div()
+                .text_xs()
+                .text_color(rgb(0x9aa1aa))
+                .child(SharedString::from(if details.signed {
+                    "签名：已签名"
+                } else {
+                    "签名：无签名"
+                })),
+        );
+        if let Some(signature) = &details.signature {
+            panel = panel.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(0xb8c0ca))
+                    .child(SharedString::from(format!(
+                        "校验结果：{} 签名人：{} 密钥：{}",
+                        signature_status_label(signature.status),
+                        if signature.signer.is_empty() { "未知" } else { &signature.signer },
+                        if signature.key.is_empty() { "未知" } else { &signature.key },
+                    ))),
+            );
+        } else if let Some(reason) = &details.signature_unavailable {
+            panel = panel.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(0xd8b46a))
+                    .child(SharedString::from(format!("签名校验不可用：{reason}"))),
+            );
+        }
+        if !details.message.is_empty() {
+            let inline = crate::text::InlineText::parse(&details.message);
+            panel = panel.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(0xc8ced6))
+                    .child(inline.styled_text(&gpui::TextStyle::default())),
+            );
+        }
+        for warning in &details.warnings {
+            if warning.code == "signatureUnavailable" {
+                continue;
+            }
+            panel = panel.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(0xd8b46a))
+                    .child(SharedString::from(format!("{} {}", warning.code, warning.message))),
+            );
+        }
+        panel = panel.child(
+            div()
+                .flex()
+                .justify_end()
+                .child(button(copy::DISMISS).on_click(
+                    cx.listener(|this, _: &gpui::ClickEvent, window, cx| {
+                        this.tag_details = None;
+                        this.phase = Phase::Idle;
+                        this.restore_focus(window);
+                        cx.notify();
+                    }),
+                )),
+        );
+        backdrop(panel).into_any_element()
+    }
+}
+
+fn signature_status_label(status: treering_core::types::SignatureStatus) -> &'static str {
+    use treering_core::types::SignatureStatus::*;
+    match status {
+        G => "良好（G）",
+        U => "有效但未知信任（U）",
+        X => "签名已过期（X）",
+        Y => "密钥已过期（Y）",
+        R => "密钥已撤销（R）",
+        E => "无法校验（E）",
+        B => "签名损坏（B）",
+    }
 }
 
 fn dialog_note(text: &'static str) -> AnyElement {
@@ -2151,6 +3053,36 @@ fn radio_row(
         .on_click(cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
             if let Some(dialog) = this.dialog.as_mut() {
                 dialog.reset_mode = mode;
+            }
+            cx.notify();
+        }))
+        .child(dot)
+        .child(div().text_xs().child(SharedString::from(label)))
+        .into_any_element()
+}
+
+fn uncommitted_mode_row(
+    label: &'static str,
+    checked: bool,
+    mode: UncommittedResetMode,
+    cx: &mut Context<ActionsController>,
+) -> AnyElement {
+    let dot = div()
+        .w(px(12.0))
+        .h(px(12.0))
+        .rounded_full()
+        .border_1()
+        .border_color(rgb(0x6b7683))
+        .when(checked, |element| element.bg(rgb(0x3d6fd8)));
+    div()
+        .id(label)
+        .flex()
+        .items_center()
+        .gap_2()
+        .cursor_pointer()
+        .on_click(cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
+            if let Some(dialog) = this.dialog.as_mut() {
+                dialog.uncommitted_mode = mode;
             }
             cx.notify();
         }))
@@ -2259,19 +3191,26 @@ fn backdrop(panel: impl IntoElement) -> gpui::Div {
 
 fn dialog_target_label(dialog: &DialogState, graph: &GraphResult) -> String {
     match &dialog.kind {
-        DialogKind::CheckoutCommit { oid } => short_hash(oid),
-        DialogKind::Merge { target } | DialogKind::Rebase { target } => target_label(graph, target),
-        DialogKind::CherryPick { oid, .. }
+        DialogKind::CheckoutCommit { oid }
+        | DialogKind::CherryPick { oid, .. }
         | DialogKind::Revert { oid, .. }
         | DialogKind::ResetBranch { oid } => short_hash(oid),
-        DialogKind::CreateBranch { target_oid } | DialogKind::AddTag { target_oid } => {
-            short_hash(target_oid)
-        }
+        DialogKind::CreateBranch { target_oid }
+        | DialogKind::AddTag { target_oid } => short_hash(target_oid),
         DialogKind::CheckoutBranch { raw_ref }
         | DialogKind::CheckoutRemoteBranch { raw_ref }
         | DialogKind::RenameBranch { raw_ref, .. }
         | DialogKind::DeleteBranch { raw_ref, .. }
-        | DialogKind::DeleteTag { raw_ref, .. } => ref_name(&graph, raw_ref),
+        | DialogKind::DeleteTag { raw_ref, .. } => ref_name(graph, raw_ref),
+        DialogKind::Merge { target } | DialogKind::Rebase { target } => target_label(graph, target),
+        DialogKind::DropCommit { oid } => short_hash(oid),
+        DialogKind::StashPush | DialogKind::ResetUncommitted
+        | DialogKind::CleanUntracked => "工作区".to_string(),
+        DialogKind::StashApply { selector, .. }
+        | DialogKind::StashPop { selector, .. }
+        | DialogKind::StashDrop { selector, .. }
+        | DialogKind::StashBranch { selector, .. } => selector.clone(),
+        DialogKind::ResetFile { display_path, .. } => display_path.clone(),
     }
 }
 

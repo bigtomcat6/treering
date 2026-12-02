@@ -6,7 +6,7 @@ use crate::{exec::{CancelToken, OpOutput, OpPolicy, UserEnv}, git::{GitExec, Rep
 use crate::exec::OpRunner;
 
 mod branch;
-mod checks;
+pub(crate) mod checks;
 mod commit;
 mod merge;
 mod remote;

@@ -1,29 +1,99 @@
-//! The approved local context-menu projection for commit rows and ref badges.
+//! The local context-menu projection for commit rows, ref badges, stash rows
+//! and the synthetic uncommitted row.
 //!
 //! The menu is built only from the prepared `Service` graph, never from the
 //! read-only paint snapshot: HEAD attachment comes from the authoritative
 //! `HeadState`, and a target that is no longer in that graph produces no menu.
-//! Remote sync, stash, workspace, review, repository-settings and integration
-//! entries are deliberately absent.
+//! Remote sync, review, repository-settings and integration entries are
+//! deliberately absent; remote branch actions beyond checkout remain T14.
 
-use treering_core::types::{GraphResult, HeadKind, RefType};
+use treering_core::types::{GraphResult, GraphStash, HeadKind, RefType};
 
-use crate::app_state::ContextTarget;
+use crate::app_state::{ContextTarget, GraphRequest, GraphSelectionRequest, RowTarget};
 
 use super::copy;
 use super::engine::{LocalAction, LocalTarget};
 
+/// One menu entry. Copy and branch-filter entries never run Git; only
+/// [`MenuCommand::Write`] reaches the confirmed action path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum MenuCommand {
+    Write(LocalAction),
+    Copy(CopyKind),
+    TagDetails,
+    BranchFilter { raw_ref: Vec<u8>, select: bool },
+}
+
+/// The exact text a copy entry places on the clipboard. Values are captured
+/// from the retained graph, not rebuilt from a display label.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum CopyKind {
+    CommitHash(String),
+    ShortHash(String),
+    Subject(String),
+    BranchName(String),
+    StashSelector(String),
+    StashHash(String),
+    TagName(String),
+}
+
+impl CopyKind {
+    pub(crate) fn text(&self) -> &str {
+        match self {
+            Self::CommitHash(value)
+            | Self::ShortHash(value)
+            | Self::Subject(value)
+            | Self::BranchName(value)
+            | Self::StashSelector(value)
+            | Self::StashHash(value)
+            | Self::TagName(value) => value,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
-pub(super) struct MenuItem {
+pub(crate) struct MenuItem {
     pub label: &'static str,
-    pub action: LocalAction,
+    pub command: MenuCommand,
     pub disabled_reason: Option<String>,
 }
 
-pub(super) fn build(graph: &GraphResult, target: &ContextTarget) -> Vec<MenuItem> {
-    match &target.raw_ref {
-        Some(raw) => ref_menu(graph, target, raw),
-        None => commit_menu(graph, target),
+pub(crate) fn build(
+    graph: &GraphResult,
+    target: &ContextTarget,
+    request: &GraphRequest,
+    stale: bool,
+) -> Vec<MenuItem> {
+    let mut items = match (&target.target, &target.raw_ref) {
+        (RowTarget::Commit { .. }, Some(raw)) => ref_menu(graph, target, raw, request),
+        (RowTarget::Commit { .. }, None) => commit_menu(graph, target),
+        (RowTarget::Stash { stash_id }, None) => stash_menu(graph, stash_id),
+        (RowTarget::Uncommitted, None) => uncommitted_menu(),
+        _ => Vec::new(),
+    };
+    if stale {
+        for item in &mut items {
+            if matches!(item.command, MenuCommand::Write(_)) && item.disabled_reason.is_none() {
+                item.disabled_reason = Some(copy::GRAPH_STALE.to_string());
+            }
+        }
+    }
+    items
+}
+
+fn write(label: &'static str, action: LocalAction) -> MenuItem {
+    MenuItem {
+        label,
+        command: MenuCommand::Write(action),
+        disabled_reason: None,
+    }
+}
+
+fn copy(label: &'static str, kind: CopyKind) -> MenuItem {
+    MenuItem {
+        label,
+        command: MenuCommand::Copy(kind),
+        disabled_reason: None,
     }
 }
 
@@ -45,82 +115,174 @@ fn commit_menu(graph: &GraphResult, target: &ContextTarget) -> Vec<MenuItem> {
         None
     };
     let mut items = vec![
-        MenuItem {
-            label: copy::MENU_CHECKOUT_COMMIT,
-            action: LocalAction::CheckoutCommit { oid: oid.clone() },
-            disabled_reason: None,
-        },
-        MenuItem {
-            label: copy::MENU_CREATE_BRANCH,
-            action: LocalAction::CreateBranch {
+        write(
+            copy::MENU_CHECKOUT_COMMIT,
+            LocalAction::CheckoutCommit { oid: oid.clone() },
+        ),
+        write(
+            copy::MENU_CREATE_BRANCH,
+            LocalAction::CreateBranch {
                 target_oid: oid.clone(),
                 name: String::new(),
                 checkout: false,
                 force: false,
             },
-            disabled_reason: None,
-        },
-        MenuItem {
-            label: copy::MENU_ADD_TAG,
-            action: LocalAction::AddTag {
+        ),
+        write(
+            copy::MENU_ADD_TAG,
+            LocalAction::AddTag {
                 target_oid: oid.clone(),
                 name: String::new(),
                 tag_type: treering_core::types::TagType::Annotated,
                 message: String::new(),
                 force: false,
             },
-            disabled_reason: None,
-        },
-        MenuItem {
-            label: copy::MENU_MERGE,
-            action: LocalAction::Merge {
+        ),
+        write(
+            copy::MENU_MERGE,
+            LocalAction::Merge {
                 target: LocalTarget::Commit(oid.clone()),
                 no_fast_forward: false,
                 squash: false,
                 no_commit: false,
             },
-            disabled_reason: None,
-        },
-        MenuItem {
-            label: copy::MENU_REBASE,
-            action: LocalAction::Rebase {
+        ),
+        write(
+            copy::MENU_REBASE,
+            LocalAction::Rebase {
                 target: LocalTarget::Commit(oid.clone()),
                 ignore_date: false,
             },
-            disabled_reason: None,
-        },
-        MenuItem {
-            label: copy::MENU_CHERRY_PICK,
-            action: LocalAction::CherryPick {
+        ),
+        write(
+            copy::MENU_CHERRY_PICK,
+            LocalAction::CherryPick {
                 oid: oid.clone(),
                 parent_index,
                 record_origin: false,
                 no_commit: false,
             },
-            disabled_reason: None,
-        },
-        MenuItem {
-            label: copy::MENU_REVERT,
-            action: LocalAction::Revert { oid, parent_index },
-            disabled_reason: None,
-        },
+        ),
+        write(
+            copy::MENU_REVERT,
+            LocalAction::Revert {
+                oid: oid.clone(),
+                parent_index,
+            },
+        ),
     ];
     if graph.head.kind != HeadKind::Unborn {
-        items.push(MenuItem {
-            label: copy::MENU_RESET,
-            action: LocalAction::ResetBranch {
-                oid: commit.hash.clone(),
+        items.push(write(
+            copy::MENU_RESET,
+            LocalAction::ResetBranch {
+                oid: oid.clone(),
                 mode: treering_core::types::ResetMode::Mixed,
             },
-            disabled_reason: None,
-        });
+        ));
+        items.push(write(
+            copy::MENU_DROP_COMMIT,
+            LocalAction::DropCommit { oid: oid.clone() },
+        ));
     }
+    items.push(copy(
+        copy::MENU_COPY_COMMIT_HASH,
+        CopyKind::CommitHash(oid.clone()),
+    ));
+    items.push(copy(
+        copy::MENU_COPY_SHORT_HASH,
+        CopyKind::ShortHash(short_hash(&oid)),
+    ));
+    items.push(copy(
+        copy::MENU_COPY_SUBJECT,
+        CopyKind::Subject(commit.message.clone()),
+    ));
     items
+}
+
+fn stash_menu(graph: &GraphResult, stash_id: &str) -> Vec<MenuItem> {
+    let Some(stash) = find_stash(graph, stash_id) else {
+        return Vec::new();
+    };
+    let commit_hash = format!(
+        "{}",
+        graph
+            .commits
+            .iter()
+            .find(|commit| commit.stash.as_ref().is_some_and(|entry| entry.stash_id == stash_id))
+            .map(|commit| commit.hash.clone())
+            .unwrap_or_default()
+    );
+    vec![
+        write(
+            copy::MENU_STASH_APPLY,
+            LocalAction::StashApply {
+                stash_id: stash_id.to_string(),
+                reinstate_index: true,
+            },
+        ),
+        write(
+            copy::MENU_STASH_POP,
+            LocalAction::StashPop {
+                stash_id: stash_id.to_string(),
+                reinstate_index: true,
+            },
+        ),
+        write(
+            copy::MENU_STASH_BRANCH,
+            LocalAction::StashBranch {
+                stash_id: stash_id.to_string(),
+                branch_name: String::new(),
+            },
+        ),
+        write(
+            copy::MENU_STASH_DROP,
+            LocalAction::StashDrop {
+                stash_id: stash_id.to_string(),
+            },
+        ),
+        copy(
+            copy::MENU_COPY_STASH_NAME,
+            CopyKind::StashSelector(stash.selector.clone()),
+        ),
+        copy(
+            copy::MENU_COPY_STASH_HASH,
+            CopyKind::StashHash(commit_hash),
+        ),
+    ]
+}
+
+fn uncommitted_menu() -> Vec<MenuItem> {
+    vec![
+        write(
+            copy::MENU_STASH_CHANGES,
+            LocalAction::StashPush {
+                message: String::new(),
+                include_untracked: false,
+            },
+        ),
+        write(
+            copy::MENU_RESET_UNCOMMITTED,
+            LocalAction::ResetUncommitted {
+                mode: treering_core::types::UncommittedResetMode::Mixed,
+            },
+        ),
+        write(
+            copy::MENU_CLEAN_UNTRACKED,
+            LocalAction::CleanUntracked { directories: false },
+        ),
+    ]
+}
+
+fn find_stash<'a>(graph: &'a GraphResult, stash_id: &str) -> Option<&'a GraphStash> {
+    graph
+        .commits
+        .iter()
+        .find_map(|commit| commit.stash.as_ref().filter(|entry| entry.stash_id == stash_id))
 }
 
 /// The one authoritative current-branch test: an attached `HeadState` naming
 /// this exact local ref. Counting branches at a tip is never evidence.
-pub(super) fn is_current_branch_raw(graph: &GraphResult, raw: &[u8]) -> bool {
+pub(crate) fn is_current_branch_raw(graph: &GraphResult, raw: &[u8]) -> bool {
     let Some(name) = raw.strip_prefix(b"refs/heads/") else {
         return false;
     };
@@ -129,7 +291,12 @@ pub(super) fn is_current_branch_raw(graph: &GraphResult, raw: &[u8]) -> bool {
             == Some(treering_core::git::display_bytes(name).0.as_str())
 }
 
-fn ref_menu(graph: &GraphResult, target: &ContextTarget, raw: &[u8]) -> Vec<MenuItem> {
+fn ref_menu(
+    graph: &GraphResult,
+    target: &ContextTarget,
+    raw: &[u8],
+    request: &GraphRequest,
+) -> Vec<MenuItem> {
     let (kind, short) = if let Some(short) = raw.strip_prefix(b"refs/heads/") {
         (RefType::Head, short)
     } else if let Some(short) = raw.strip_prefix(b"refs/remotes/") {
@@ -160,49 +327,65 @@ fn ref_menu(graph: &GraphResult, target: &ContextTarget, raw: &[u8]) -> Vec<Menu
                     None
                 }
             };
-            vec![
+            let filter = branch_filter_command(request, &reference.ref_id);
+            let mut items = vec![
                 MenuItem {
                     label: copy::MENU_CHECKOUT,
-                    action: LocalAction::CheckoutBranch {
+                    command: MenuCommand::Write(LocalAction::CheckoutBranch {
                         raw_ref: raw.to_vec(),
-                    },
+                    }),
                     disabled_reason: disabled(copy::CURRENT_BRANCH_CHECKOUT),
                 },
                 MenuItem {
                     label: copy::MENU_RENAME,
-                    action: LocalAction::RenameBranch {
+                    command: MenuCommand::Write(LocalAction::RenameBranch {
                         raw_ref: raw.to_vec(),
                         new_name: reference.name.clone(),
-                    },
+                    }),
                     disabled_reason: None,
                 },
                 MenuItem {
                     label: copy::MENU_DELETE,
-                    action: LocalAction::DeleteBranch {
+                    command: MenuCommand::Write(LocalAction::DeleteBranch {
                         raw_ref: raw.to_vec(),
                         force: false,
-                    },
+                    }),
                     disabled_reason: disabled(copy::CURRENT_BRANCH_DELETE),
                 },
                 MenuItem {
                     label: copy::MENU_MERGE,
-                    action: LocalAction::Merge {
+                    command: MenuCommand::Write(LocalAction::Merge {
                         target: LocalTarget::Ref(raw.to_vec()),
                         no_fast_forward: false,
                         squash: false,
                         no_commit: false,
-                    },
+                    }),
                     disabled_reason: disabled(copy::CURRENT_BRANCH_MERGE),
                 },
                 MenuItem {
                     label: copy::MENU_REBASE,
-                    action: LocalAction::Rebase {
+                    command: MenuCommand::Write(LocalAction::Rebase {
                         target: LocalTarget::Ref(raw.to_vec()),
                         ignore_date: false,
-                    },
+                    }),
                     disabled_reason: disabled(copy::CURRENT_BRANCH_REBASE),
                 },
-            ]
+                copy(
+                    copy::MENU_COPY_BRANCH_NAME,
+                    CopyKind::BranchName(reference.name.clone()),
+                ),
+            ];
+            if let Some((label, select, reason)) = filter {
+                items.push(MenuItem {
+                    label,
+                    command: MenuCommand::BranchFilter {
+                        raw_ref: raw.to_vec(),
+                        select,
+                    },
+                    disabled_reason: reason,
+                });
+            }
+            items
         }
         RefType::Remote => {
             if reference.symbolic_target.is_some() {
@@ -212,34 +395,84 @@ fn ref_menu(graph: &GraphResult, target: &ContextTarget, raw: &[u8]) -> Vec<Menu
             if suggested.is_empty() {
                 return Vec::new();
             }
-            vec![
-                MenuItem {
-                    label: copy::MENU_CHECKOUT_REMOTE,
-                    action: LocalAction::CheckoutRemoteBranch {
+            let filter = branch_filter_command(request, &reference.ref_id);
+            let mut items = vec![
+                write(
+                    copy::MENU_CHECKOUT_REMOTE,
+                    LocalAction::CheckoutRemoteBranch {
                         raw_ref: raw.to_vec(),
                         branch_name: suggested,
                     },
-                    disabled_reason: None,
-                },
-                MenuItem {
-                    label: copy::MENU_MERGE,
-                    action: LocalAction::Merge {
+                ),
+                write(
+                    copy::MENU_MERGE,
+                    LocalAction::Merge {
                         target: LocalTarget::Ref(raw.to_vec()),
                         no_fast_forward: false,
                         squash: false,
                         no_commit: false,
                     },
-                    disabled_reason: None,
-                },
-            ]
+                ),
+                copy(
+                    copy::MENU_COPY_BRANCH_NAME,
+                    CopyKind::BranchName(reference.name.clone()),
+                ),
+            ];
+            if let Some((label, select, reason)) = filter {
+                items.push(MenuItem {
+                    label,
+                    command: MenuCommand::BranchFilter {
+                        raw_ref: raw.to_vec(),
+                        select,
+                    },
+                    disabled_reason: reason,
+                });
+            }
+            items
         }
-        RefType::Tag => vec![MenuItem {
-            label: copy::MENU_DELETE_TAG,
-            action: LocalAction::DeleteTag {
-                raw_ref: raw.to_vec(),
+        RefType::Tag => vec![
+            MenuItem {
+                label: copy::MENU_VIEW_TAG_DETAILS,
+                command: MenuCommand::TagDetails,
+                disabled_reason: None,
             },
-            disabled_reason: None,
-        }],
+            copy(
+                copy::MENU_COPY_TAG_NAME,
+                CopyKind::TagName(reference.name.clone()),
+            ),
+            write(
+                copy::MENU_DELETE_TAG,
+                LocalAction::DeleteTag {
+                    raw_ref: raw.to_vec(),
+                },
+            ),
+        ],
+    }
+}
+
+/// Select replaces the graph request with this one ref; remove returns to the
+/// unfiltered request. `None` means this ref cannot participate in the filter.
+fn branch_filter_command(
+    request: &GraphRequest,
+    ref_id: &str,
+) -> Option<(&'static str, bool, Option<String>)> {
+    match &request.selection {
+        GraphSelectionRequest::Branches { ref_ids, globs, .. }
+            if ref_ids.len() == 1 && globs.is_empty() && ref_ids[0] == ref_id =>
+        {
+            Some((copy::MENU_REMOVE_FROM_FILTER, false, None))
+        }
+        GraphSelectionRequest::All => Some((copy::MENU_SELECT_IN_FILTER, true, None)),
+        GraphSelectionRequest::Head => Some((
+            copy::MENU_SELECT_IN_FILTER,
+            true,
+            Some(copy::FILTER_CLEARS_HEAD.to_string()),
+        )),
+        GraphSelectionRequest::Branches { .. } => Some((
+            copy::MENU_SELECT_IN_FILTER,
+            true,
+            Some(copy::FILTER_REPLACES.to_string()),
+        )),
     }
 }
 
@@ -273,6 +506,10 @@ fn remote_branch_name(
         .split_once('/')
         .map(|(_, branch)| branch.to_string())
         .unwrap_or_default()
+}
+
+fn short_hash(oid: &str) -> String {
+    oid.chars().take(7).collect()
 }
 
 #[cfg(test)]
@@ -339,9 +576,16 @@ mod tests {
         }
     }
 
+    fn all() -> GraphRequest {
+        GraphRequest {
+            selection: GraphSelectionRequest::All,
+            options: crate::data::default_graph_options(),
+        }
+    }
+
     #[test]
-    fn commit_menu_has_only_first_batch_actions() {
-        let items = build(&graph(true), &target(None));
+    fn commit_menu_covers_write_copy_and_drop() {
+        let items = build(&graph(true), &target(None), &all(), false);
         let labels: Vec<_> = items.iter().map(|item| item.label).collect();
         assert_eq!(
             labels,
@@ -354,38 +598,51 @@ mod tests {
                 copy::MENU_CHERRY_PICK,
                 copy::MENU_REVERT,
                 copy::MENU_RESET,
+                copy::MENU_DROP_COMMIT,
+                copy::MENU_COPY_COMMIT_HASH,
+                copy::MENU_COPY_SHORT_HASH,
+                copy::MENU_COPY_SUBJECT,
             ]
         );
         assert!(items.iter().all(|item| item.disabled_reason.is_none()));
+        assert_eq!(
+            items[9].command.clone(),
+            MenuCommand::Copy(CopyKind::CommitHash(HASH.into()))
+        );
+    }
+
+    #[test]
+    fn stale_graph_disables_only_writes() {
+        let items = build(&graph(true), &target(None), &all(), true);
+        for item in &items {
+            match &item.command {
+                MenuCommand::Write(_) => assert_eq!(
+                    item.disabled_reason.as_deref(),
+                    Some(copy::GRAPH_STALE)
+                ),
+                _ => assert!(item.disabled_reason.is_none(), "{}", item.label),
+            }
+        }
     }
 
     #[test]
     fn current_branch_entries_use_authoritative_head_state() {
         let graph = graph(true);
-        let items = build(&graph, &target(Some(b"refs/heads/main".to_vec())));
-        assert_eq!(items.len(), 5);
-        assert_eq!(
-            items[0].disabled_reason.as_deref(),
-            Some(copy::CURRENT_BRANCH_CHECKOUT)
-        );
-        assert_eq!(
-            items[2].disabled_reason.as_deref(),
-            Some(copy::CURRENT_BRANCH_DELETE)
-        );
-        assert_eq!(
-            items[3].disabled_reason.as_deref(),
-            Some(copy::CURRENT_BRANCH_MERGE)
-        );
-        assert_eq!(
-            items[4].disabled_reason.as_deref(),
-            Some(copy::CURRENT_BRANCH_REBASE)
-        );
+        let items = build(&graph, &target(Some(b"refs/heads/main".to_vec())), &all(), false);
+        assert_eq!(items[0].disabled_reason.as_deref(), Some(copy::CURRENT_BRANCH_CHECKOUT));
+        assert_eq!(items[2].disabled_reason.as_deref(), Some(copy::CURRENT_BRANCH_DELETE));
         assert!(items[1].disabled_reason.is_none(), "rename stays available");
+        assert_eq!(items.len(), 7, "copy and filter entries follow the write entries");
+        assert!(matches!(
+            items[5].command,
+            MenuCommand::Copy(CopyKind::BranchName(_))
+        ));
+        assert!(matches!(items[6].command, MenuCommand::BranchFilter { select: true, .. }));
     }
 
     #[test]
     fn duplicate_tip_detached_head_does_not_disable_branch_actions() {
-        let items = build(&graph(false), &target(Some(b"refs/heads/main".to_vec())));
+        let items = build(&graph(false), &target(Some(b"refs/heads/main".to_vec())), &all(), false);
         assert!(items.iter().all(|item| item.disabled_reason.is_none()));
     }
 }

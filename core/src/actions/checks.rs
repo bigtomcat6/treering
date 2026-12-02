@@ -121,7 +121,7 @@ pub(super) fn verify_replacement(ctx: &ActionCtx, raw: &str, expected: Option<&R
 
 /// Compare one Git ref record so a checkout cannot mix another branch's OID
 /// with this branch's name. This preflight does not lock HEAD for the reset.
-pub(super) fn verify_head(ctx: &ActionCtx, head: &HeadState) -> Result<(), AppError> {
+pub(crate) fn verify_head(ctx: &ActionCtx, head: &HeadState) -> Result<(), AppError> {
     let out = query(ctx, &[
         "for-each-ref", "--include-root-refs", "--format=%(refname)%00%(objectname)%00%(symref)", "HEAD",
     ], &[])?;

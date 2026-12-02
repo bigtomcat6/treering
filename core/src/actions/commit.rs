@@ -13,7 +13,7 @@ pub(crate) fn execute(ctx: &ActionCtx, action: &ResolvedAction) -> Result<Action
             cherry_pick(ctx, oid, *parent_index, *record_origin, *no_commit)
         }
         ResolvedAction::Revert { oid, parent_index } => revert(ctx, oid, *parent_index),
-        ResolvedAction::DropCommit { oid } => drop_commit(ctx, oid),
+        ResolvedAction::DropCommit { oid, head } => drop_commit(ctx, oid, head),
         ResolvedAction::ResetBranch { oid, mode, head } => reset(ctx, oid, *mode, head),
         _ => Err(fail(ErrorCode::NotConfigured, "该动作尚未实现")),
     }
@@ -70,8 +70,11 @@ fn revert(ctx: &ActionCtx, oid: &str, parent_index: Option<u8>) -> Result<Action
     Ok(finish(&outcomes))
 }
 
-fn drop_commit(ctx: &ActionCtx, oid: &str) -> Result<ActionResult, AppError> {
+fn drop_commit(ctx: &ActionCtx, oid: &str, head: &HeadState) -> Result<ActionResult, AppError> {
     checks::verify_commit(ctx, oid)?;
+    // The drop rewrites whatever HEAD is now; bind the exact full HEAD OID and
+    // attached branch from the snapshot, not a re-read.
+    checks::verify_head(ctx, head)?;
     if checks::head_commit(ctx)?.is_none() {
         return Err(fail(ErrorCode::InvalidRequest, "HEAD 无提交，无法丢弃提交"));
     }
