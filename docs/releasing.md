@@ -112,7 +112,7 @@ gh pr create --repo bigtomcat6/treering --base main --head "release/$tag" \
 ```
 
 The base is `main`; the title is exactly the title the `pr-title` check
-validates. Wait for both checks. Do not enable auto-merge. The owner
+validates. Wait for all required checks. Do not enable auto-merge. The owner
 squash-merges manually and, in the squash-merge dialog, sets the squash commit
 subject to exactly `chore(release): prepare $tag`, removing any `(#<pr>)` suffix
 GitHub adds; the release workflow requires that exact subject and a single-parent
@@ -191,8 +191,9 @@ single parent and the exact release title, and that every workspace package
 version matches the tag. `check-release-pr.sh` also proves the commit is the
 exact merge commit of a merged `main` release PR with that title.
 
-- Linux build and verification use hosted `ubuntu-latest`; macOS build, signing
-  and verification use hosted `macos-15`, the only macOS exception.
+- Linux release build and verification use hosted `ubuntu-latest`; macOS
+  release build, signing and verification use hosted `macos-15`. Pull-request
+  CI uses `macos-latest`.
 - Artifacts are `TreeRing-<version>-linux-x86_64.tar.gz` and
   `TreeRing-<version>-macos-universal.dmg` with `.sha256` files. Names carry the
   full tag version; the macOS bundle uses the numeric stable version.
@@ -266,8 +267,8 @@ published release is incomplete. Do not reuse the old version.
 
 - [ ] Owner approved the version, exact commit, tag creation and push.
 - [ ] Release PR has the exact title `chore(release): prepare v<version>`,
-      targets `main`, passed both checks and was squash-merged without auto-merge
-      with the same exact subject and one parent.
+      targets `main`, passed all required checks and was squash-merged without
+      auto-merge with the same exact subject and one parent.
 - [ ] `Cargo.toml` and `Cargo.lock` contain only the three workspace package
       version changes.
 - [ ] `CHANGELOG.md` has one heading for the version, generated groups and every
