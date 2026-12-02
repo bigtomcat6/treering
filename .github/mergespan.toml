@@ -1,0 +1,10 @@
+base = "main"
+queue_label = "queue"
+urgent_label = "urgent"
+required_checks = [
+  "build-and-test",
+  "build-and-test-macos",
+  "cargo-deny",
+]
+timeout_minutes = 60
+same_repo_only = true
