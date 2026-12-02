@@ -55,16 +55,23 @@ fn fresh_environment_child() -> bool {
     }
 
     static NEXT: AtomicUsize = AtomicUsize::new(0);
-    let root = std::env::temp_dir().join(format!(
-        "treering-inline-text-{}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::SeqCst)
-    ));
+    let root = loop {
+        let path = std::env::temp_dir().join(format!(
+            "treering-inline-text-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        match std::fs::create_dir(&path) {
+            Ok(()) => break path,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => panic!("create isolated formatting root: {error}"),
+        }
+    };
     let home = root.join("home");
     let data = root.join("data");
     let tmp = root.join("tmp");
     for directory in [&home, &data, &tmp] {
-        std::fs::create_dir_all(directory).expect("create isolated formatting directory");
+        std::fs::create_dir(directory).expect("create isolated formatting directory");
     }
 
     let output = Command::new(std::env::current_exe().expect("current test executable"))
@@ -291,6 +298,28 @@ fn bidi_controls_are_visible_and_never_become_a_link() {
 }
 
 #[test]
+fn unsafe_urls_keep_surrounding_emphasis_without_linking_any_part() {
+    assert_eq!(
+        runs(
+            "**https://example.com/\u{202e}https://example.org** and _https://example.com/\u{2066}path_"
+        ),
+        vec![
+            (
+                "https://example.com/�https://example.org".to_string(),
+                format(true, false, false),
+                None,
+            ),
+            (" and ".to_string(), PLAIN, None),
+            (
+                "https://example.com/�path".to_string(),
+                format(false, true, false),
+                None,
+            ),
+        ]
+    );
+}
+
+#[test]
 fn known_shortcodes_expand_and_unknown_ones_stay_literal() {
     assert_eq!(rendered(":unknown: :smile: :+1:"), ":unknown: 😄 👍");
     assert_eq!(rendered(":unknown:smile:"), ":unknown:smile:");
@@ -387,6 +416,41 @@ fn byte_cap_never_changes_a_url_destination() {
 }
 
 #[test]
+fn byte_cap_uses_the_same_bracket_balance_as_a_complete_url() {
+    for (url_at_cap, omitted, should_link) in [
+        ("https://example.com/docs", ").", true),
+        ("https://example.com/a_(b)", "). tail", true),
+        ("https://example.com/a_[b]{c}", "]}。", true),
+        ("https://example.com/a_(b", ").", false),
+        ("https://example.com/docs", ").html", false),
+        ("https://example.com/docs", ").\u{202e}", false),
+    ] {
+        let prefix = " ".repeat(MAX_INPUT_BYTES - url_at_cap.len());
+        let inline = InlineText::parse(&format!("{prefix}{url_at_cap}{omitted}"));
+        assert_eq!(&inline.text()[prefix.len()..], url_at_cap);
+        let links: Vec<_> = inline
+            .spans()
+            .iter()
+            .filter_map(|span| span.link.as_deref())
+            .collect();
+        assert_eq!(
+            links,
+            should_link.then_some(url_at_cap).as_slice(),
+            "wrong link for {url_at_cap:?} followed by {omitted:?}"
+        );
+    }
+}
+
+#[test]
+fn an_unproven_url_boundary_beyond_the_lookahead_stays_plain() {
+    let url = "https://example.com/docs";
+    let prefix = " ".repeat(MAX_INPUT_BYTES - url.len());
+    let inline = InlineText::parse(&format!("{prefix}{url}{}", ").".repeat(100)));
+    assert_eq!(&inline.text()[prefix.len()..], url);
+    assert!(inline.spans().iter().all(|span| span.link.is_none()));
+}
+
+#[test]
 fn trailing_unicode_sentence_punctuation_is_not_part_of_a_link() {
     let input = "见 https://example.com/路径。 and https://example.com/文档？";
     assert_eq!(
@@ -435,6 +499,19 @@ fn unmatched_single_marker_inside_bold_stays_literal() {
         runs("***bold italic***"),
         vec![("bold italic".to_string(), format(true, true, false), None,)]
     );
+}
+
+#[test]
+fn a_single_closer_can_end_italic_inside_a_triple_opener() {
+    for input in ["***both* bold**", "___both_ bold__"] {
+        assert_eq!(
+            runs(input),
+            vec![
+                ("both".to_string(), format(true, true, false), None),
+                (" bold".to_string(), format(true, false, false), None),
+            ]
+        );
+    }
 }
 
 #[test]

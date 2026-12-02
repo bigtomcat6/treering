@@ -31,9 +31,8 @@ mod emoji;
 pub const MAX_INPUT_BYTES: usize = 64 * 1024;
 
 const MAX_SHORTCODE_ALIAS_BYTES: usize = 64;
-/// Longest run of trailing punctuation read past the input cap when deciding
-/// whether a URL candidate really ended there. The cap also bounds work, so an
-/// unusually long punctuation run is treated as "not proven" and stays plain.
+/// Longest URL candidate suffix checked past the input cap. If the candidate's
+/// end isn't found within this budget, it stays plain.
 const MAX_URL_BOUNDARY_LOOKAHEAD: usize = 32;
 const CODE_BACKGROUND: u32 = 0x80808024;
 const LINK_COLOR: u32 = 0x3b82f6ff;
@@ -71,10 +70,7 @@ impl InlineText {
     /// Format at most [`MAX_INPUT_BYTES`] of `source`.
     pub fn parse(source: &str) -> Self {
         let cut = truncate_to_char_boundary(source, MAX_INPUT_BYTES);
-        // The text just past the cap decides whether a URL candidate that
-        // reaches the cap is complete or was cut in half.
-        let remainder = (cut.len() < source.len()).then(|| &source[cut.len()..]);
-        let tokens = tokenize(cut, remainder);
+        let tokens = tokenize(cut, source);
         build(tokens)
     }
 
@@ -245,7 +241,7 @@ enum Token {
     Delimiter(Delimiter),
 }
 
-fn tokenize(source: &str, remainder: Option<&str>) -> Vec<Token> {
+fn tokenize(source: &str, full_source: &str) -> Vec<Token> {
     let mut tokens = Vec::new();
     let mut position = 0;
     while position < source.len() {
@@ -256,24 +252,18 @@ fn tokenize(source: &str, remainder: Option<&str>) -> Vec<Token> {
             '*' | '_' => position = tokenize_delimiter(source, position, &mut tokens),
             'h' | 'H' => {
                 if let Some(scan) = scan_url(source, position) {
-                    // A URL candidate that contains a bidi control is never a
-                    // link: its destination would hide behind the visible text.
-                    // The byte cap can also land inside a URL candidate. Only
-                    // link a candidate that is proven complete: either it ended
-                    // inside the cut, or the character just past the cap
-                    // terminates a URL (whitespace, control, or quote).
-                    // Otherwise show the whole raw candidate literally instead
-                    // of opening a destination that differs from the input.
-                    let cut_inside_candidate = scan.raw_end == source.len()
-                        && remainder.is_some_and(|remainder| !starts_url_terminator(remainder));
-                    if scan.has_bidi_control || cut_inside_candidate {
-                        append_text(&mut tokens, &clean_text(&source[position..scan.raw_end]));
-                        position = scan.raw_end;
+                    let complete = scan.raw_end < source.len()
+                        || url_unchanged_at_cap(full_source, position, scan);
+                    let end = if complete { scan.end } else { scan.raw_end };
+                    if scan.has_bidi_control || !complete {
+                        // Consume the unsafe URL as one literal, but leave its
+                        // confirmed trailing punctuation for the formatter.
+                        append_text(&mut tokens, &clean_text(&source[position..end]));
                     } else {
-                        let url = source[position..scan.end].to_string();
+                        let url = source[position..end].to_string();
                         tokens.push(Token::Link { url });
-                        position = scan.end;
                     }
+                    position = end;
                 } else {
                     position = tokenize_literal_char(source, position, &mut tokens);
                 }
@@ -284,31 +274,26 @@ fn tokenize(source: &str, remainder: Option<&str>) -> Vec<Token> {
     tokens
 }
 
-/// Whether the text just past the byte cap proves that a URL candidate ended at
-/// the cap. Whitespace, controls and quotes terminate a candidate outright;
-/// trailing punctuation that would be trimmed from a candidate also proves it
-/// is complete when followed by one of those or by the end of input. Bidi
-/// controls are intentionally not a terminator here: a candidate containing one
-/// is rejected rather than linked. The lookahead is bounded so the cap also
-/// bounds total work; an over-long punctuation run just leaves the candidate
-/// plain.
-fn starts_url_terminator(remainder: &str) -> bool {
-    let mut characters = remainder.chars();
+/// Rescan a candidate that reaches the cap only if we find its full raw end
+/// within the lookahead. The same trim rules must yield the exact same URL end.
+fn url_unchanged_at_cap(source: &str, position: usize, scan: UrlScan) -> bool {
+    let mut characters = source[scan.raw_end..].char_indices();
     for _ in 0..=MAX_URL_BOUNDARY_LOOKAHEAD {
-        match characters.next() {
-            None => return true,
-            Some(character)
-                if character.is_whitespace()
-                    || character.is_control()
-                    || matches!(character, '<' | '>' | '"' | '\'' | '`') =>
-            {
-                return true;
-            }
-            Some(character) if is_url_trailing_punctuation(character) => {}
-            Some(_) => return false,
-        }
+        let end = match characters.next() {
+            None => source.len(),
+            Some((offset, character)) if is_url_terminator(character) => scan.raw_end + offset,
+            Some(_) => continue,
+        };
+        return end == scan.raw_end
+            || scan_url(&source[..end], position).is_some_and(|full| full.end == scan.end);
     }
     false
+}
+
+fn is_url_terminator(character: char) -> bool {
+    character.is_whitespace()
+        || character.is_control()
+        || matches!(character, '<' | '>' | '"' | '\'' | '`')
 }
 
 /// Punctuation that [`scan_url`] always removes from the end of a candidate.
@@ -521,10 +506,7 @@ fn scan_url(source: &str, position: usize) -> Option<UrlScan> {
     let mut has_bidi_control = false;
     while raw_end < source.len() {
         let character = source[raw_end..].chars().next().expect("valid position");
-        if character.is_whitespace()
-            || character.is_control()
-            || matches!(character, '<' | '>' | '"' | '\'' | '`')
-        {
+        if is_url_terminator(character) {
             break;
         }
         has_bidi_control |= is_bidi_control(character);
@@ -553,10 +535,6 @@ fn scan_url(source: &str, position: usize) -> Option<UrlScan> {
         };
         let trim = match last {
             character if is_url_trailing_punctuation(character) => true,
-            ')' if parentheses < 0 => {
-                parentheses += 1;
-                true
-            }
             ')' if parentheses < 0 => {
                 parentheses += 1;
                 true
@@ -617,14 +595,9 @@ fn match_delimiters(tokens: &mut [Token]) {
                 let Some(opener) = opener else {
                     break;
                 };
-                // Pair two markers as bold when both runs can supply two.
-                // A single remaining marker may close a single-marker run, but
-                // it must not take one marker out of a `**` run: that would
-                // turn `**Fix typo* today**` into broken italic and leave the
-                // intended bold unclosed. Leaving it literal keeps the outer
-                // bold pair intact. Triple-marker runs still pair both bold
-                // and italic because the two-marker step runs first.
-                if remaining == 1 && opener.remaining >= 2 {
+                // A lone closer can take the odd marker from `***`, but must
+                // leave a run made up of bold pairs (such as `**`) intact.
+                if remaining == 1 && opener.remaining.is_multiple_of(2) {
                     break;
                 }
                 let open_token = opener.token;
