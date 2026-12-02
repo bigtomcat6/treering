@@ -722,13 +722,12 @@ impl AppState {
     /// Load one more page through the session. Returns false when no more page
     /// can start (no session, no retained query, or already loading).
     pub fn request_more(&mut self, cx: &mut Context<Self>) -> bool {
-        let (Some(session), Some(repo), Some(query_id), Some(current), true) = (
+        let (Some(session), Some(repo), Some(query_id), true) = (
             self.session.clone(),
             self.repo_session.clone(),
             self.repo_session
                 .as_ref()
                 .and_then(|repo| repo.query_id.clone()),
-            self.graph.clone(),
             self.more_available && !self.loading_more && self.has_repo,
         ) else {
             return false;
@@ -737,8 +736,6 @@ impl AppState {
         let revision = self.graph_revision;
         let generation = repo.generation;
         let repo_id = repo.repo_id.clone();
-        let first_parent = self.graph_request.options.first_parent;
-        let path = self.path.display().to_string();
         self.loading_more = true;
         cx.notify();
         self.more_slot.start(
@@ -753,9 +750,6 @@ impl AppState {
                 };
                 let result = session.load_graph(request, cancel)?;
                 let refs = session.retained_native_refs(&repo_id, &result.query_id)?;
-                let _ = &current;
-                let _ = &path;
-                let _ = first_parent;
                 Ok::<_, treering_core::types::AppError>((result, refs))
             },
             move |state, result, cx| state.apply_more(revision, generation, result, cx),
