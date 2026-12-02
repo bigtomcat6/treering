@@ -107,8 +107,7 @@ pub(crate) struct TreeService {
     pub(crate) scans: Arc<Mutex<ScanSlots>>,
     pub(crate) commit: Mutex<()>,
     pub(crate) settings_generation: AtomicU64,
-    /// A browse-only window loads the store through the read-only seam and must
-    /// never persist a scan, expansion or project change.
+    /// Set at bind time, before a writable project store can be opened.
     pub(crate) read_only: std::sync::atomic::AtomicBool,
     #[cfg(debug_assertions)]
     pub(crate) test_budget: Mutex<Option<Duration>>,
@@ -463,9 +462,13 @@ impl Service {
         legacy_path: PathBuf,
     ) -> Result<(), AppError> {
         ProjectTreeStore::validate_new_path(&new_path)?;
+        let _commit = self.tree.commit.lock().unwrap_or_else(|p| p.into_inner());
+        if !self.is_project_tree_read_only() && self.data_dir().is_ok() {
+            return Err(error(ErrorCode::InvalidRequest, "Data storage is already bound for writing."));
+        }
         let mut paths = self.tree.paths.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(existing) = paths.as_ref() {
-            if existing.new_path != new_path || existing.legacy_path != legacy_path {
+            if !self.is_project_tree_read_only() || existing.new_path != new_path || existing.legacy_path != legacy_path {
                 return Err(error(ErrorCode::InvalidRequest, "项目存储已绑定"));
             }
         } else {
@@ -589,7 +592,7 @@ impl Service {
 
     /// Discover and cache one project without touching the store. The result is
     /// visible only to this browse-only window; a later restart rescans.
-    pub fn read_only_scan(&self, project_id: &str) -> Result<ProjectSnapshot, AppError> {
+    pub fn read_only_scan(&self, project_id: &str, cancel: &ReadCancellation) -> Result<ProjectSnapshot, AppError> {
         if !self.is_project_tree_read_only() {
             return Err(error(ErrorCode::InvalidRequest, "项目列表不是只读模式"));
         }
@@ -604,8 +607,7 @@ impl Service {
             (project.root.clone(), project.scan.generation, self.scan_depth())
         };
         let budget = self.tree.budget();
-        let cancel = ReadCancellation::new();
-        let candidate = self.scan_root(&root, max_depth, &budget, &cancel);
+        let candidate = self.scan_root(&root, max_depth, &budget, cancel);
         let active = {
             let session = self.lock()?;
             let active = session.active_snapshot()?;
@@ -627,6 +629,7 @@ impl Service {
         if cache.projects[index].scan.generation != generation {
             return Err(stale());
         }
+        let candidate = if cancel.is_cancelled() { cancelled_candidate(max_depth) } else { candidate };
         let next_generation = next_serial(generation)?;
         let old = cache.projects[index].clone();
         let mut state = candidate.state;

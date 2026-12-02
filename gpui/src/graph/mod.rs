@@ -24,7 +24,7 @@ pub const LIST_HEIGHT: f32 = 680.0;
 pub const HEADER_HEIGHT: f32 = 52.0;
 pub const FOOTER_HEIGHT: f32 = 28.0;
 pub const OVERSCAN: f64 = 4.0;
-/// Hard cap on row elements materialised in one frame.
+/// Row budget before accounting for viewports that need more visible rows.
 pub const ROW_CAP: usize = 64;
 /// Hard cap on painted graph paths in one frame.
 pub const EDGE_CAP: usize = 1024;
@@ -36,7 +36,7 @@ pub(crate) const ROW_STEP: f32 = 16.0;
 pub(crate) const NODE_SIZE: f32 = 7.0;
 
 /// Fixed-row viewport span: `[first, last)` in display order, clamped to the
-/// total and padded by `OVERSCAN` rows on both sides.
+/// total and padded by up to `OVERSCAN` rows on both sides.
 pub(crate) fn visible_row_span(offset: f32, list_height: f32, total: usize) -> (usize, usize) {
     if total == 0 {
         return (0, 0);
@@ -46,7 +46,9 @@ pub(crate) fn visible_row_span(offset: f32, list_height: f32, total: usize) -> (
     let last_visible = ((offset + list_height.max(0.0)) / ROW_HEIGHT).ceil() as usize;
     let overscan = OVERSCAN as usize;
     let first = first_visible.saturating_sub(overscan).min(total);
-    let last = last_visible.saturating_add(overscan).min(total).max(first);
+    // The normal budget may trim overscan, but never a row in the viewport.
+    let budget_end = (first + ROW_CAP).max(last_visible);
+    let last = last_visible.saturating_add(overscan).min(total).min(budget_end).max(first);
     (first, last)
 }
 

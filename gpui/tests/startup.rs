@@ -487,3 +487,33 @@ fn resizing_window_changes_visible_row_count(cx: &mut TestAppContext) {
         "a taller window must show more rows: short={short_rows} restored={restored_rows}"
     );
 }
+
+#[gpui::test]
+fn end_keeps_last_row_visible_when_window_grows_past_row_cap(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(|window, cx| {
+        WindowView::new_loaded("fixture".into(), graph_with_commits(200), Jobs::default(), window, cx)
+    });
+    let graph = view.read_with(cx, |view, _| view.graph());
+    cx.run_until_parked();
+    let list = cx.debug_bounds("treering-list").unwrap();
+    cx.simulate_click(point(list.origin.x + px(10.0), list.origin.y + px(12.0)), Modifiers::none());
+    cx.simulate_keystrokes("end");
+    cx.run_until_parked();
+    for height in [1_900.0, 2_200.0] {
+        cx.simulate_resize(size(px(1280.0), px(height)));
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        let report = graph.read_with(cx, |graph, _| graph.last_render().clone());
+        assert_eq!(report.selected, 199);
+        let list = cx.debug_bounds("treering-list").unwrap();
+        assert!(f32::from(list.size.height) > 64.0 * ROW_HEIGHT, "list did not grow: {:?}", list.size.height);
+        assert_eq!(report.last, 200, "the current frame must contain the last row: {report:?}");
+        let last = cx.debug_bounds("treering-row-199").expect("End must paint the last commit");
+        assert!(last.origin.y >= list.origin.y);
+        assert!(last.origin.y + last.size.height <= list.origin.y + list.size.height + px(0.5));
+        assert!(report.rows <= (f32::from(list.size.height) / ROW_HEIGHT).ceil() as usize + 9);
+        cx.simulate_keystrokes("home end");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("treering-row-199").is_some(), "End must also work from Home in a tall window");
+    }
+}

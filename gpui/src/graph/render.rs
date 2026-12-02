@@ -9,7 +9,7 @@ use gpui::{
 
 use super::{
     ACCENT, DIM, EDGE_CAP, FOOTER_HEIGHT, GRID_OFFSET_X, HEADER_HEIGHT, LANE_COLOURS, LIST_BG,
-    MAX_VISIBLE_LANES, NODE_SIZE, PANEL_BG, ROW_CAP, ROW_HEIGHT, ROW_STEP, RenderReport,
+    MAX_VISIBLE_LANES, NODE_SIZE, PANEL_BG, ROW_HEIGHT, ROW_STEP, RenderReport,
     SELECTED_BG,
 };
 use crate::app_state::GraphDisplay;
@@ -173,8 +173,6 @@ pub(super) fn render_ready(
 ) -> (gpui::AnyElement, RenderReport) {
     let total = graph.commits.len();
     let (first, last) = super::visible_row_span(offset, list_height, total);
-    let first = first.min(total);
-    let last = last.min(total).min(first + ROW_CAP);
     let visible_lanes = graph.layout.lanes.clamp(1, MAX_VISIBLE_LANES);
     let gutter = graph_width(graph.layout.lanes);
 

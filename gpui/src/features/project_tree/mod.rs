@@ -33,7 +33,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Instant;
 
-use treering_core::git::{DiscoveryEnv, Runner};
+use treering_core::exec::CancelToken;
+use treering_core::git::{DiscoveryEnv, ReadCancellation, Runner};
 use treering_core::service::{DropAdmission, PickerLease, Service};
 use treering_core::types::{
     AddProjectResult, AppError, CancelProjectScanRequest, DiscoveryPatch, ErrorCode,
@@ -318,6 +319,7 @@ trait ProjectTreeBackend: Send + Sync {
         &self,
         request: ScanRequest,
         control: Arc<ScanControl>,
+        cancel: CancelToken,
     ) -> Result<ProjectSnapshot, AppError>;
     fn cancel(&self, key: &ScanKey) -> Result<bool, AppError>;
     fn names(&self, keys: &[RepoKey]) -> Result<RepoNamesResult, AppError>;
@@ -330,8 +332,7 @@ trait ProjectTreeBackend: Send + Sync {
     fn remove_project(&self, project_id: &str) -> Result<ProjectSnapshot, AppError>;
     fn scan_depth(&self) -> Result<u8, AppError>;
     fn set_scan_depth(&self, depth: u8) -> Result<u8, AppError>;
-    /// Whether the store is being browsed without the writer lease. Only the
-    /// real backend can report this; fakes remain writable by default.
+    /// Whether the store is being browsed without the writer lease.
     fn read_only(&self) -> bool {
         false
     }
@@ -584,22 +585,11 @@ impl ProjectTreeBackend for CoreBackend {
         &self,
         request: ScanRequest,
         control: Arc<ScanControl>,
+        cancel: CancelToken,
     ) -> Result<ProjectSnapshot, AppError> {
         self.ensure_initialized()?;
         if self.is_read_only() {
-            // Browse-only scans never reach the store. Cancellation is best
-            // effort because the read-only service has no publication slot;
-            // the depth change already revokes its ticket, so the worker still
-            // settles promptly.
-            let key = ScanKey {
-                project_id: request.project_id.clone(),
-                request_id: request.request_id.clone(),
-                generation: request.expected_generation.saturating_add(1),
-            };
-            control.install(key);
-            let result = self.service.read_only_scan(&request.project_id);
-            control.settle();
-            return result;
+            return self.service.read_only_scan(&request.project_id, &ReadCancellation::from(cancel));
         }
         let lease = self.service.begin_tree_scan(&RefreshProjectTreeRequest {
             request_id: request.request_id.clone(),
@@ -919,7 +909,11 @@ impl ProjectTreePanel {
                     format!("Project list unavailable: {}", error.message)
                 };
                 self.set_notice(text.clone(), Tone::Error, cx);
-                self.start_startup_folder_error(&text, cx);
+                // A concurrent save is retryable on Refresh, including the
+                // pending command-line selection.
+                if error.code != ErrorCode::StaleRequest {
+                    self.start_startup_folder_error(&text, cx);
+                }
             }
             Err(error) if error == JobError::Shutdown => {}
             Err(error) => self.set_notice(job_error(error), Tone::Error, cx),
@@ -1123,7 +1117,7 @@ impl ProjectTreePanel {
 
     fn start_refresh(&mut self, cx: &mut Context<Self>) {
         if !self.initialized {
-            self.set_notice("The project list is still loading.", Tone::Info, cx);
+            self.start_initialize(cx);
             return;
         }
         let Some(backend) = self.backend.clone() else {
@@ -1605,8 +1599,8 @@ impl ProjectTreePanel {
             self.scan_slot.start(
                 &jobs,
                 cx,
-                move |_| {
-                    let result = backend.scan(request, control.clone());
+                move |cancel| {
+                    let result = backend.scan(request, control.clone(), cancel);
                     control.settle();
                     result
                 },
@@ -1722,12 +1716,15 @@ impl ProjectTreePanel {
     }
 
     fn cancel_scan(&mut self, cx: &mut Context<Self>) {
-        if self.read_only {
-            return;
-        }
         let Some(active) = self.active_scan.as_mut() else {
             return;
         };
+        if self.read_only {
+            self.scan_slot.request_cancel();
+            active.cancel_notice = Some(StatusMessage { text: "Cancelling scan…".into(), tone: Tone::Info });
+            cx.notify();
+            return;
+        }
         let finishing = "The scan is already finishing; it cannot be cancelled.";
         let (text, tone) = match active.control.request_cancel() {
             ScanPhase::CancelQueued => (
@@ -2096,17 +2093,9 @@ impl ProjectTreePanel {
     }
 
     fn schedule_depth_rescan(&mut self, cx: &mut Context<Self>) {
-        // A depth change revokes the in-flight scan's publication ticket in
-        // core. Do not drop its receiver or start the replacement yet: the old
-        // worker still owns the core scan slot until it returns, so a new scan
-        // would be refused as Busy. Signal best-effort cancellation, keep the
-        // slot alive, and let `finish_scan` release it and refresh the list.
+        // The depth worker already revoked and signalled the in-flight scan.
+        // Keep its receiver until the worker releases the core slot.
         if self.active_scan.is_some() {
-            if let Some(active) = self.active_scan.as_ref() {
-                if let Some(backend) = &self.backend {
-                    let _ = backend.cancel(&active.key);
-                }
-            }
             self.depth_rescan_pending = true;
         } else {
             self.start_refresh(cx);
@@ -2272,14 +2261,14 @@ impl Render for ProjectTreePanel {
             );
         }
 
-        if self.backend.is_some() && self.initialized {
+        if self.backend.is_some() && (self.initialized || !self.loading) {
             let mut controls = div()
                 .flex()
                 .items_center()
                 .gap_1()
                 .h(px(24.0))
                 .px_2();
-            if !self.read_only {
+            if self.initialized && !self.read_only {
                 controls = controls.child(
                     div()
                         .id("pt-add")
@@ -2308,7 +2297,7 @@ impl Render for ProjectTreePanel {
                             cx.listener(|this, _: &ClickEvent, _, cx| this.start_refresh(cx)),
                         ),
                 );
-            if self.active_scan.is_some() && !self.read_only {
+            if self.active_scan.is_some() {
                 controls = controls.child(
                     div()
                         .id("pt-cancel")
@@ -2379,7 +2368,7 @@ impl Render for ProjectTreePanel {
                     .child(if self.loading {
                         "Loading projects…"
                     } else {
-                        "The project list is unavailable; see the message above."
+                        "The project list is unavailable. Select Refresh to try again."
                     }),
             );
         } else if self.projects.is_empty() {
@@ -2991,7 +2980,8 @@ mod tests {
         busy_starts: AtomicUsize,
         expanded_calls: AtomicUsize,
         after_depth: Mutex<Option<ProjectSnapshot>>,
-        revoke_scan_on_cancel: bool,
+        revoke_scan_on_depth: bool,
+        browse_only: bool,
         last_expanded: Mutex<Option<bool>>,
         expanded_gate: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
     }
@@ -3032,7 +3022,8 @@ mod tests {
                 busy_starts: AtomicUsize::new(0),
                 expanded_calls: AtomicUsize::new(0),
                 after_depth: Mutex::new(None),
-                revoke_scan_on_cancel: false,
+                revoke_scan_on_depth: false,
+                browse_only: false,
                 last_expanded: Mutex::new(None),
                 expanded_gate: Mutex::new(None),
             }
@@ -3055,12 +3046,16 @@ mod tests {
         }
 
         fn with_revoked_scan(mut self) -> Self {
-            self.revoke_scan_on_cancel = true;
+            self.revoke_scan_on_depth = true;
             self
         }
     }
 
     impl ProjectTreeBackend for FakeBackend {
+        fn read_only(&self) -> bool {
+            self.browse_only
+        }
+
         fn initialize(&self) -> Result<ProjectSnapshot, AppError> {
             Ok(self.initial.lock().unwrap().clone())
         }
@@ -3120,6 +3115,9 @@ mod tests {
                 .as_ref()
                 .cloned()
                 .unwrap_or_else(|| self.initial.lock().unwrap().clone());
+            if self.revoke_scan_on_depth && self.scan_inflight.load(Ordering::SeqCst) {
+                self.cancelled.store(true, Ordering::SeqCst);
+            }
             Ok(depth)
         }
 
@@ -3127,6 +3125,7 @@ mod tests {
             &self,
             request: ScanRequest,
             control: Arc<ScanControl>,
+            cancel: CancelToken,
         ) -> Result<ProjectSnapshot, AppError> {
             // A real core scan claims a single publication slot. A replacement
             // admitted while one is in flight is refused as Busy; the fixture
@@ -3160,7 +3159,7 @@ mod tests {
             if let Some(release) = self.release.lock().unwrap().take() {
                 let _ = release.recv_timeout(Duration::from_secs(10));
             }
-            if self.revoke_scan_on_cancel && self.cancelled.load(Ordering::SeqCst) {
+            if self.revoke_scan_on_depth && self.cancelled.load(Ordering::SeqCst) {
                 return Err(AppError::new(
                     "",
                     ErrorCode::StaleRequest,
@@ -3168,7 +3167,7 @@ mod tests {
                     true,
                 ));
             }
-            if self.cancelled.load(Ordering::SeqCst) {
+            if self.cancelled.load(Ordering::SeqCst) || (self.browse_only && cancel.is_cancelled()) {
                 Ok(self.after_scan.lock().unwrap().clone())
             } else if self.after_depth.lock().unwrap().is_some() {
                 Ok(self.after_depth.lock().unwrap().clone().unwrap())
@@ -3499,6 +3498,30 @@ mod tests {
                 .is_some_and(|notice| notice.text.contains("cancelled"))),
             "a cancelled scan must be visible"
         );
+    }
+
+    #[gpui::test]
+    fn browse_scan_can_be_cancelled(cx: &mut TestAppContext) {
+        let project = |generation, state, reason| {
+            project_info("project_1", "fixture", "/fixture", true, generation,
+                scan_info(generation, state, 0, reason))
+        };
+        let initial = snapshot(1, vec![project(0, ScanState::Unscanned, None)], None);
+        let cancelled = snapshot(2, vec![project(1, ScanState::Cancelled, Some(ScanReason::Cancelled))], None);
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let mut fake = FakeBackend::new(initial, cancelled, Some(started_tx), Some(release_rx), None);
+        fake.browse_only = true;
+        let state = state_for(cx);
+        let (panel, cx) = mount_panel(cx, state, Arc::new(fake));
+        load_panel(cx, &panel);
+        started_rx.recv_timeout(Duration::from_secs(5)).expect("browse scan started");
+        cx.run_until_parked();
+        click(cx, "treering-project-tree-cancel");
+        release_tx.send(()).unwrap();
+        wait_for(cx, &panel, |panel| panel.active_scan.is_none()
+            && panel.projects[0].scan.state == ScanState::Cancelled);
+        assert!(cx.debug_bounds("treering-project-tree-read-only").is_some());
     }
 
     #[gpui::test]
@@ -4356,14 +4379,9 @@ mod tests {
             .expect("the first scan must start");
 
         click(cx, "treering-project-tree-depth-inc");
-        // The depth save must not admit a replacement while the old scan still
-        // owns the core slot. Give the worker time to reach the Busy branch if
-        // the panel wrongly dropped the receiver and started early.
-        for _ in 0..20 {
-            cx.executor().advance_clock(Duration::from_millis(20));
-            cx.run_until_parked();
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        // Observe delivery of the depth save before releasing the scan.
+        wait_for(cx, &panel, |panel| panel.depth == 4 && !panel.depth_busy);
+        assert_eq!(fake.scan_starts.load(Ordering::SeqCst), 1);
         assert_eq!(
             fake.busy_starts.load(Ordering::SeqCst),
             0,
@@ -4374,18 +4392,13 @@ mod tests {
             1,
             "the depth save must still commit while the scan is in flight"
         );
+        assert_eq!(fake.cancels.load(Ordering::SeqCst), 0, "depth already cancelled from the worker");
         assert!(
             panel.read_with(cx, |panel, _| panel.active_scan.is_some()),
             "the in-flight scan must stay tracked until it settles"
         );
 
         release_tx.send(()).unwrap();
-        wait_for(cx, &panel, |panel| {
-            panel.depth == 4
-                && !panel.depth_busy
-                && panel.active_scan.is_none()
-                && panel.projects[0].scan.max_depth == Some(3)
-        });
         // The in-flight scan was revoked by the depth commit and settled as a
         // stale result. The replacement scan must then run under the new depth
         // and publish its snapshot without a Busy error.
@@ -4783,9 +4796,10 @@ mod tests {
         let data = temp.path.join("data");
         let first = Arc::new(CoreBackend::new(data.clone()));
         first.initialize().expect("first writer must load");
+        let saved = fs::read(data.join("project-tree.json")).unwrap();
         fs::write(data.join("project-tree.json"), b"not a project tree").unwrap();
 
-        let second = Arc::new(CoreBackend::new(data));
+        let second = Arc::new(CoreBackend::new(data.clone()));
         let error = second.initialize().unwrap_err();
         assert_eq!(
             error.code,
@@ -4818,6 +4832,10 @@ mod tests {
             }),
             "a non-contention read error must be reported distinctly"
         );
+        fs::write(data.join("project-tree.json"), saved).unwrap();
+        cx.run_until_parked();
+        click(cx, "treering-project-tree-refresh");
+        wait_for(cx, &panel, |panel| panel.initialized && panel.read_only);
     }
 
     #[gpui::test]
