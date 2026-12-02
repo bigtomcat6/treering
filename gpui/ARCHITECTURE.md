@@ -137,13 +137,17 @@ Read through getters. Mutate only through:
   defers the refresh; the pending request drains exactly once when the read or
   action settles. A failed refresh keeps the visible page, sets `graph_stale()`,
   posts `Repository changed; refresh failed: <reason>` with a footer Retry, and
-  keeps the old `GraphResult::requested_count` (capped at 100000) for the retry.
+  keeps the loaded commit count (capped at 100000) for the retry. If metadata
+  revoked the core binding, Retry revalidates the prior registry leaf and
+  publishes a new binding only if the repository selection is still current.
   A repository switch cancels the debounce and every pending read.
 - `begin_graph_load(graph_revision)` claims one page read for that revision and
-  returns the count it must use: the retained page's `requested_count` for a
-  refresh, otherwise `paging.initial_count`. `fail_graph_load(graph_revision,
+  returns the count it must use: the retained page's loaded commit count for a
+  refresh, otherwise `paging.initial_count` (also used for an empty page).
+  `fail_graph_load(graph_revision,
   reason, cx)` reports a failed current read. `publish_graph` and
-  `publish_session_graph` remain revision-gated and clear the stale flag.
+  `publish_session_graph` remain revision-gated. Only a live read can clear the
+  stale flag, and only if no newer refresh is pending.
 - `finish_action(repo_epoch, refresh_needed, cx)` is the one post-action owner:
   it releases the action flag and starts or coalesces exactly one refresh. An
   action end and a notice that arrived during the action never read twice.

@@ -521,7 +521,7 @@ fn refresh_keeps_the_selected_commit_and_loaded_row_count(cx: &mut TestAppContex
 
     fixture.commit("new-tip");
     fixture.notice(1, cx);
-    fixture.settle_refresh(cx, 6);
+    fixture.settle_refresh(cx, 5);
     assert_eq!(
         state.read_with(cx, |state, _| state.selected_oid().map(str::to_string)),
         selected,
@@ -529,13 +529,13 @@ fn refresh_keeps_the_selected_commit_and_loaded_row_count(cx: &mut TestAppContex
     );
     assert_eq!(
         state.read_with(cx, |state, _| state.graph().unwrap().commits.len()),
-        6,
-        "the refresh re-reads the retained count, not the initial preference"
+        loaded,
+        "the refresh keeps the number of loaded commits"
     );
     assert_eq!(
         state.read_with(cx, |state, _| state.core_graph().unwrap().requested_count),
-        requested,
-        "the accumulated requested count survives the refresh"
+        loaded,
+        "the read uses the actual loaded count, not the previous request size"
     );
 }
 
@@ -584,9 +584,24 @@ fn notice_and_paging_interleave_without_losing_either_read(cx: &mut TestAppConte
     let _lock = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let fixture = Fixture::new(cx, "paging-interleave", 6);
     let state = fixture.state.clone();
-    assert!(state.update(cx, |state, cx| state.request_more(cx)));
     fixture.commit("new-tip");
+    let tip = git(&fixture.repo, &fixture.home, &["rev-parse", "HEAD"]);
     fixture.notice(1, cx);
+    assert!(state.update(cx, |state, cx| state.request_more(cx)));
+    // Deliver More before the debounce expires. Its frozen roots cannot cover
+    // this notice even though the appended page is useful to the reader.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !fixture.jobs.is_finished() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    cx.executor().advance_clock(Duration::from_millis(40));
+    cx.run_until_parked();
+    state.read_with(cx, |state, _| {
+        assert!(!state.loading_more());
+        assert_eq!(state.graph().unwrap().commits.len(), 6);
+        assert!(state.graph_stale(), "a frozen result cannot cover a live notice");
+    });
     for _ in 0..40 {
         cx.executor().advance_clock(Duration::from_millis(20));
         cx.run_until_parked();
@@ -607,9 +622,182 @@ fn notice_and_paging_interleave_without_losing_either_read(cx: &mut TestAppConte
     );
     assert_eq!(
         state.read_with(cx, |state, _| state.graph().unwrap().commits.len()),
-        7,
-        "both the appended page and the new tip are visible"
+        6,
+        "the live refresh retains the appended page size"
     );
+    assert_eq!(state.read_with(cx, |state, _| state.graph().unwrap().commits[0].hash.clone()), tip);
+}
+
+fn click(cx: &mut gpui::VisualTestContext, selector: &'static str) {
+    let bounds = cx.debug_bounds(selector).unwrap_or_else(|| panic!("missing {selector}"));
+    cx.simulate_click(bounds.center(), gpui::Modifiers::none());
+    cx.run_until_parked();
+}
+
+fn flush_workers(cx: &mut TestAppContext, jobs: &Jobs) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !jobs.is_finished() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    cx.executor().advance_clock(Duration::from_millis(40));
+    cx.run_until_parked();
+}
+
+fn mounted_fixture<'a>(
+    cx: &'a mut TestAppContext, fixture: &Fixture,
+) -> (gpui::Entity<AppState>, &'a mut gpui::VisualTestContext) {
+    let (window, cx) = cx.add_window_view(|window, cx| {
+        treering::view::WindowView::new_launch_with_session(
+            None, fixture.session.clone(), fixture.jobs.clone(), window, cx,
+        )
+    });
+    let state = window.read_with(cx, |view, _| view.state());
+    state.update(cx, |state, cx| {
+        state.open_session_repo(fixture.repo.clone(), fixture.repo_id.clone(), None, cx)
+    });
+    publish_first_page(&state, &fixture.session, &fixture.repo_id, 2, cx);
+    (state, cx)
+}
+
+#[gpui::test]
+fn notice_disables_mounted_menu_and_preexisting_confirmation(cx: &mut TestAppContext) {
+    let _lock = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let fixture = Fixture::new(cx, "stale-mounted-action", 2);
+    let (state, cx) = mounted_fixture(cx, &fixture);
+    let open_menu = |cx: &mut gpui::VisualTestContext| {
+        state.update(cx, |s, cx| {
+            let oid = s.selected_oid().unwrap().to_owned();
+            assert!(s.emit_context_target(s.graph_revision(), &oid, None, gpui::point(gpui::px(260.), gpui::px(110.)), cx));
+        });
+        flush_workers(cx, &fixture.jobs);
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("treering-action-menu").is_some());
+    };
+    open_menu(cx);
+    click(cx, "treering-action-item-0");
+    click(cx, "treering-action-trust");
+    state.update(cx, |s, cx| {
+        s.deliver_notice_for_test(Notice::RepoChanged { repo_id: fixture.repo_id.clone(), revision: 1 }, cx);
+    });
+    click(cx, "treering-action-submit");
+    assert!(!state.read_with(cx, |s, _| s.action_running()));
+    assert_eq!(git(&fixture.repo, &fixture.home, &["symbolic-ref", "HEAD"]), "refs/heads/main");
+    click(cx, "treering-action-cancel");
+
+    // This menu is prepared from the retained snapshot; keep virtual time
+    // inside the debounce while its worker finishes.
+    open_menu(cx);
+    click(cx, "treering-action-item-0");
+    assert!(cx.debug_bounds("treering-action-menu").is_some());
+    assert!(!state.read_with(cx, |s, _| s.action_running()));
+}
+
+#[gpui::test]
+fn cancelling_stale_force_confirmation_drains_one_retained_refresh(cx: &mut TestAppContext) {
+    let _lock = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let fixture = Fixture::new(cx, "stale-force-confirmation", 2);
+    fixture.session.service().set_user_env(treering_core::exec::UserEnv::for_test(
+        &fixture.home, &fixture.home.join(".gitconfig"), &git_binary(),
+    ));
+    git(&fixture.repo, &fixture.home, &["switch", "-qc", "unmerged", "HEAD^"]);
+    fixture.commit("unmerged-tip");
+    let oid = git(&fixture.repo, &fixture.home, &["rev-parse", "HEAD"]);
+    git(&fixture.repo, &fixture.home, &["switch", "-q", "main"]);
+    let (state, cx) = mounted_fixture(cx, &fixture);
+    state.update(cx, |s, cx| {
+        assert!(s.emit_context_target(s.graph_revision(), &oid, Some(b"refs/heads/unmerged".to_vec()), gpui::point(gpui::px(260.), gpui::px(110.)), cx));
+    });
+    flush_workers(cx, &fixture.jobs);
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    click(cx, "treering-action-item-2");
+    click(cx, "treering-action-trust");
+    click(cx, "treering-action-submit");
+    assert!(state.read_with(cx, |s, _| s.action_running()), "the branch deletion entered the worker");
+    flush_workers(cx, &fixture.jobs);
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("treering-action-force-delete").is_some(), "expected force confirmation; error panel: {:?}", cx.debug_bounds("treering-action-error"));
+    state.update(cx, |s, cx| {
+        s.deliver_notice_for_test(Notice::RepoChanged { repo_id: fixture.repo_id.clone(), revision: 100 }, cx);
+    });
+    cx.executor().advance_clock(Duration::from_millis(320));
+    cx.run_until_parked();
+    assert_eq!(state.read_with(cx, |s, _| s.refresh_read_count()), 0);
+    click(cx, "treering-action-force-delete");
+    assert!(state.read_with(cx, |s, _| s.action_running()));
+    click(cx, "treering-action-keep-branch");
+    assert!(!state.read_with(cx, |s, _| s.action_running()));
+    assert_eq!(state.read_with(cx, |s, _| s.graph().unwrap().commits.len()), 2);
+    settle(cx, Duration::from_secs(15), |cx| {
+        state.read_with(cx, |s, _| (!s.graph_stale()).then_some(()))
+    });
+    assert_eq!(state.read_with(cx, |s, _| s.refresh_read_count()), 1);
+    assert_eq!(git(&fixture.repo, &fixture.home, &["rev-parse", "unmerged"]), oid);
+}
+
+#[gpui::test]
+fn footer_retry_reopens_only_the_restored_registry_binding(cx: &mut TestAppContext) {
+    let _lock = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let fixture = Fixture::new(cx, "revoked-retry", 2);
+    let (state, cx) = mounted_fixture(cx, &fixture);
+    state.update(cx, |s, cx| {
+        let mut query = s.graph_query().clone();
+        query.branches = Some(vec![b"refs/heads/main".to_vec()]);
+        assert!(s.set_graph_query(query, cx));
+    });
+    settle(cx, Duration::from_secs(15), |cx| {
+        state.read_with(cx, |s, _| s.core_graph()).map(|_| ())
+    });
+    let selected = state.read_with(cx, |s, _| s.selected_oid().unwrap().to_owned());
+    let metadata = fixture.repo.join(".git");
+    let moved = fixture._temp.0.join("saved-metadata");
+    std::fs::rename(&metadata, &moved).unwrap();
+    state.update(cx, |state, cx| state.refresh_now(cx));
+    settle(cx, Duration::from_secs(15), |cx| {
+        state.read_with(cx, |s, _| s.can_retry_refresh()).then_some(())
+    });
+    let query = state.read_with(cx, |s, _| s.core_graph().unwrap().query_id.clone());
+    assert!(fixture.session.retained_native_refs(&fixture.repo_id, &query).is_err());
+    state.read_with(cx, |s, _| {
+        assert!(s.graph_stale());
+        assert_eq!(s.graph().unwrap().commits.len(), 2);
+        assert_eq!(s.selected_oid(), Some(selected.as_str()));
+    });
+    // A newly initialized repository at the same path is not the binding that
+    // the user selected. Recovery needs the original metadata identity.
+    git(&fixture.repo, &fixture.home, &["init", "-q", "-b", "main"]);
+    assert!(matches!(
+        fixture.session.service().prepare_project_reopen(&fixture.repo_id, Default::default()),
+        Err(error) if error.code == treering_core::types::ErrorCode::RepositoryChanged
+    ));
+    std::fs::remove_dir_all(&metadata).unwrap();
+    std::fs::rename(&moved, &metadata).unwrap();
+    let cancel = treering_core::exec::CancelToken::new();
+    let candidate = fixture.session.service()
+        .prepare_project_reopen(&fixture.repo_id, cancel.clone()).unwrap().unwrap();
+    cancel.cancel();
+    assert!(matches!(
+        fixture.session.service().publish_project_open(candidate),
+        Err(error) if error.code == treering_core::types::ErrorCode::Cancelled
+    ));
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    click(cx, "treering-status-retry");
+    settle(cx, Duration::from_secs(15), |cx| {
+        state.read_with(cx, |s, _| {
+            (!s.graph_stale() || s.refresh_failure().is_some_and(|text| text.contains("No current graph reference catalog"))).then_some(())
+        })
+    });
+    state.read_with(cx, |s, _| {
+        assert!(!s.can_retry_refresh(), "{:?}", s.refresh_failure());
+        assert_ne!(s.repo_session().unwrap().repo_id, fixture.repo_id);
+        assert_eq!(s.graph_query().branches, Some(vec![b"refs/heads/main".to_vec()]));
+        assert_eq!(s.graph().unwrap().commits.len(), 2);
+        assert_eq!(s.selected_oid(), Some(selected.as_str()));
+    });
 }
 
 #[gpui::test]
