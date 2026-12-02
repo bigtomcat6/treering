@@ -206,9 +206,10 @@ impl CoreSession {
                 )
                 .map_err(|error| SessionError::Storage(error.message))?;
         }
-        service
-            .bootstrap()
-            .map_err(|error| SessionError::Storage(error.message))?;
+        // Git discovery is a read-only probe. A missing or unsupported Git is
+        // reported by the graph empty state when a repository is opened, not
+        // treated as a storage failure of the whole session.
+        let _ = service.bootstrap();
         let preferences = service
             .get_settings(GetSettingsRequest {
                 request_id: "session-load".into(),

@@ -631,7 +631,9 @@ impl ProjectTreeBackend for CoreBackend {
         // A fixture backend may have bound the store without discovering Git
         // yet. This is a read-only probe and is retried only when missing.
         if self.service.current_git().is_none() {
-            self.service.bootstrap()?;
+            // A production session already bootstrapped. The fixture backend
+            // may not have; retry discovery once before reporting no Git.
+            let _ = self.service.bootstrap();
         }
         let lease = self.service.begin_open(project_id, repository_id)?;
         Ok(Some(
@@ -1244,6 +1246,8 @@ impl ProjectTreePanel {
             return;
         }
         if self.read_only {
+            // Read-only mode makes the add affordance visibly unavailable; a
+            // click that still arrives explains why nothing will change.
             self.set_notice(in_use_message(), Tone::Info, cx);
             return;
         }
