@@ -105,6 +105,8 @@ pub struct RowsPreferences {
     pub show_remote_branches: bool,
     pub show_tags: bool,
     pub first_parent_only: bool,
+    pub mute_merge_commits: bool,
+    pub mute_non_ancestors: bool,
 }
 
 impl Default for RowsPreferences {
@@ -115,8 +117,85 @@ impl Default for RowsPreferences {
             show_remote_branches: true,
             show_tags: true,
             first_parent_only: false,
+            mute_merge_commits: false,
+            mute_non_ancestors: false,
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
+pub struct GraphPreferences {
+    pub show_stashes: bool,
+    pub show_uncommitted: bool,
+    pub show_untracked: bool,
+    pub show_remote_heads: bool,
+    pub include_reflogs: bool,
+    pub use_mailmap: bool,
+    pub show_tag_only_commits: bool,
+}
+
+impl Default for GraphPreferences {
+    fn default() -> Self {
+        Self {
+            show_stashes: true,
+            show_uncommitted: true,
+            show_untracked: true,
+            show_remote_heads: true,
+            include_reflogs: false,
+            use_mailmap: false,
+            show_tag_only_commits: true,
+        }
+    }
+}
+
+mod paging_initial_count {
+    use super::*;
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<usize, D::Error> {
+        usize::deserialize(d)
+            .map_err(|_| serde::de::Error::custom("invalid paging.initialCount"))
+    }
+}
+
+mod paging_more_count {
+    use super::*;
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<usize, D::Error> {
+        usize::deserialize(d)
+            .map_err(|_| serde::de::Error::custom("invalid paging.moreCount"))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
+pub struct PagingPreferences {
+    #[serde(deserialize_with = "paging_initial_count::deserialize")]
+    pub initial_count: usize,
+    #[serde(deserialize_with = "paging_more_count::deserialize")]
+    pub more_count: usize,
+    pub auto_load: bool,
+}
+
+impl Default for PagingPreferences {
+    fn default() -> Self { Self { initial_count: 2_000, more_count: 2_000, auto_load: true } }
+}
+
+strict_scalar! {
+#[serde(rename_all = "lowercase")]
+enum FileView "FileView" { Tree, List }
+}
+impl Default for FileView {
+    fn default() -> Self { Self::Tree }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
+pub struct DetailsPreferences {
+    pub file_view: FileView,
+    pub compact_folders: bool,
+}
+
+impl Default for DetailsPreferences {
+    fn default() -> Self { Self { file_view: FileView::Tree, compact_folders: true } }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -150,6 +229,9 @@ pub struct Preferences {
     pub rows: RowsPreferences,
     pub search: SearchPreferences,
     pub discovery: DiscoveryPreferences,
+    pub graph: GraphPreferences,
+    pub paging: PagingPreferences,
+    pub details: DetailsPreferences,
 }
 
 impl Preferences {
@@ -166,6 +248,8 @@ impl Preferences {
             if let Some(value) = rows.show_remote_branches { self.rows.show_remote_branches = value; }
             if let Some(value) = rows.show_tags { self.rows.show_tags = value; }
             if let Some(value) = rows.first_parent_only { self.rows.first_parent_only = value; }
+            if let Some(value) = rows.mute_merge_commits { self.rows.mute_merge_commits = value; }
+            if let Some(value) = rows.mute_non_ancestors { self.rows.mute_non_ancestors = value; }
         }
         if let Some(search) = &patch.search {
             if let Some(value) = &search.find_shortcut { self.search.find_shortcut.clone_from(value); }
@@ -174,6 +258,49 @@ impl Preferences {
         }
         if let Some(discovery) = &patch.discovery {
             if let Some(value) = discovery.scan_depth { self.discovery.scan_depth = value; }
+        }
+        if let Some(graph) = &patch.graph {
+            if let Some(value) = graph.show_stashes { self.graph.show_stashes = value; }
+            if let Some(value) = graph.show_uncommitted { self.graph.show_uncommitted = value; }
+            if let Some(value) = graph.show_untracked { self.graph.show_untracked = value; }
+            if let Some(value) = graph.show_remote_heads { self.graph.show_remote_heads = value; }
+            if let Some(value) = graph.include_reflogs { self.graph.include_reflogs = value; }
+            if let Some(value) = graph.use_mailmap { self.graph.use_mailmap = value; }
+            if let Some(value) = graph.show_tag_only_commits { self.graph.show_tag_only_commits = value; }
+        }
+        if let Some(paging) = &patch.paging {
+            if let Some(value) = paging.initial_count { self.paging.initial_count = value; }
+            if let Some(value) = paging.more_count { self.paging.more_count = value; }
+            if let Some(value) = paging.auto_load { self.paging.auto_load = value; }
+        }
+        if let Some(details) = &patch.details {
+            if let Some(value) = details.file_view { self.details.file_view = value; }
+            if let Some(value) = details.compact_folders { self.details.compact_folders = value; }
+        }
+    }
+
+    /// The graph request options owned by preferences alone. Repository
+    /// overrides and the toolbar's remote toggle are applied by
+    /// `crate::settings::graph_options`.
+    pub fn graph_options(&self) -> GraphOptions {
+        GraphOptions {
+            order: match self.timeline.commit_order {
+                CommitOrder::Date => GraphOrder::Date,
+                CommitOrder::AuthorDate => GraphOrder::AuthorDate,
+                CommitOrder::Topo => GraphOrder::Topo,
+            },
+            first_parent: self.rows.first_parent_only,
+            include_reflogs: self.graph.include_reflogs,
+            show_remote_branches: self.rows.show_remote_branches,
+            hidden_remotes: Vec::new(),
+            show_remote_heads: self.graph.show_remote_heads,
+            show_tags: self.rows.show_tags,
+            show_commits_only_referenced_by_tags: self.graph.show_tag_only_commits,
+            show_stashes: self.graph.show_stashes,
+            show_uncommitted: self.graph.show_uncommitted,
+            show_untracked: self.graph.show_untracked,
+            use_mailmap: self.graph.use_mailmap,
+            timestamp_source: self.timeline.timestamp_source,
         }
     }
 }
@@ -194,6 +321,8 @@ pub struct RowsPatch {
     #[serde(skip_serializing_if = "Option::is_none")] pub show_remote_branches: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")] pub show_tags: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")] pub first_parent_only: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")] pub mute_merge_commits: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")] pub mute_non_ancestors: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -212,11 +341,41 @@ pub struct DiscoveryPatch {
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields, default)]
+pub struct GraphPatch {
+    #[serde(skip_serializing_if = "Option::is_none")] pub show_stashes: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")] pub show_uncommitted: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")] pub show_untracked: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")] pub show_remote_heads: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")] pub include_reflogs: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")] pub use_mailmap: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")] pub show_tag_only_commits: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
+pub struct PagingPatch {
+    #[serde(skip_serializing_if = "Option::is_none")] pub initial_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")] pub more_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")] pub auto_load: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
+pub struct DetailsPatch {
+    #[serde(skip_serializing_if = "Option::is_none")] pub file_view: Option<FileView>,
+    #[serde(skip_serializing_if = "Option::is_none")] pub compact_folders: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
 pub struct PreferencesPatch {
     #[serde(skip_serializing_if = "Option::is_none")] pub timeline: Option<TimelinePatch>,
     #[serde(skip_serializing_if = "Option::is_none")] pub rows: Option<RowsPatch>,
     #[serde(skip_serializing_if = "Option::is_none")] pub search: Option<SearchPatch>,
     #[serde(skip_serializing_if = "Option::is_none")] pub discovery: Option<DiscoveryPatch>,
+    #[serde(skip_serializing_if = "Option::is_none")] pub graph: Option<GraphPatch>,
+    #[serde(skip_serializing_if = "Option::is_none")] pub paging: Option<PagingPatch>,
+    #[serde(skip_serializing_if = "Option::is_none")] pub details: Option<DetailsPatch>,
 }
 
 strict_request! {

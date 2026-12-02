@@ -1122,6 +1122,30 @@ fn ref_moved_before_preparation_is_rejected_without_a_confirmation(cx: &mut Test
 }
 
 #[gpui::test]
+fn preview_preparation_never_requires_worktree_status(cx: &mut TestAppContext) {
+    let fixture = Fixture::new();
+    let head = fixture.commit_file("a.txt", b"one\n", "one");
+    let harness = Harness::new(&fixture, cx);
+    let options = harness.state.read_with(cx, |state, _| state.graph_query().options.clone());
+    assert!(options.show_uncommitted, "the browser query may show worktree rows");
+    // A dirty worktree would make a status read return an uncommitted summary.
+    // The history-only action preview must not perform that read.
+    std::fs::write(fixture.repo.join("a.txt"), b"dirty\n").unwrap();
+    let prepared = harness
+        .engine
+        .prepare(
+            &fixture.repo,
+            &options,
+            &harness.commit_target(&head, cx),
+            None,
+            Default::default(),
+        )
+        .expect("action preview must not read worktree status");
+    assert!(prepared.graph.uncommitted.is_none(), "preview must not read worktree status");
+    assert!(prepared.graph.commits.iter().any(|commit| commit.hash == head));
+}
+
+#[gpui::test]
 fn ref_moved_after_preparation_is_rejected_before_write(cx: &mut TestAppContext) {
     let fixture = Fixture::new();
     let old = fixture.commit_file("base.txt", b"base\n", "base");

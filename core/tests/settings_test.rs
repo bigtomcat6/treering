@@ -250,6 +250,8 @@ fn duplicate_native_fields_are_rejected_without_overwriting() {
         br#"{"version":1,"rows":{"showAuthor":null,"showAuthor":false}}"#,
         br#"{"version":1,"search":{"findShortcut":"BAD","findShortcut":"A"}}"#,
         br#"{"version":1,"discovery":{"scanDepth":99,"scanDepth":4}}"#,
+        br#"{"version":1,"paging":{"initialCount":1,"initialCount":2}}"#,
+        br#"{"version":1,"paging":{"moreCount":1,"moreCount":2}}"#,
     ] {
         let dir = TestRepo::empty();
         std::fs::create_dir_all(&dir.root).unwrap();
@@ -448,4 +450,322 @@ fn bootstrap_has_no_derived_defaults_dto() {
     let s = service();
     let value = serde_json::to_value(s.bootstrap().unwrap()).unwrap();
     assert!(value.get("defaults").is_none(), "the dead bootstrap defaults DTO is removed");
+}
+
+fn patch_graph(
+    show_stashes: Option<bool>, show_uncommitted: Option<bool>, show_untracked: Option<bool>,
+    show_remote_heads: Option<bool>, include_reflogs: Option<bool>, use_mailmap: Option<bool>,
+    show_tag_only_commits: Option<bool>,
+) -> PreferencesPatch {
+    PreferencesPatch {
+        graph: Some(GraphPatch {
+            show_stashes, show_uncommitted, show_untracked, show_remote_heads,
+            include_reflogs, use_mailmap, show_tag_only_commits,
+        }),
+        ..PreferencesPatch::default()
+    }
+}
+
+fn patch_paging(initial_count: Option<usize>, more_count: Option<usize>, auto_load: Option<bool>) -> PreferencesPatch {
+    PreferencesPatch {
+        paging: Some(PagingPatch { initial_count, more_count, auto_load }),
+        ..PreferencesPatch::default()
+    }
+}
+
+fn patch_details(file_view: Option<FileView>, compact_folders: Option<bool>) -> PreferencesPatch {
+    PreferencesPatch {
+        details: Some(DetailsPatch { file_view, compact_folders }),
+        ..PreferencesPatch::default()
+    }
+}
+
+fn patch_rows_mute(mute_merge_commits: Option<bool>, mute_non_ancestors: Option<bool>) -> PreferencesPatch {
+    PreferencesPatch {
+        rows: Some(RowsPatch { mute_merge_commits, mute_non_ancestors, ..RowsPatch::default() }),
+        ..PreferencesPatch::default()
+    }
+}
+
+#[test]
+fn new_groups_load_as_document_defaults_on_fresh_environment() {
+    const PROBE: &str = "TREERING_SETTINGS_FRESH_ENV_PROBE";
+    if std::env::var_os(PROBE).is_none() {
+        // HOME is process-global, so the empty home and empty data directory
+        // must be created in a child process rather than mutated here.
+        let home = TestRepo::empty();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "new_groups_load_as_document_defaults_on_fresh_environment",
+                "--nocapture",
+            ])
+            .env(PROBE, "1")
+            .env("HOME", &home.root)
+            .env_remove("XDG_DATA_HOME")
+            .env_remove("XDG_CONFIG_HOME")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "isolated fresh-environment probe failed:\n{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "isolated fresh-environment probe did not run exactly one test:\n{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        return;
+    }
+
+    // Child process: HOME is empty and this data directory is separate and empty.
+    let dir = TestRepo::empty().root.clone();
+    let s = bind(&dir);
+    let p = &get(&s).preferences;
+    assert!(p.graph.show_stashes);
+    assert!(p.graph.show_uncommitted);
+    assert!(p.graph.show_untracked);
+    assert!(p.graph.show_remote_heads);
+    assert!(!p.graph.include_reflogs);
+    assert!(!p.graph.use_mailmap);
+    assert!(p.graph.show_tag_only_commits);
+    assert_eq!(p.paging.initial_count, 2_000);
+    assert_eq!(p.paging.more_count, 2_000);
+    assert!(p.paging.auto_load);
+    assert_eq!(p.details.file_view, FileView::Tree);
+    assert!(p.details.compact_folders);
+    assert!(!p.rows.mute_merge_commits);
+    assert!(!p.rows.mute_non_ancestors);
+    assert!(get(&s).warnings.is_empty());
+    assert!(!dir.join("preferences-v1.json").exists(), "opening defaults must not write");
+}
+
+#[test]
+fn old_file_without_new_groups_loads_defaults_and_warns_nothing() {
+    let dir = TestRepo::empty().root.clone();
+    std::fs::create_dir(&dir).unwrap();
+    let old = br##"{"version":1,"timeline":{"commitOrder":"topo"},"rows":{"showAuthor":false},"search":{"findShortcut":"F"},"discovery":{"scanDepth":3}}"##;
+    std::fs::write(dir.join("preferences-v1.json"), old).unwrap();
+    let s = bind(&dir);
+    let p = &get(&s).preferences;
+    assert_eq!(p.timeline.commit_order, CommitOrder::Topo);
+    assert!(!p.rows.show_author);
+    assert!(p.graph.show_stashes);
+    assert_eq!(p.paging.initial_count, 2_000);
+    assert_eq!(p.details.file_view, FileView::Tree);
+    assert!(get(&s).warnings.is_empty(), "an old file without new groups is valid");
+}
+
+#[test]
+fn invalid_new_group_field_falls_back_warns_and_refuses_overwrite() {
+    let dir = TestRepo::empty().root.clone();
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("preferences-v1.json");
+    let bytes = br#"{"version":1,"graph":{"showStashes":"no"}}"#;
+    std::fs::write(&path, bytes).unwrap();
+    let s = bind(&dir);
+    let result = get(&s);
+    assert_eq!(result.preferences, Preferences::default(), "invalid new group falls back to defaults");
+    assert!(result.warnings.iter().any(|warning| warning.code == "invalidPreferences"), "{:?}", result.warnings);
+    let error = update(&s, patch_graph(Some(true), None, None, None, None, None, None)).unwrap_err();
+    assert_eq!(error.code, ErrorCode::StorageFailed);
+    assert!(error.message.contains("拒绝覆盖"), "{error:?}");
+    assert_eq!(std::fs::read(&path).unwrap(), bytes, "invalid document must never be overwritten");
+}
+
+#[test]
+fn paging_initial_count_out_of_range_is_rejected_before_any_write() {
+    let dir = TestRepo::empty().root.clone();
+    let s = bind(&dir);
+    let path = dir.join("preferences-v1.json");
+    let error = update(&s, patch_paging(Some(0), None, None)).unwrap_err();
+    assert_eq!(error.code, ErrorCode::InvalidRequest);
+    assert!(error.message.contains("paging.initialCount"), "{error:?}");
+    let error = update(&s, patch_paging(Some(100_001), None, None)).unwrap_err();
+    assert_eq!(error.code, ErrorCode::InvalidRequest);
+    assert!(error.message.contains("paging.initialCount"), "{error:?}");
+    assert!(!path.exists(), "a rejected paging update must not write");
+    update(&s, patch_paging(Some(1), None, None)).unwrap();
+    update(&s, patch_paging(Some(100_000), None, None)).unwrap();
+    assert_eq!(get(&s).preferences.paging.initial_count, 100_000);
+}
+
+#[test]
+fn paging_more_count_out_of_range_is_rejected_before_any_write() {
+    let dir = TestRepo::empty().root.clone();
+    let s = bind(&dir);
+    let path = dir.join("preferences-v1.json");
+    let error = update(&s, patch_paging(None, Some(0), None)).unwrap_err();
+    assert_eq!(error.code, ErrorCode::InvalidRequest);
+    assert!(error.message.contains("paging.moreCount"), "{error:?}");
+    let error = update(&s, patch_paging(None, Some(5_001), None)).unwrap_err();
+    assert_eq!(error.code, ErrorCode::InvalidRequest);
+    assert!(error.message.contains("paging.moreCount"), "{error:?}");
+    assert!(!path.exists(), "a rejected paging update must not write");
+    update(&s, patch_paging(None, Some(1), None)).unwrap();
+    update(&s, patch_paging(None, Some(5_000), None)).unwrap();
+    assert_eq!(get(&s).preferences.paging.more_count, 5_000);
+}
+
+#[test]
+fn out_of_range_paging_initial_count_on_disk_names_the_field() {
+    assert_paging_on_disk_detail("initialCount", 100_001, "paging.initialCount");
+}
+
+#[test]
+fn negative_paging_initial_count_on_disk_names_the_field() {
+    assert_paging_on_disk_detail("initialCount", -1, "paging.initialCount");
+}
+
+#[test]
+fn negative_paging_more_count_on_disk_names_the_field() {
+    assert_paging_on_disk_detail("moreCount", -1, "paging.moreCount");
+}
+
+#[test]
+fn oversized_paging_initial_count_on_disk_names_the_field() {
+    for value in [9_223_372_036_854_775_808, 18_446_744_073_709_551_616] {
+        assert_paging_on_disk_detail("initialCount", value, "paging.initialCount");
+    }
+}
+
+#[test]
+fn oversized_paging_more_count_on_disk_names_the_field() {
+    for value in [9_223_372_036_854_775_808, 18_446_744_073_709_551_616] {
+        assert_paging_on_disk_detail("moreCount", value, "paging.moreCount");
+    }
+}
+
+fn assert_paging_on_disk_detail(field: &str, value: i128, key: &str) {
+    let dir = TestRepo::empty().root.clone();
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("preferences-v1.json");
+    let bytes = format!(r#"{{"version":1,"paging":{{"{field}":{value}}}}}"#).into_bytes();
+    std::fs::write(&path, &bytes).unwrap();
+    let s = bind(&dir);
+    let result = get(&s);
+    assert_eq!(result.preferences, Preferences::default());
+    let warning = result
+        .warnings
+        .iter()
+        .find(|warning| warning.code == "invalidPreferences")
+        .unwrap_or_else(|| panic!("missing load warning: {:?}", result.warnings));
+    assert!(warning.message.contains(key), "{key}={value}: {warning:?}");
+    let error = update(&s, patch_paging(None, None, Some(false))).unwrap_err();
+    assert_eq!(error.code, ErrorCode::StorageFailed);
+    assert_eq!(std::fs::read(&path).unwrap(), bytes, "invalid values must not be overwritten");
+}
+
+#[test]
+fn invalid_file_view_is_rejected_on_load_and_in_patches() {
+    let decoded = serde_json::from_value::<UpdateSettingsRequest>(json!({
+        "requestId": "u",
+        "changes": {"details": {"fileView": "grid"}}
+    }));
+    assert!(decoded.is_err(), "only tree or list file views are accepted");
+
+    let dir = TestRepo::empty().root.clone();
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("preferences-v1.json");
+    let bytes = br#"{"version":1,"details":{"fileView":"grid"}}"#;
+    std::fs::write(&path, bytes).unwrap();
+    let s = bind(&dir);
+    let result = get(&s);
+    assert_eq!(result.preferences, Preferences::default());
+    assert!(result.warnings.iter().any(|warning| warning.code == "invalidPreferences"), "{:?}", result.warnings);
+    assert_eq!(update(&s, patch_details(Some(FileView::List), None)).unwrap_err().code, ErrorCode::StorageFailed);
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+}
+
+#[test]
+fn patch_merges_groups_and_preserves_untouched_fields() {
+    let dir = TestRepo::empty().root.clone();
+    let s = bind(&dir);
+    let first = update(&s, patch_graph(Some(false), None, None, None, Some(true), None, None)).unwrap();
+    assert!(!first.preferences.graph.show_stashes);
+    assert!(first.preferences.graph.include_reflogs);
+    let second = update(&s, patch_paging(None, Some(100), Some(false))).unwrap();
+    assert_eq!(second.preferences.paging.more_count, 100);
+    assert!(!second.preferences.paging.auto_load);
+    assert!(!second.preferences.graph.show_stashes, "the earlier graph patch survives");
+    assert!(second.preferences.graph.include_reflogs, "the earlier graph patch survives");
+    assert_eq!(second.preferences.timeline.commit_order, CommitOrder::Date);
+    let muted = update(&s, patch_rows_mute(Some(true), Some(false))).unwrap();
+    assert!(muted.preferences.rows.mute_merge_commits);
+    assert!(!muted.preferences.rows.mute_non_ancestors);
+}
+
+#[test]
+fn new_groups_round_trip_through_file_and_reopen() {
+    let dir = TestRepo::empty().root.clone();
+    let s = bind(&dir);
+    update(&s, patch_graph(Some(false), Some(false), None, None, None, None, None)).unwrap();
+    update(&s, patch_paging(Some(500), None, Some(false))).unwrap();
+    update(&s, patch_details(Some(FileView::List), None)).unwrap();
+    update(&s, patch_rows_mute(Some(true), Some(false))).unwrap();
+    let result = get(&s);
+    let file: Value = serde_json::from_slice(&std::fs::read(dir.join("preferences-v1.json")).unwrap()).unwrap();
+    assert_eq!(file["version"], 1);
+    assert_eq!(file["graph"]["showStashes"], false);
+    assert_eq!(file["graph"]["showUncommitted"], false);
+    assert_eq!(file["graph"]["showUntracked"], true);
+    assert_eq!(file["graph"]["showRemoteHeads"], true);
+    assert_eq!(file["graph"]["includeReflogs"], false);
+    assert_eq!(file["graph"]["useMailmap"], false);
+    assert_eq!(file["graph"]["showTagOnlyCommits"], true);
+    assert_eq!(file["paging"]["initialCount"], 500);
+    assert_eq!(file["paging"]["moreCount"], 2_000);
+    assert_eq!(file["paging"]["autoLoad"], false);
+    assert_eq!(file["details"]["fileView"], "list");
+    assert_eq!(file["details"]["compactFolders"], true);
+    assert_eq!(file["rows"]["muteMergeCommits"], true);
+    assert_eq!(file["rows"]["muteNonAncestors"], false);
+    let reopened = bind(&dir);
+    assert_eq!(get(&reopened).preferences, result.preferences, "reopening restores every group");
+}
+
+#[test]
+fn unknown_field_in_new_group_is_rejected_by_typed_patch() {
+    let decoded = serde_json::from_value::<UpdateSettingsRequest>(json!({
+        "requestId": "u",
+        "changes": {"graph": {"showStashes": true, "unknownField": 1}}
+    }));
+    assert!(decoded.is_err(), "unknown preference fields are rejected");
+    let decoded = serde_json::from_value::<UpdateSettingsRequest>(json!({
+        "requestId": "u",
+        "changes": {"paging": {"initialCount": 2000, "bogus": true}}
+    }));
+    assert!(decoded.is_err(), "unknown preference fields are rejected");
+}
+
+#[test]
+fn preferences_graph_options_maps_groups_correctly() {
+    let mut prefs = Preferences::default();
+    prefs.timeline.commit_order = CommitOrder::Topo;
+    prefs.graph.show_stashes = false;
+    prefs.graph.show_uncommitted = false;
+    prefs.graph.show_untracked = false;
+    prefs.graph.show_remote_heads = false;
+    prefs.graph.include_reflogs = true;
+    prefs.graph.use_mailmap = true;
+    prefs.graph.show_tag_only_commits = false;
+    prefs.rows.first_parent_only = true;
+    prefs.rows.show_remote_branches = false;
+    prefs.rows.show_tags = false;
+    let options = prefs.graph_options();
+    assert_eq!(options.order, GraphOrder::Topo);
+    assert!(options.first_parent);
+    assert!(options.include_reflogs);
+    assert!(!options.show_remote_branches);
+    assert!(!options.show_remote_heads);
+    assert!(!options.show_tags);
+    assert!(!options.show_commits_only_referenced_by_tags);
+    assert!(!options.show_stashes);
+    assert!(!options.show_uncommitted);
+    assert!(!options.show_untracked);
+    assert!(options.use_mailmap);
+    assert_eq!(options.timestamp_source, TimestampSource::Author);
+    assert!(options.hidden_remotes.is_empty());
 }
