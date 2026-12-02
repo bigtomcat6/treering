@@ -129,7 +129,6 @@ pub(super) struct ActionEngine {
     data_root: PathBuf,
     sequence: AtomicU64,
     background: gpui::BackgroundExecutor,
-    shared: Option<Arc<CoreSession>>,
     #[cfg(test)]
     hooks: TestHooks,
 }
@@ -233,7 +232,6 @@ impl ActionEngine {
             data_root: environment.data_root,
             sequence: AtomicU64::new(0),
             background,
-            shared: None,
             #[cfg(test)]
             hooks: TestHooks::default(),
         }
@@ -242,18 +240,16 @@ impl ActionEngine {
     /// Production engine over the window's one core session. It never creates
     /// or shuts down a private `Service`.
     pub(super) fn for_session(
-        session: Arc<CoreSession>,
+        _session: Arc<CoreSession>,
         background: gpui::BackgroundExecutor,
     ) -> Self {
-        let mut engine = Self::new(
+        Self::new(
             ActionEnvironment {
                 user_env: UserEnv::from_process(&[]),
                 data_root: std::env::temp_dir(),
             },
             background,
-        );
-        engine.shared = Some(session);
-        engine
+        )
     }
 
     /// Prepare authority from the graph the window already retains. Target

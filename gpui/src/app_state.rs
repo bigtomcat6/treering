@@ -545,6 +545,9 @@ impl AppState {
         self.graph_revision = self.graph_revision.wrapping_add(1);
         self.graph = None;
         self.core_graph = None;
+        self.native_refs.clear();
+        self.more_available = false;
+        self.limit_reached = false;
         self.loading_more = false;
         self.more_slot.invalidate();
         cx.notify();
@@ -599,6 +602,9 @@ impl AppState {
         self.graph_revision = self.graph_revision.wrapping_add(1);
         self.graph = None;
         self.core_graph = None;
+        self.native_refs.clear();
+        self.more_available = false;
+        self.limit_reached = false;
         self.loading_more = false;
         self.more_slot.invalidate();
         cx.notify();
@@ -619,8 +625,10 @@ impl AppState {
         let target = RowTarget::Commit {
             oid: commit.hash.clone(),
         };
-        self.set_selected_target(Some(target));
-        cx.notify();
+        let changed = self.set_selected_target(Some(target));
+        if changed {
+            cx.notify();
+        }
         true
     }
 
@@ -645,8 +653,10 @@ impl AppState {
             RowTarget::Stash { .. } | RowTarget::Uncommitted => return false,
             RowTarget::Commit { .. } => {}
         }
-        self.set_selected_target(Some(target));
-        cx.notify();
+        let changed = self.set_selected_target(Some(target));
+        if changed {
+            cx.notify();
+        }
         true
     }
 
@@ -1025,12 +1035,15 @@ impl AppState {
         true
     }
 
-    fn set_selected_target(&mut self, target: Option<RowTarget>) {
+    fn set_selected_target(&mut self, target: Option<RowTarget>) -> bool {
         let oid = target.as_ref().and_then(|target| target.commit_oid()).map(str::to_string);
         if self.selected_target != target || self.selected_oid != oid {
             self.selected_target = target;
             self.selected_oid = oid;
             self.selection_epoch = self.selection_epoch.wrapping_add(1);
+            true
+        } else {
+            false
         }
     }
 
