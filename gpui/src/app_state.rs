@@ -191,6 +191,7 @@ pub struct AppState {
     display_epoch: u64,
     jobs: Jobs,
     session: Option<Arc<CoreSession>>,
+    session_unavailable: bool,
     repo_session: Option<RepoSession>,
     preferences: Preferences,
     preferences_epoch: u64,
@@ -315,6 +316,7 @@ impl AppState {
             display_epoch: 0,
             jobs,
             session,
+            session_unavailable: false,
             repo_session: None,
             preferences,
             preferences_epoch: 0,
@@ -372,7 +374,22 @@ impl AppState {
         self.session.clone()
     }
 
+    /// A production launch tried to bind the one session and failed. Feature
+    /// mounts must not silently replace it with a second private service.
+    pub fn session_unavailable(&self) -> bool {
+        self.session_unavailable
+    }
+
+    pub fn mark_session_unavailable(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
+        self.session_unavailable = true;
+        self.startup_error = Some(message.into());
+        cx.notify();
+    }
+
     pub fn storage_mode(&self) -> StorageMode {
+        if self.session_unavailable {
+            return StorageMode::ReadOnly;
+        }
         self.session
             .as_ref()
             .map(|session| session.storage_mode())

@@ -866,13 +866,21 @@ pub(super) struct ProjectTreePanel {
 
 #[allow(dead_code)] // the test harness includes this module without calling mount
 pub(super) fn mount(state: Entity<AppState>, window: &mut Window, cx: &mut App) -> AnyView {
-    let backend = state
-        .read_with(cx, |state, _| state.session())
-        .map(|session| Arc::new(CoreBackend::from_session(session)) as Arc<dyn ProjectTreeBackend>)
-        .or_else(|| {
-            private_app_data_dir()
-                .map(|dir| Arc::new(CoreBackend::new(dir)) as Arc<dyn ProjectTreeBackend>)
+    let backend = {
+        let (session, unavailable) = state.read_with(cx, |state, _| {
+            (state.session(), state.session_unavailable())
         });
+        if unavailable {
+            None
+        } else {
+            session
+                .map(|session| Arc::new(CoreBackend::from_session(session)) as Arc<dyn ProjectTreeBackend>)
+                .or_else(|| {
+                    private_app_data_dir()
+                        .map(|dir| Arc::new(CoreBackend::new(dir)) as Arc<dyn ProjectTreeBackend>)
+                })
+        }
+    };
     let panel = cx.new(|cx| ProjectTreePanel::new(state, backend, cx));
     panel.update(cx, |panel, cx| panel.observe_activation(window, cx));
     panel.into()

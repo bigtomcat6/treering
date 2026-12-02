@@ -61,7 +61,7 @@ impl WindowView {
         };
         if let Some(error) = session_error {
             state.update(cx, |state, cx| {
-                state.report_startup_error(error.message().to_string(), cx)
+                state.mark_session_unavailable(error.message().to_string(), cx)
             });
         }
         Self::assemble(state, jobs, window, cx)
@@ -89,7 +89,7 @@ impl WindowView {
         };
         if let Some(error) = session_error {
             state.update(cx, |state, cx| {
-                state.report_startup_error(error.message().to_string(), cx)
+                state.mark_session_unavailable(error.message().to_string(), cx)
             });
         }
         Self::assemble(state, jobs, window, cx)
