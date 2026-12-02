@@ -5089,9 +5089,14 @@ mod tests {
         let expected = fs::canonicalize(&repo).unwrap();
         let state = cx.new(|cx| AppState::new_launch(Some(repo.clone()), Jobs::default(), cx));
         let (panel, cx) = mount_panel(cx, state.clone(), Arc::new(CoreBackend::new(data)));
+        // Wait for both the state to reflect the reselected repository and the
+        // panel to complete its read-only initialization. These are delivered
+        // by separate async jobs (startup folder processing vs. backend
+        // initialization), so both conditions must be observed together.
         wait_for_state(cx, &state, |state| {
             state.has_repo() && state.requested_path() == expected.as_path()
         });
+        wait_for(cx, &panel, |panel| panel.read_only && panel.initialized);
         assert_eq!(
             state.read_with(cx, |state, _| state.startup_error().map(str::to_string)),
             None,
