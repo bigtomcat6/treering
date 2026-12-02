@@ -23,8 +23,29 @@ pub(crate) const MORE_COUNT_RANGE: std::ops::RangeInclusive<usize> = 1..=5_000;
 const PREFERENCES_MAX: usize = 64 * 1024;
 const MAX_WARNINGS: usize = 32;
 
+fn invalid_message(key: &str) -> String {
+    format!("偏好 {key} 的值非法")
+}
+
 fn invalid(key: &str) -> AppError {
-    crate::session::error(ErrorCode::InvalidRequest, &format!("偏好 {key} 的值非法"))
+    crate::session::error(ErrorCode::InvalidRequest, &invalid_message(key))
+}
+
+/// A negative persisted paging value fails typed decoding before range
+/// validation can name its field. The field-specific decoder error is mapped
+/// back to its key; every other decode failure keeps the generic warning so
+/// unknown and duplicate fields stay authoritative.
+fn paging_decode_detail(error: &serde_json::Error) -> Option<String> {
+    let message = error.to_string();
+    for (needle, key) in [
+        ("invalid paging.initialCount", INITIAL_COUNT_KEY),
+        ("invalid paging.moreCount", MORE_COUNT_KEY),
+    ] {
+        if message.contains(needle) {
+            return Some(invalid_message(key));
+        }
+    }
+    None
 }
 
 fn warning(code: &str, message: String) -> Warning { Warning { code: code.into(), message } }
@@ -158,7 +179,7 @@ impl PreferencesFile {
         }
         // Decode directly so duplicate keys reach the typed field checks.
         let Self { version, timeline, rows, search, discovery, graph, paging, details } =
-            serde_json::from_slice(bytes).map_err(|_| None)?;
+            serde_json::from_slice(bytes).map_err(|error| paging_decode_detail(&error))?;
         if version != 1 { return Err(None); }
         let preferences = Preferences { timeline, rows, search, discovery, graph, paging, details };
         validate_preferences(&preferences).map_err(|error| Some(error.message))?;

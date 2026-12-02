@@ -250,6 +250,8 @@ fn duplicate_native_fields_are_rejected_without_overwriting() {
         br#"{"version":1,"rows":{"showAuthor":null,"showAuthor":false}}"#,
         br#"{"version":1,"search":{"findShortcut":"BAD","findShortcut":"A"}}"#,
         br#"{"version":1,"discovery":{"scanDepth":99,"scanDepth":4}}"#,
+        br#"{"version":1,"paging":{"initialCount":1,"initialCount":2}}"#,
+        br#"{"version":1,"paging":{"moreCount":1,"moreCount":2}}"#,
     ] {
         let dir = TestRepo::empty();
         std::fs::create_dir_all(&dir.root).unwrap();
@@ -487,6 +489,38 @@ fn patch_rows_mute(mute_merge_commits: Option<bool>, mute_non_ancestors: Option<
 
 #[test]
 fn new_groups_load_as_document_defaults_on_fresh_environment() {
+    const PROBE: &str = "TREERING_SETTINGS_FRESH_ENV_PROBE";
+    if std::env::var_os(PROBE).is_none() {
+        // HOME is process-global, so the empty home and empty data directory
+        // must be created in a child process rather than mutated here.
+        let home = TestRepo::empty();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "new_groups_load_as_document_defaults_on_fresh_environment",
+                "--nocapture",
+            ])
+            .env(PROBE, "1")
+            .env("HOME", &home.root)
+            .env_remove("XDG_DATA_HOME")
+            .env_remove("XDG_CONFIG_HOME")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "isolated fresh-environment probe failed:\n{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "isolated fresh-environment probe did not run exactly one test:\n{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        return;
+    }
+
+    // Child process: HOME is empty and this data directory is separate and empty.
     let dir = TestRepo::empty().root.clone();
     let s = bind(&dir);
     let p = &get(&s).preferences;
@@ -576,17 +610,35 @@ fn paging_more_count_out_of_range_is_rejected_before_any_write() {
 }
 
 #[test]
-fn out_of_range_new_group_on_disk_names_the_field_in_the_warning() {
+fn out_of_range_paging_initial_count_on_disk_names_the_field() {
+    assert_paging_on_disk_detail("initialCount", 100_001, "paging.initialCount");
+}
+
+#[test]
+fn negative_paging_initial_count_on_disk_names_the_field() {
+    assert_paging_on_disk_detail("initialCount", -1, "paging.initialCount");
+}
+
+#[test]
+fn negative_paging_more_count_on_disk_names_the_field() {
+    assert_paging_on_disk_detail("moreCount", -1, "paging.moreCount");
+}
+
+fn assert_paging_on_disk_detail(field: &str, value: i64, key: &str) {
     let dir = TestRepo::empty().root.clone();
     std::fs::create_dir(&dir).unwrap();
     let path = dir.join("preferences-v1.json");
-    let bytes = br#"{"version":1,"paging":{"initialCount":100001}}"#;
-    std::fs::write(&path, bytes).unwrap();
+    let bytes = format!(r#"{{"version":1,"paging":{{"{field}":{value}}}}}"#).into_bytes();
+    std::fs::write(&path, &bytes).unwrap();
     let s = bind(&dir);
     let result = get(&s);
     assert_eq!(result.preferences, Preferences::default());
-    let warning = result.warnings.iter().find(|warning| warning.code == "invalidPreferences").expect("load warning");
-    assert!(warning.message.contains("paging.initialCount"), "{warning:?}");
+    let warning = result
+        .warnings
+        .iter()
+        .find(|warning| warning.code == "invalidPreferences")
+        .unwrap_or_else(|| panic!("missing load warning: {:?}", result.warnings));
+    assert!(warning.message.contains(key), "{warning:?}");
     assert_eq!(std::fs::read(&path).unwrap(), bytes, "invalid values must not be overwritten");
 }
 

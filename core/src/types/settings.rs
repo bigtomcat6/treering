@@ -149,10 +149,30 @@ impl Default for GraphPreferences {
     }
 }
 
+mod paging_initial_count {
+    use super::*;
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<usize, D::Error> {
+        let value = i64::deserialize(d)?;
+        usize::try_from(value)
+            .map_err(|_| serde::de::Error::custom("invalid paging.initialCount"))
+    }
+}
+
+mod paging_more_count {
+    use super::*;
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<usize, D::Error> {
+        let value = i64::deserialize(d)?;
+        usize::try_from(value)
+            .map_err(|_| serde::de::Error::custom("invalid paging.moreCount"))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields, default)]
 pub struct PagingPreferences {
+    #[serde(deserialize_with = "paging_initial_count::deserialize")]
     pub initial_count: usize,
+    #[serde(deserialize_with = "paging_more_count::deserialize")]
     pub more_count: usize,
     pub auto_load: bool,
 }
