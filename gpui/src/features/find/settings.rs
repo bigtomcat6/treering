@@ -77,6 +77,7 @@ pub fn patch_rows(
             show_remote_branches,
             show_tags,
             first_parent_only,
+            ..RowsPatch::default()
         }),
         ..PreferencesPatch::default()
     }
