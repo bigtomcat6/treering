@@ -98,6 +98,38 @@ pub(super) enum LocalAction {
     DeleteTag {
         raw_ref: Vec<u8>,
     },
+    DropCommit {
+        oid: String,
+    },
+    StashPush {
+        message: String,
+        include_untracked: bool,
+    },
+    StashApply {
+        stash_id: String,
+        reinstate_index: bool,
+    },
+    StashPop {
+        stash_id: String,
+        reinstate_index: bool,
+    },
+    StashDrop {
+        stash_id: String,
+    },
+    StashBranch {
+        stash_id: String,
+        branch_name: String,
+    },
+    ResetUncommitted {
+        mode: treering_core::types::UncommittedResetMode,
+    },
+    CleanUntracked {
+        directories: bool,
+    },
+    ResetFileToRevision {
+        details_id: String,
+        file_id: String,
+    },
 }
 
 /// Worker outcome. `CancelledBeforeStart` is reserved for a cancel that was
@@ -222,12 +254,24 @@ impl PreparedAction {
             | LocalAction::CherryPick { oid, .. }
             | LocalAction::Revert { oid, .. }
             | LocalAction::ResetBranch { oid, .. }
+            | LocalAction::DropCommit { oid }
             | LocalAction::CreateBranch {
                 target_oid: oid, ..
             }
             | LocalAction::AddTag {
                 target_oid: oid, ..
             } => commit_matches(oid),
+            // Stash, uncommitted and file-reset actions do not bind to a
+            // commit/ref target at preview time; their live identity is
+            // verified by core at admission against the retained query.
+            LocalAction::StashPush { .. }
+            | LocalAction::StashApply { .. }
+            | LocalAction::StashPop { .. }
+            | LocalAction::StashDrop { .. }
+            | LocalAction::StashBranch { .. }
+            | LocalAction::ResetUncommitted { .. }
+            | LocalAction::CleanUntracked { .. }
+            | LocalAction::ResetFileToRevision { .. } => true,
         };
         if !matched {
             return Err(stale());
