@@ -230,7 +230,9 @@ impl PreparedAction {
             Action::ResetBranch { oid, mode } => LocalAction::ResetBranch { oid, mode },
             Action::AddTag { name, target_oid, tag_type, message, push_to_remote: None, skip_remote_check: false, .. } => LocalAction::AddTag { name, target_oid, tag_type, message, force: false },
             Action::DeleteTag { ref_id, delete_on_remote: None } => LocalAction::DeleteTag { raw_ref: raw(&ref_id)? },
-            Action::DropCommit { oid } => LocalAction::DropCommit { oid },
+            // Drop commit is offered only by the commit context menu. Other
+            // panels may not inject it as a prefill intent (the T5 intent
+            // contract keeps unsupported action kinds out of this surface).
             Action::StashPush { message, include_untracked } => LocalAction::StashPush { message, include_untracked },
             Action::StashApply { stash_id, reinstate_index } => LocalAction::StashApply { stash_id, reinstate_index },
             Action::StashPop { stash_id, reinstate_index } => LocalAction::StashPop { stash_id, reinstate_index },

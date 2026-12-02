@@ -207,8 +207,11 @@ mod tests {
         let tag_oid = "b".repeat(40);
         let child = record(b"refs/tags/v1/child", b"tag", &tag_oid, Some(&commit));
         assert_eq!(select_record(&child, &tag(&commit), ObjectFormat::Sha1).unwrap_err().code, ErrorCode::RepositoryChanged);
+        // A lightweight tag stores the commit directly and is a valid record.
         let light = record(b"refs/tags/v1", b"commit", &commit, None);
-        assert_eq!(select_record(&light, &tag(&commit), ObjectFormat::Sha1).unwrap_err().code, ErrorCode::InvalidRef);
+        assert!(!select_record(&light, &tag(&commit), ObjectFormat::Sha1).unwrap().annotated);
+        let moved_light = record(b"refs/tags/v1", b"commit", &tag_oid, None);
+        assert_eq!(select_record(&moved_light, &tag(&commit), ObjectFormat::Sha1).unwrap_err().code, ErrorCode::RepositoryChanged);
         let moved = record(b"refs/tags/v1", b"tag", &tag_oid, Some(&"c".repeat(40)));
         assert_eq!(select_record(&moved, &tag(&commit), ObjectFormat::Sha1).unwrap_err().code, ErrorCode::RepositoryChanged);
     }
