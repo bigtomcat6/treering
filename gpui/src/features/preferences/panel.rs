@@ -4,8 +4,10 @@
 //! The panel owns only its widgets and queue. It writes one sparse patch at a
 //! time through [`CoreSession::update_preferences`]; on the foreground it adopts
 //! the newest confirmed values once through [`AppState::adopt_session_preferences`].
-//! A failed write never advances the confirmed snapshot: the affected control
-//! returns to the last confirmed value and the panel shows the field error.
+//! A failed write never advances the confirmed snapshot unless the store
+//! actually committed the replacement: the affected control is reconciled from
+//! the verified authoritative state and the field error stays visible for
+//! unrelated saves.
 
 use std::cell::Cell;
 use std::collections::VecDeque;
@@ -13,8 +15,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, AnyWindowHandle, Context, Entity, FocusHandle, IntoElement, Render, Subscription,
-    Window, div, prelude::*,
+    AnyElement, AnyWindowHandle, Context, Entity, FocusHandle, IntoElement, KeyDownEvent, Render,
+    Subscription, Window, div, prelude::*,
 };
 use treering_core::types::{Preferences, PreferencesPatch};
 
@@ -44,6 +46,25 @@ impl AboutState {
     }
 }
 
+/// One side of the writer seam. Tests inject this seam to emulate committed,
+/// pre-commit and session-less failures without touching the native store.
+#[derive(Clone)]
+pub(crate) enum WriteOutcome {
+    Saved(Preferences),
+    /// The write was reported as failed, and `authoritative` is the value
+    /// verified by reading the store back: the committed replacement for a
+    /// post-rename durability failure, or the unchanged value for a pre-commit
+    /// failure.
+    Failed {
+        message: String,
+        authoritative: Preferences,
+    },
+}
+
+/// A sparse settings write; the serialized queue calls it exactly once per
+/// accepted intent.
+pub(crate) type SaveFn = Arc<dyn Fn(PreferencesPatch) -> WriteOutcome + Send + Sync>;
+
 pub(crate) struct Controls {
     pub(crate) bools: Vec<(BoolField, Entity<Checkbox>)>,
     pub(crate) choices: Vec<(ChoiceField, Entity<Select>)>,
@@ -64,14 +85,27 @@ pub(crate) struct FieldError {
     pub(crate) message: String,
 }
 
+/// Widget reconciliation deferred out of control callbacks. `Select` notifies
+/// from inside its own click/key handler, so resetting it synchronously would
+/// re-enter the widget; every reconcile therefore runs once per frame.
+#[derive(Default)]
+enum Reconcile {
+    #[default]
+    None,
+    All,
+    Fields(Vec<FieldKey>),
+}
+
 pub(crate) struct PreferencesPanel {
     app: Entity<AppState>,
     about_loader: AboutLoader,
+    writer: SaveFn,
     pub(crate) about: AboutState,
     pub(crate) confirmed: Preferences,
     pub(crate) section: Section,
     pub(crate) visible: bool,
-    pub(crate) error: Option<FieldError>,
+    pub(crate) errors: Vec<FieldError>,
+    pending_reconcile: Reconcile,
     pending_restore: Option<Section>,
     pub(crate) controls: Controls,
     syncing: Rc<Cell<bool>>,
@@ -107,9 +141,23 @@ impl PreferencesPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        Self::new_with_seams(state, about_loader, None, window, cx)
+    }
+
+    /// Fully injectable seam: tests may replace the writer and prove committed,
+    /// pre-commit and session-less failures against the real core session.
+    pub(crate) fn new_with_seams(
+        state: Entity<AppState>,
+        about_loader: AboutLoader,
+        writer: Option<SaveFn>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let confirmed = state.read_with(cx, |state, _| state.preferences());
         let read_only = state.read_with(cx, |state, _| read_only_reason(state));
         let jobs = state.read_with(cx, |state, _| state.jobs());
+        let writer =
+            writer.unwrap_or_else(|| session_writer(state.read_with(cx, |s, _| s.session())));
         let focus = cx.focus_handle();
         let window_handle = window.window_handle();
         let syncing = Rc::new(Cell::new(false));
@@ -128,8 +176,10 @@ impl PreferencesPanel {
                 AppEvent::PreferencesChanged { .. } => {
                     panel.confirmed = state.read(cx).preferences();
                     panel.read_only = read_only_reason(&*state.read(cx));
+                    // Only the idle panel reconciles widgets; the writer slot
+                    // owns reconciliation while saves are in flight.
                     if !panel.saving && panel.queue.is_empty() {
-                        panel.sync_widgets(cx);
+                        panel.mark_all();
                     }
                     cx.notify();
                 }
@@ -139,14 +189,15 @@ impl PreferencesPanel {
 
         let weak = cx.weak_entity();
         let owner_window = window_handle;
+        // Panel-level key interception stays local to this feature. A focused
+        // Find-style text field must not swallow Cmd+,; only a keyboard-owning
+        // modal does.
         let shortcut_subscription = cx.intercept_keystrokes(move |event, window, app| {
             if window.window_handle() != owner_window {
                 return;
             }
             let modal_owner = event.context_stack.iter().any(|context| {
-                context.contains("TextField")
-                    || context.contains("ActionModal")
-                    || context.contains("ConfirmDialog")
+                context.contains("ActionModal") || context.contains("ConfirmDialog")
             });
             let keystroke = &event.keystroke;
             let secondary = keystroke.modifiers.platform || keystroke.modifiers.control;
@@ -156,7 +207,7 @@ impl PreferencesPanel {
                 && !keystroke.modifiers.function
                 && keystroke.key == ","
             {
-                let _ = weak.update(app, |panel, cx| panel.open(Section::Timeline, cx));
+                let _ = weak.update(app, |panel, cx| panel.open_from_shortcut(cx));
                 app.stop_propagation();
                 return;
             }
@@ -173,11 +224,13 @@ impl PreferencesPanel {
         let mut panel = Self {
             app: state.clone(),
             about_loader,
+            writer,
             about: AboutState::loading(),
             confirmed,
             section: Section::Timeline,
             visible: false,
-            error: None,
+            errors: Vec::new(),
+            pending_reconcile: Reconcile::None,
             pending_restore: None,
             controls,
             syncing,
@@ -222,12 +275,25 @@ impl PreferencesPanel {
         );
     }
 
+    /// The global Cmd+, shortcut. An already-open panel keeps its section and
+    /// only takes focus back, so the shortcut never yanks the user away from
+    /// the section they are editing.
+    pub(crate) fn open_from_shortcut(&mut self, cx: &mut Context<Self>) {
+        if self.visible {
+            self.focus_pending = true;
+            cx.notify();
+        } else {
+            self.open(Section::Timeline, cx);
+        }
+    }
+
     pub(crate) fn open(&mut self, section: Section, cx: &mut Context<Self>) {
         self.section = section;
         self.focus_pending = true;
         self.visible = true;
         self.confirmed = self.app.read_with(cx, |state, _| state.preferences());
         self.read_only = self.app.read_with(cx, |state, _| read_only_reason(state));
+        self.pending_reconcile = Reconcile::None;
         self.sync_widgets(cx);
         cx.notify();
     }
@@ -256,6 +322,16 @@ impl PreferencesPanel {
         if !self.visible || confirm_open {
             return false;
         }
+        // Leave Escape to an open dropdown so the widget dismisses it; the
+        // panel closes on the next Escape or via Close.
+        if self
+            .controls
+            .choices
+            .iter()
+            .any(|(_, select)| select.read(cx).is_open())
+        {
+            return false;
+        }
         self.close(window, cx);
         true
     }
@@ -267,11 +343,82 @@ impl PreferencesPanel {
         }
     }
 
+    /// Tab handling for the panel's own controls. Widget-owned Tab behavior is
+    /// left to the shared widgets; this cycles with wrap so focus never escapes
+    /// the overlay.
+    fn trap_tab(&mut self, shift: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let order = self.focus_order(cx);
+        if order.is_empty() {
+            return false;
+        }
+        let index = window
+            .focused(cx)
+            .and_then(|focused| order.iter().position(|handle| handle == &focused));
+        let next = match (index, shift) {
+            (Some(index), false) => (index + 1) % order.len(),
+            (Some(0), true) => order.len() - 1,
+            (Some(index), true) => index - 1,
+            (None, false) => 0,
+            (None, true) => order.len() - 1,
+        };
+        window.focus(&order[next]);
+        true
+    }
+
+    /// Panel key handler. Tab is trapped here so a headless or platform
+    /// default traversal cannot move focus outside the modal.
+    pub(super) fn key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if event.keystroke.key == "tab" {
+            return self.trap_tab(event.keystroke.modifiers.shift, window, cx);
+        }
+        false
+    }
+
+    fn focus_order(&self, cx: &gpui::App) -> Vec<FocusHandle> {
+        let mut order: Vec<FocusHandle> =
+            self.controls.nav.iter().map(|(_, f)| f.clone()).collect();
+        order.push(self.controls.close.clone());
+        if self.read_only.is_none() {
+            for (field, checkbox) in &self.controls.bools {
+                if field.section() == self.section {
+                    order.push(checkbox.read(cx).focus_handle());
+                }
+            }
+            for (field, select) in &self.controls.choices {
+                if field.section() == self.section {
+                    order.push(select.read(cx).focus_handle());
+                }
+            }
+            for (field, stepper) in &self.controls.ints {
+                if field.section() == self.section {
+                    let stepper = stepper.read(cx);
+                    order.push(stepper.focus_handle());
+                    order.push(stepper.input_focus_handle(cx));
+                }
+            }
+            if self.section.has_defaults() {
+                if let Some((_, focus)) = self
+                    .controls
+                    .restore
+                    .iter()
+                    .find(|(candidate, _)| *candidate == self.section)
+                {
+                    order.push(focus.clone());
+                }
+            }
+        }
+        order
+    }
+
     fn submit(&mut self, patch: PreferencesPatch, field: FieldKey, cx: &mut Context<Self>) {
-        if !self.writable(cx) || !patch_changes(&self.confirmed, &patch) {
-            // Read-only and no-op changes must not create a write. Restore the
-            // optimistic widget state from the confirmed snapshot.
-            self.sync_field(field, cx);
+        if !self.writable(cx) {
+            self.mark(field);
+            cx.notify();
             return;
         }
         self.queue.push_back(QueuedSave { patch, field });
@@ -286,40 +433,52 @@ impl PreferencesPanel {
                 .read_with(cx, |state, _| state.storage_mode() == StorageMode::Writable)
     }
 
+    /// Evaluate every queued intent against the value that is settled when the
+    /// write actually runs: a no-op intent is dropped rather than resurrecting
+    /// a stale pre-save value, so a rapid reversal keeps its last intent.
     fn start_next(&mut self, cx: &mut Context<Self>) {
         if self.saving {
             return;
         }
-        let Some(queued) = self.queue.pop_front() else {
-            return;
-        };
-        if !self.writable(cx) {
+        loop {
+            let Some(queued) = self.queue.pop_front() else {
+                return;
+            };
+            if !self.writable(cx) {
+                self.mark_all();
+                cx.notify();
+                return;
+            }
+            if !patch_changes(&self.confirmed, &queued.patch) {
+                self.mark(queued.field);
+                if self.queue.is_empty() {
+                    self.mark_all();
+                }
+                cx.notify();
+                continue;
+            }
+            let jobs = self.app.read_with(cx, |state, _| state.jobs());
+            self.generation = self.generation.wrapping_add(1);
+            let generation = self.generation;
+            let field = queued.field;
+            self.saving = true;
+            let writer = self.writer.clone();
+            self.slot.start(
+                &jobs,
+                cx,
+                move |_| writer(queued.patch),
+                move |panel, result, cx| panel.on_saved(generation, field, result, cx),
+            );
+            cx.notify();
             return;
         }
-        let Some(session) = self.app.read_with(cx, |state, _| state.session()) else {
-            return;
-        };
-        let jobs = self.app.read_with(cx, |state, _| state.jobs());
-        self.generation = self.generation.wrapping_add(1);
-        let generation = self.generation;
-        let field = queued.field;
-        self.saving = true;
-        self.error = None;
-        let patch = queued.patch;
-        self.slot.start(
-            &jobs,
-            cx,
-            move |_| save(&session, patch),
-            move |panel, result, cx| panel.on_saved(generation, field, result, cx),
-        );
-        cx.notify();
     }
 
     fn on_saved(
         &mut self,
         generation: u64,
         field: FieldKey,
-        result: Result<Result<Preferences, String>, JobError>,
+        result: Result<WriteOutcome, JobError>,
         cx: &mut Context<Self>,
     ) {
         if generation != self.generation {
@@ -327,44 +486,67 @@ impl PreferencesPanel {
         }
         self.saving = false;
         match result {
-            Ok(Ok(preferences)) => {
-                // Adopt the newest confirmed core values exactly once on the
-                // foreground. The worker already wrote the patch; adoption only
-                // refreshes AppState, display and (if graph options changed)
-                // invalidates the graph.
-                if self.app.read_with(cx, |state, _| state.session().is_some()) {
-                    self.app
-                        .update(cx, |state, cx| state.adopt_session_preferences(cx));
-                    self.confirmed = self.app.read_with(cx, |state, _| state.preferences());
-                } else {
+            Ok(WriteOutcome::Saved(preferences)) => {
+                // Adopt the verified authoritative committed state exactly once.
+                if !self.adopt_authoritative(cx) {
                     self.confirmed = preferences;
                 }
-                self.error = None;
+                self.clear_error(field);
                 self.apply_display(cx);
                 if self.queue.is_empty() {
-                    self.sync_widgets(cx);
+                    self.mark_all();
                 }
-                self.start_next(cx);
             }
-            Ok(Err(message)) => {
-                self.error = Some(FieldError { field, message });
-                self.sync_field(field, cx);
-                self.start_next(cx);
+            Ok(WriteOutcome::Failed {
+                message,
+                authoritative,
+            }) => {
+                // The store may have committed before reporting a durability
+                // failure. Adopt the writer's verified value and never write
+                // the patch again.
+                if let Some(session) = self.app.read_with(cx, |state, _| state.session()) {
+                    session.adopt_preferences(authoritative.clone());
+                }
+                self.confirmed = authoritative;
+                if self.app.read_with(cx, |state, _| state.session().is_some()) {
+                    self.app.update(cx, |state, cx| {
+                        state.adopt_session_preferences(cx);
+                    });
+                    self.confirmed = self.app.read_with(cx, |state, _| state.preferences());
+                }
+                self.set_error(field, message);
+                self.apply_display(cx);
+                if self.queue.is_empty() {
+                    self.mark(field);
+                }
             }
             Err(error) => {
                 let message = match error {
-                    JobError::Spawn(message) => {
-                        format!("Settings worker did not start: {message}")
-                    }
+                    JobError::Spawn(message) => format!("Settings worker did not start: {message}"),
                     JobError::Disconnected => "Settings worker stopped without a result.".into(),
                     JobError::Shutdown => "Settings saving stopped during shutdown.".into(),
                 };
-                self.error = Some(FieldError { field, message });
-                self.sync_field(field, cx);
-                self.start_next(cx);
+                self.set_error(field, message);
+                self.apply_display(cx);
+                if self.queue.is_empty() {
+                    self.mark(field);
+                }
             }
         }
+        // A queued intent sees the same settled snapshot either way.
+        self.start_next(cx);
         cx.notify();
+    }
+
+    fn adopt_authoritative(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.app.read_with(cx, |state, _| state.session().is_some()) {
+            self.app
+                .update(cx, |state, cx| state.adopt_session_preferences(cx));
+            self.confirmed = self.app.read_with(cx, |state, _| state.preferences());
+            true
+        } else {
+            false
+        }
     }
 
     fn sync_widgets(&mut self, cx: &mut Context<Self>) {
@@ -382,10 +564,43 @@ impl PreferencesPanel {
             stepper.update(cx, |stepper, cx| stepper.set_value(value, cx));
         }
         self.syncing.set(false);
+        cx.notify();
+    }
+
+    fn mark(&mut self, field: FieldKey) {
+        self.pending_reconcile =
+            match std::mem::replace(&mut self.pending_reconcile, Reconcile::None) {
+                Reconcile::All => Reconcile::All,
+                Reconcile::None => Reconcile::Fields(vec![field]),
+                Reconcile::Fields(mut keys) => {
+                    if !keys.contains(&field) {
+                        keys.push(field);
+                    }
+                    Reconcile::Fields(keys)
+                }
+            };
+    }
+
+    fn mark_all(&mut self) {
+        self.pending_reconcile = Reconcile::All;
+    }
+
+    fn flush_reconcile(&mut self, cx: &mut Context<Self>) {
+        match std::mem::replace(&mut self.pending_reconcile, Reconcile::None) {
+            Reconcile::None => {}
+            Reconcile::All => self.sync_widgets(cx),
+            Reconcile::Fields(keys) => {
+                self.syncing.set(true);
+                for key in keys {
+                    self.sync_field(key, cx);
+                }
+                self.syncing.set(false);
+                cx.notify();
+            }
+        }
     }
 
     fn sync_field(&mut self, key: FieldKey, cx: &mut Context<Self>) {
-        self.syncing.set(true);
         match key {
             FieldKey::Bool(field) => {
                 let value = field.value(&self.confirmed);
@@ -422,8 +637,6 @@ impl PreferencesPanel {
             }
             FieldKey::Section(section) => self.sync_section(section, cx),
         }
-        self.syncing.set(false);
-        cx.notify();
     }
 
     fn sync_section(&mut self, section: Section, cx: &mut Context<Self>) {
@@ -447,17 +660,35 @@ impl PreferencesPanel {
         }
     }
 
+    fn set_error(&mut self, field: FieldKey, message: String) {
+        if let Some(existing) = self.errors.iter_mut().find(|error| error.field == field) {
+            existing.message = message;
+        } else {
+            self.errors.push(FieldError { field, message });
+        }
+    }
+
+    fn clear_error(&mut self, field: FieldKey) {
+        // A successful section restore is related to every field it just
+        // wrote; an unrelated save must keep its error visible.
+        self.errors.retain(|error| {
+            error.field != field
+                && !(matches!(field, FieldKey::Section(section) if error.field.section() == section))
+        });
+    }
+
     fn on_bool(&mut self, field: BoolField, value: bool, cx: &mut Context<Self>) {
         self.submit(field.patch(value), FieldKey::Bool(field), cx);
     }
 
     fn on_choice(&mut self, field: ChoiceField, value: &str, cx: &mut Context<Self>) {
         let Some(patch) = field.patch(value) else {
-            self.error = Some(FieldError {
-                field: FieldKey::Choice(field),
-                message: format!("Invalid value for {}", field.key()),
-            });
-            self.sync_field(FieldKey::Choice(field), cx);
+            self.set_error(
+                FieldKey::Choice(field),
+                format!("Invalid value for {}", field.key()),
+            );
+            self.mark(FieldKey::Choice(field));
+            cx.notify();
             return;
         };
         self.submit(patch, FieldKey::Choice(field), cx);
@@ -534,13 +765,23 @@ impl PreferencesPanel {
         self.visible
     }
 
-    #[cfg(test)]
     pub(crate) fn saving(&self) -> bool {
         self.saving
     }
 
-    /// Test entry points that exercise the same submit path as a widget
-    /// listener, without nesting an entity update inside another.
+    fn render_open(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        self.flush_reconcile(cx);
+        self.open_pending_restore(window, cx);
+        if self.focus_pending {
+            if self.return_focus.is_none() {
+                self.return_focus = window.focused(cx);
+            }
+            window.focus(&self.focus);
+            self.focus_pending = false;
+        }
+        render::render_panel(self, cx)
+    }
+
     #[cfg(test)]
     pub(crate) fn set_bool_for_test(
         &mut self,
@@ -580,18 +821,6 @@ impl PreferencesPanel {
             .as_ref()
             .is_some_and(|confirm| confirm.read(cx).is_open())
     }
-
-    fn render_open(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        self.open_pending_restore(window, cx);
-        if self.focus_pending {
-            if self.return_focus.is_none() {
-                self.return_focus = window.focused(cx);
-            }
-            window.focus(&self.focus);
-            self.focus_pending = false;
-        }
-        render::render_panel(self, cx)
-    }
 }
 
 impl Render for PreferencesPanel {
@@ -619,11 +848,33 @@ fn read_only_reason(state: &AppState) -> Option<String> {
     None
 }
 
-fn save(session: &Arc<CoreSession>, patch: PreferencesPatch) -> Result<Preferences, String> {
-    session
-        .update_preferences(patch)
-        .map(|(preferences, _warning)| preferences)
-        .map_err(|error| error.message().to_string())
+fn session_writer(session: Option<Arc<CoreSession>>) -> SaveFn {
+    Arc::new(move |patch| {
+        let Some(session) = session.as_ref() else {
+            return WriteOutcome::Failed {
+                message:
+                    "Preferences are read-only because this window has no application session."
+                        .into(),
+                authoritative: Preferences::default(),
+            };
+        };
+        match session.update_preferences(patch) {
+            Ok((preferences, _warning)) => WriteOutcome::Saved(preferences),
+            Err(error) => {
+                // A post-rename directory-sync failure still committed the new
+                // file. Read the authoritative state back so reconciliation
+                // uses the committed values; this is a read, never a retry.
+                let authoritative = session
+                    .reload_preferences()
+                    .map(|result| result.preferences)
+                    .unwrap_or_else(|_| session.preferences());
+                WriteOutcome::Failed {
+                    message: error.message().to_string(),
+                    authoritative,
+                }
+            }
+        }
+    })
 }
 
 fn patch_changes(confirmed: &Preferences, patch: &PreferencesPatch) -> bool {

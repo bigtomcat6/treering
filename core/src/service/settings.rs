@@ -18,6 +18,21 @@ fn requested_scan_depth(changes: &PreferencesPatch) -> Option<u8> {
     changes.discovery.as_ref().and_then(|discovery| discovery.scan_depth)
 }
 
+/// The documented public platform label for the compiled target. Release builds
+/// are macOS arm64; hosted Linux CI reports the Linux target it built.
+fn platform_label() -> String {
+    let os = match std::env::consts::OS {
+        "macos" => "macOS",
+        "linux" => "Linux",
+        other => other,
+    };
+    let arch = match std::env::consts::ARCH {
+        "aarch64" => "arm64",
+        other => other,
+    };
+    format!("{os} {arch}")
+}
+
 fn read_only() -> AppError {
     AppError::new("", ErrorCode::PermissionDenied, "Preferences are read-only in this window.", false)
 }
@@ -86,7 +101,7 @@ impl Service {
             app_version: env!("CARGO_PKG_VERSION").to_string(),
             git_version: git.as_ref().map(|git| git.version.clone()),
             display_git_path: git.as_ref().map(|git| display_bytes(git.path.as_os_str().as_encoded_bytes()).0),
-            platform: "macOS arm64".to_string(),
+            platform: platform_label(),
         })
     }
 

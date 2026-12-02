@@ -534,6 +534,15 @@ pub(crate) enum FieldKey {
 }
 
 impl FieldKey {
+    pub(crate) fn section(self) -> Section {
+        match self {
+            FieldKey::Bool(field) => field.section(),
+            FieldKey::Choice(field) => field.section(),
+            FieldKey::Int(field) => field.section(),
+            FieldKey::Section(section) => section,
+        }
+    }
+
     pub(crate) fn label(self) -> String {
         match self {
             FieldKey::Bool(field) => field.key().to_string(),

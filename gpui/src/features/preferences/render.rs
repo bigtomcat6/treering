@@ -6,8 +6,8 @@
 //! restore actions, and explain why saving is refused.
 
 use gpui::{
-    AnyElement, Context, Div, IntoElement, MouseButton, SharedString, div, prelude::*, px, rgb,
-    rgba,
+    AnyElement, Context, Div, IntoElement, KeyDownEvent, MouseButton, SharedString, div,
+    prelude::*, px, rgb, rgba,
 };
 
 use super::model::{BoolField, ChoiceField, IntField, Section};
@@ -52,7 +52,12 @@ pub(super) fn render_panel(
         .text_sm()
         .key_context("PreferencesModal")
         .track_focus(&focus)
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_key_down(cx.listener(|panel, event: &KeyDownEvent, window, cx| {
+            if panel.key_down(event, window, cx) {
+                cx.stop_propagation();
+            }
+        }));
 
     card = card.child(render_sidebar(panel, cx));
     card = card.child(render_body(panel, cx));
@@ -174,7 +179,7 @@ fn render_body(
         );
     }
 
-    if let Some(error) = &panel.error {
+    for error in &panel.errors {
         let field = error.field.label();
         body = body.child(
             div().px_3().pt_2().child(
@@ -185,7 +190,7 @@ fn render_body(
                     })
                     .child(
                         Banner::new(
-                            "preferences-error",
+                            format!("preferences-error-{}", field),
                             BannerTone::Error,
                             format!("{field}: {}", error.message),
                         )

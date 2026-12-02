@@ -21,7 +21,7 @@ pub(crate) use model::{AboutInfo, BoolField, ChoiceField, IntField, Section};
 pub(crate) use model::{
     defaults_for_section as section_defaults, format_for_date_display as date_formatter,
 };
-pub(crate) use panel::PreferencesPanel;
+pub(crate) use panel::{PreferencesPanel, SaveFn, WriteOutcome};
 
 use gpui::{AnyView, App, AppContext as _, Context, Entity, Window};
 
@@ -36,6 +36,18 @@ pub(crate) fn new_with_about(
     cx: &mut Context<PreferencesPanel>,
 ) -> PreferencesPanel {
     PreferencesPanel::new_with_about(state, about, window, cx)
+}
+
+/// Build a panel with both injectable seams: the About source and the settings
+/// writer. Tests use this to emulate committed and uncommitted store failures.
+pub(crate) fn new_with_seams(
+    state: Entity<AppState>,
+    about: AboutLoader,
+    writer: Option<SaveFn>,
+    window: &mut Window,
+    cx: &mut Context<PreferencesPanel>,
+) -> PreferencesPanel {
+    PreferencesPanel::new_with_seams(state, about, writer, window, cx)
 }
 
 #[allow(dead_code)]

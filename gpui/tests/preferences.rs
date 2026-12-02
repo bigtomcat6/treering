@@ -34,12 +34,17 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use app_state::AppState;
-use gpui::{AppContext, Entity, Modifiers, TestAppContext, VisualTestContext, point};
+use gpui::{
+    AppContext, Context, Entity, IntoElement, Modifiers, Render, TestAppContext, VisualTestContext,
+    Window, div, point, prelude::*,
+};
 use jobs::Jobs;
 use preferences_feature::{
-    AboutInfo, BoolField, ChoiceField, IntField, PreferencesPanel, Section, new_with_about,
+    AboutInfo, BoolField, ChoiceField, IntField, PreferencesPanel, SaveFn, Section, WriteOutcome,
+    new_with_about, new_with_seams,
 };
 use session::{CoreSession, StorageMode};
+use treering::widgets::TextInput;
 use treering_core::types::{CommitOrder, DateDisplay, FileView, Preferences, PreferencesPatch};
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -132,6 +137,9 @@ fn settle(panel: &Entity<PreferencesPanel>, cx: &mut VisualTestContext) {
         cx.run_until_parked();
         std::thread::sleep(Duration::from_millis(1));
     }
+    // Widget reconciliation is deferred out of control callbacks; force one
+    // frame so the assertions below read the settled control state.
+    let _ = cx.debug_bounds("preferences-panel");
     cx.run_until_parked();
 }
 
@@ -281,8 +289,9 @@ fn write_failure_rolls_the_control_back_and_names_the_field(cx: &mut TestAppCont
         "the failing field is named in the panel"
     );
     assert!(
-        cx.debug_bounds("preferences-error").is_some(),
-        "the failure is reported on the panel"
+        cx.debug_bounds("preferences-error-discovery.scanDepth")
+            .is_some(),
+        "the banner is addressable per failed field"
     );
     assert!(
         !preferences_file(&temp).exists(),
@@ -591,6 +600,312 @@ fn fresh_isolated_home_and_data_show_defaults_without_a_preferences_file(cx: &mu
         String::from_utf8_lossy(&output.stderr)
     );
     let _ = fs::remove_dir_all(&temp.0);
+}
+
+#[gpui::test]
+fn selecting_the_current_dropdown_option_is_a_noop_without_reentering_the_widget(
+    cx: &mut TestAppContext,
+) {
+    let (temp, _session, _state, panel, cx) = harness(cx, "same-option", unknown_about());
+    open(&panel, Section::Details, cx);
+    // Opening the menu focuses the Select and highlights its current option.
+    // Enter activates the highlight through the widget's real on_change path,
+    // i.e. selecting the already-selected value.
+    click(cx, "preferences-details.fileView");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert!(
+        panel.read_with(cx, |panel, _| panel.is_open()),
+        "an unchanged selection must not re-enter or close the panel"
+    );
+    assert_eq!(
+        panel.read_with(cx, |panel, cx| {
+            panel.choice_value(ChoiceField::DetailsFileView, cx)
+        }),
+        Some("tree".to_string())
+    );
+    assert!(
+        !preferences_file(&temp).exists(),
+        "an unchanged selection must not write preferences"
+    );
+}
+
+#[gpui::test]
+fn rapid_reversal_keeps_the_last_intent_for_buttons_and_choices(cx: &mut TestAppContext) {
+    let (temp, session, _state, panel, cx) = harness(cx, "reversal", unknown_about());
+    open(&panel, Section::Rows, cx);
+    // Two real clicks on the checkbox before the first serialized save settles:
+    // off then back on. The second intent must be evaluated against the value
+    // settled at dequeue, not dropped against the pre-write snapshot.
+    let bounds = cx.debug_bounds("preferences-rows.showAuthor").unwrap();
+    let center = point(
+        bounds.origin.x + bounds.size.width / 2.0,
+        bounds.origin.y + bounds.size.height / 2.0,
+    );
+    cx.simulate_click(center, Modifiers::none());
+    cx.simulate_click(center, Modifiers::none());
+    settle(&panel, cx);
+    assert!(
+        session.preferences().rows.show_author,
+        "the last button intent must win"
+    );
+    assert!(panel.read_with(cx, |panel, cx| panel.bool_value(BoolField::RowsAuthor, cx)));
+
+    open(&panel, Section::Details, cx);
+    panel.update(cx, |panel, cx| {
+        panel.set_choice_for_test(ChoiceField::DetailsFileView, "list", cx);
+        panel.set_choice_for_test(ChoiceField::DetailsFileView, "tree", cx);
+    });
+    settle(&panel, cx);
+    assert_eq!(
+        session.preferences().details.file_view,
+        FileView::Tree,
+        "the last dropdown intent must win"
+    );
+    let saved = fs::read_to_string(preferences_file(&temp)).unwrap();
+    assert!(saved.contains("\"showAuthor\":true"), "{saved}");
+    assert!(saved.contains("\"fileView\":\"tree\""), "{saved}");
+}
+
+#[gpui::test]
+fn unrelated_success_keeps_the_previous_field_error_until_that_field_saves(
+    cx: &mut TestAppContext,
+) {
+    let (temp, session, _state, panel, cx) = harness(cx, "preserve-error", unknown_about());
+    open(&panel, Section::Discovery, cx);
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(temp.0.join("data"), fs::Permissions::from_mode(0o500)).unwrap();
+    panel.update(cx, |panel, cx| {
+        panel.set_int_for_test(IntField::DiscoveryDepth, 8, cx)
+    });
+    settle(&panel, cx);
+    fs::set_permissions(temp.0.join("data"), fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(
+        cx.debug_bounds("preferences-field-error-discovery.scanDepth")
+            .is_some(),
+        "the failed field is named before any unrelated save"
+    );
+
+    open(&panel, Section::Search, cx);
+    panel.update(cx, |panel, cx| {
+        panel.set_bool_for_test(BoolField::SearchCaseSensitive, true, cx)
+    });
+    settle(&panel, cx);
+    assert!(session.preferences().search.case_sensitive);
+    assert!(
+        cx.debug_bounds("preferences-field-error-discovery.scanDepth")
+            .is_some(),
+        "an unrelated successful save must not clear the visible field error"
+    );
+
+    open(&panel, Section::Discovery, cx);
+    panel.update(cx, |panel, cx| {
+        panel.set_int_for_test(IntField::DiscoveryDepth, 8, cx)
+    });
+    settle(&panel, cx);
+    assert_eq!(session.preferences().discovery.scan_depth, 8);
+    assert!(
+        cx.debug_bounds("preferences-field-error-discovery.scanDepth")
+            .is_none(),
+        "saving the failed field clears its error"
+    );
+}
+
+#[gpui::test]
+fn pre_commit_failure_rolls_back_without_claiming_a_replacement(cx: &mut TestAppContext) {
+    let temp = TempDir::new("precommit");
+    let session = CoreSession::open_in(temp.0.join("data")).expect("fresh session");
+    let jobs = Jobs::default();
+    let state =
+        cx.new(|cx| AppState::new_launch_with_session(None, session.clone(), jobs.clone(), cx));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted = calls.clone();
+    let writer_session = session.clone();
+    let writer: SaveFn = Arc::new(move |_patch| {
+        counted.fetch_add(1, Ordering::SeqCst);
+        WriteOutcome::Failed {
+            message: "simulated pre-commit failure".into(),
+            authoritative: writer_session.preferences(),
+        }
+    });
+    let (panel, cx) = cx.add_window_view(|window, cx| {
+        new_with_seams(state.clone(), unknown_about(), Some(writer), window, cx)
+    });
+    open(&panel, Section::Paging, cx);
+    panel.update(cx, |panel, cx| {
+        panel.set_int_for_test(IntField::PagingInitial, 2_500, cx)
+    });
+    settle(&panel, cx);
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "one attempt, no retries");
+    assert_eq!(session.preferences().paging.initial_count, 2_000);
+    assert_eq!(
+        state.read_with(cx, |state, _| state.preferences().paging.initial_count),
+        2_000
+    );
+    assert_eq!(
+        panel.read_with(cx, |panel, cx| panel.int_value(IntField::PagingInitial, cx)),
+        2_000,
+        "a pre-commit failure rolls the control back"
+    );
+    assert!(
+        cx.debug_bounds("preferences-field-error-paging.initialCount")
+            .is_some()
+    );
+    assert!(!preferences_file(&temp).exists());
+}
+
+#[gpui::test]
+fn post_commit_failure_adopts_the_authoritative_value_without_a_second_write(
+    cx: &mut TestAppContext,
+) {
+    let temp = TempDir::new("postcommit");
+    let session = CoreSession::open_in(temp.0.join("data")).expect("fresh session");
+    let jobs = Jobs::default();
+    let state =
+        cx.new(|cx| AppState::new_launch_with_session(None, session.clone(), jobs.clone(), cx));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let writer_session = session.clone();
+    let counted = calls.clone();
+    let writer: SaveFn = Arc::new(move |patch| {
+        counted.fetch_add(1, Ordering::SeqCst);
+        // Emulate the store's committed-then-error path: the replacement lands,
+        // then durability is reported as unconfirmed. Production reads the
+        // committed state back and returns it here as `authoritative`.
+        let committed = writer_session
+            .update_preferences(patch)
+            .expect("emulated committed replacement")
+            .0;
+        WriteOutcome::Failed {
+            message:
+                "Preference file was replaced but the directory sync failed; durability is unconfirmed."
+                    .into(),
+            authoritative: committed,
+        }
+    });
+    let (panel, cx) = cx.add_window_view(|window, cx| {
+        new_with_seams(state.clone(), unknown_about(), Some(writer), window, cx)
+    });
+    open(&panel, Section::Paging, cx);
+    panel.update(cx, |panel, cx| {
+        panel.set_int_for_test(IntField::PagingInitial, 2_500, cx)
+    });
+    settle(&panel, cx);
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "no retry or double write");
+    assert_eq!(session.preferences().paging.initial_count, 2_500);
+    assert_eq!(
+        state.read_with(cx, |state, _| state.preferences().paging.initial_count),
+        2_500,
+        "the panel adopts the verified authoritative state"
+    );
+    assert_eq!(
+        panel.read_with(cx, |panel, cx| panel.int_value(IntField::PagingInitial, cx)),
+        2_500,
+        "the control reconciles to the committed value, not the stale snapshot"
+    );
+    assert!(
+        cx.debug_bounds("preferences-field-error-paging.initialCount")
+            .is_some(),
+        "the durability error stays visible"
+    );
+    let saved = fs::read_to_string(preferences_file(&temp)).unwrap();
+    assert!(saved.contains("\"initialCount\":2500"), "{saved}");
+}
+
+#[gpui::test]
+fn escape_dismisses_an_open_dropdown_before_the_panel(cx: &mut TestAppContext) {
+    let (_temp, _session, _state, panel, cx) = harness(cx, "escape-dropdown", unknown_about());
+    open(&panel, Section::Details, cx);
+    click(cx, "preferences-details.fileView");
+    let select = panel.read_with(cx, |panel, _| {
+        panel
+            .controls
+            .choices
+            .iter()
+            .find(|(field, _)| *field == ChoiceField::DetailsFileView)
+            .map(|(_, select)| select.clone())
+            .unwrap()
+    });
+    assert!(select.read_with(cx, |select, _| select.is_open()));
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(
+        !select.read_with(cx, |select, _| select.is_open()),
+        "Escape closes the focused dropdown first"
+    );
+    assert!(
+        panel.read_with(cx, |panel, _| panel.is_open()),
+        "the panel stays open after dismissing the dropdown"
+    );
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(!panel.read_with(cx, |panel, _| panel.is_open()));
+}
+
+#[gpui::test]
+fn tab_traps_focus_inside_the_panel_and_wraps(cx: &mut TestAppContext) {
+    let (_temp, _session, _state, panel, cx) = harness(cx, "focus-trap", unknown_about());
+    open(&panel, Section::Timeline, cx);
+    let (container, first, last) = panel.read_with(cx, |panel, _| {
+        let first = panel.controls.nav[0].1.clone();
+        let last = panel
+            .controls
+            .restore
+            .iter()
+            .find(|(section, _)| *section == Section::Timeline)
+            .map(|(_, focus)| focus.clone())
+            .unwrap();
+        (panel.focus_handle(), first, last)
+    });
+    let focused = |cx: &mut VisualTestContext| cx.update(|window, cx| window.focused(cx));
+    assert_eq!(focused(cx), Some(container));
+    cx.simulate_keystrokes("tab");
+    assert_eq!(focused(cx), Some(first.clone()));
+    cx.simulate_keystrokes("shift-tab");
+    assert_eq!(focused(cx), Some(last.clone()));
+    cx.simulate_keystrokes("tab");
+    assert_eq!(focused(cx), Some(first));
+}
+
+#[gpui::test]
+fn cmd_comma_still_opens_while_a_text_field_is_focused(cx: &mut TestAppContext) {
+    struct TextFieldHost {
+        panel: Entity<PreferencesPanel>,
+        input: Entity<TextInput>,
+    }
+    impl Render for TextFieldHost {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .child(self.panel.clone())
+                .child(self.input.clone())
+        }
+    }
+
+    let temp = TempDir::new("hotkey-text");
+    let session = CoreSession::open_in(temp.0.join("data")).expect("fresh session");
+    let jobs = Jobs::default();
+    let state =
+        cx.new(|cx| AppState::new_launch_with_session(None, session.clone(), jobs.clone(), cx));
+    let (host, cx) = cx.add_window_view(|_window, cx| {
+        let panel = cx.new(|cx| new_with_about(state.clone(), unknown_about(), _window, cx));
+        let input = cx.new(|cx| TextInput::with_selector("", "Find", "preferences-test-text", cx));
+        TextFieldHost { panel, input }
+    });
+    let panel = host.read_with(cx, |host, _| host.panel.clone());
+    let input = host.read_with(cx, |host, _| host.input.clone());
+    let input_focus = input.read_with(cx, |input, _| input.focus_handle());
+    cx.update(|window, _| window.focus(&input_focus));
+    cx.run_until_parked();
+    assert!(
+        cx.update(|window, cx| input.read(cx).focus_handle().is_focused(window)),
+        "the text field owns focus before the shortcut"
+    );
+    cx.simulate_keystrokes("secondary-,");
+    cx.run_until_parked();
+    assert!(
+        panel.read_with(cx, |panel, _| panel.is_open()),
+        "Cmd+, opens preferences even when a Find-style text field is focused"
+    );
 }
 
 #[gpui::test]
