@@ -809,7 +809,6 @@ impl AppState {
         {
             return;
         }
-        self.refresh_in_flight = false;
         match result {
             Ok(Ok(loaded)) => {
                 // Publish under a new revision so the graph view adopts the
@@ -817,16 +816,14 @@ impl AppState {
                 // the read. A row click from that old frame is rejected.
                 let next = self.graph_revision.wrapping_add(1);
                 self.graph_revision = next;
-                if self.publish_session_graph(next, loaded, cx) {
-                    self.graph_stale = false;
-                    self.refresh_failure = None;
-                    cx.notify();
-                } else {
+                if !self.publish_session_graph(next, loaded, cx) {
+                    self.refresh_in_flight = false;
                     self.graph_stale = true;
                 }
             }
             Ok(Err(reason)) => self.fail_refresh(reason, cx),
             Err(JobError::Shutdown) => {
+                self.refresh_in_flight = false;
                 self.refresh_dirty = false;
                 return;
             }
@@ -1112,6 +1109,7 @@ impl AppState {
         self.graph_stale = false;
         self.refresh_failure = None;
         self.graph_load_claim = None;
+        self.refresh_in_flight = false;
         if self
             .status
             .as_ref()
