@@ -572,9 +572,8 @@ fn build(mut tokens: Vec<Token>) -> InlineText {
                     + delimiter.close_italic;
                 let literal = delimiter.len.saturating_sub(used);
                 if literal > 0 {
-                    let markers: String = std::iter::repeat(delimiter.character)
-                        .take(literal)
-                        .collect();
+                    let markers: String =
+                        std::iter::repeat_n(delimiter.character, literal).collect();
                     push_span(
                         &mut text,
                         &mut spans,
