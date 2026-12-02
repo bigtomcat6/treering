@@ -31,10 +31,10 @@ mod emoji;
 pub const MAX_INPUT_BYTES: usize = 64 * 1024;
 
 const MAX_SHORTCODE_ALIAS_BYTES: usize = 64;
-/// Longest run of trailing punctuation examined past the input cap when deciding
-/// whether a URL candidate really ended there. Bounds work outside the capped
-/// input while covering ordinary prose punctuation.
-const MAX_URL_BOUNDARY_PUNCTUATION: usize = 32;
+/// Longest run of trailing punctuation read past the input cap when deciding
+/// whether a URL candidate really ended there. The cap also bounds work, so an
+/// unusually long punctuation run is treated as "not proven" and stays plain.
+const MAX_URL_BOUNDARY_LOOKAHEAD: usize = 32;
 const CODE_BACKGROUND: u32 = 0x80808024;
 const LINK_COLOR: u32 = 0x3b82f6ff;
 
@@ -289,11 +289,12 @@ fn tokenize(source: &str, remainder: Option<&str>) -> Vec<Token> {
 /// trailing punctuation that would be trimmed from a candidate also proves it
 /// is complete when followed by one of those or by the end of input. Bidi
 /// controls are intentionally not a terminator here: a candidate containing one
-/// is rejected rather than linked. The punctuation lookahead is bounded because
-/// the byte cap must also bound the work.
+/// is rejected rather than linked. The lookahead is bounded so the cap also
+/// bounds total work; an over-long punctuation run just leaves the candidate
+/// plain.
 fn starts_url_terminator(remainder: &str) -> bool {
     let mut characters = remainder.chars();
-    for _ in 0..=MAX_URL_BOUNDARY_PUNCTUATION {
+    for _ in 0..=MAX_URL_BOUNDARY_LOOKAHEAD {
         match characters.next() {
             None => return true,
             Some(character)
@@ -538,16 +539,10 @@ fn scan_url(source: &str, position: usize) -> Option<UrlScan> {
         match character {
             '(' => parentheses += 1,
             ')' => parentheses -= 1,
-            '（' => parentheses += 1,
-            '）' => parentheses -= 1,
             '[' => brackets += 1,
             ']' => brackets -= 1,
-            '［' => brackets += 1,
-            '］' => brackets -= 1,
             '{' => braces += 1,
             '}' => braces -= 1,
-            '｛' => braces += 1,
-            '｝' => braces -= 1,
             _ => {}
         }
     }
@@ -562,7 +557,7 @@ fn scan_url(source: &str, position: usize) -> Option<UrlScan> {
                 parentheses += 1;
                 true
             }
-            '）' if parentheses < 0 => {
+            ')' if parentheses < 0 => {
                 parentheses += 1;
                 true
             }
@@ -570,15 +565,7 @@ fn scan_url(source: &str, position: usize) -> Option<UrlScan> {
                 brackets += 1;
                 true
             }
-            '］' if brackets < 0 => {
-                brackets += 1;
-                true
-            }
             '}' if braces < 0 => {
-                braces += 1;
-                true
-            }
-            '｝' if braces < 0 => {
                 braces += 1;
                 true
             }

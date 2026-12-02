@@ -363,6 +363,16 @@ fn byte_cap_never_changes_a_url_destination() {
     );
     assert!(inline.text().ends_with(url));
 
+    // Trailing punctuation just past the cap is trimmed by a full parse, so
+    // the URL itself is still proven complete at the boundary.
+    let input = format!("{prefix}{url}, tail");
+    let inline = InlineText::parse(&input);
+    assert_eq!(
+        inline.spans().last().and_then(|span| span.link.clone()),
+        Some(url.to_string()),
+        "trailing punctuation past the cap must not hide a complete URL"
+    );
+
     // A URL that ends before the cap always keeps its link.
     let short = format!(
         "{url} and more text to pass the cap {}",
