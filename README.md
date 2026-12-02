@@ -15,7 +15,7 @@ platform release acceptance are not part of this repository yet.
   arbitrarily long histories.
 - **Commit details** — changed-file lists, bounded patches and review state.
 - **Find** — commit search, parent/child jumps, branch/remote/tag filters and
-  persisted display options in an isolated store.
+  persisted display options in the one application preferences store.
 - **Project sidebar** — project folders, repository discovery, repository names,
   scans, drag admission and isolated project stores.
 - **Preferences** — four typed TreeRing-native groups (`timeline`, `rows`,
@@ -93,8 +93,13 @@ cargo run -p treering --locked -- /path/to/folder-or-repository
 - Display name and window title: **TreeRing**
 - Bundle identifier: `io.github.bigtomcat6.treering`
 - Application data: `io.github.bigtomcat6.treering`
-- Find preferences: `io.github.bigtomcat6.treering-find`
+- Find preferences: the application data `preferences-v1.json` (shared with
+  the sidebar and graph display settings)
 - Environment variables owned by TreeRing use the `TREERING_` prefix.
+
+The previous `io.github.bigtomcat6.treering-find` directory is intentionally
+left untouched: TreeRing does not read, migrate, dual-write or delete it.
+Customizations made there must be reapplied in the unified preferences.
 
 TreeRing does not migrate or probe data from an older product namespace. A
 fresh namespace is intentional.

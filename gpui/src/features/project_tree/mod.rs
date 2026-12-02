@@ -47,7 +47,7 @@ use gpui::{
     Render, SharedString, Subscription, Window, div, prelude::*, px, rgb,
 };
 
-use crate::app_state::AppState;
+use crate::app_state::{AppState, CoreSession, StorageMode};
 use crate::jobs::{JobError, JobSlot};
 
 const PANEL_BG: u32 = 0x1e2126;
@@ -332,6 +332,16 @@ trait ProjectTreeBackend: Send + Sync {
     fn remove_project(&self, project_id: &str) -> Result<ProjectSnapshot, AppError>;
     fn scan_depth(&self) -> Result<u8, AppError>;
     fn set_scan_depth(&self, depth: u8) -> Result<u8, AppError>;
+    /// Open one registered repository through the core project registry. The
+    /// default fake backends keep the historical path-only flow.
+    fn open_project(
+        &self,
+        _project_id: &str,
+        _repository_id: &str,
+        _cancel: CancelToken,
+    ) -> Result<Option<(Arc<Service>, treering_core::service::PreparedProjectOpen)>, AppError> {
+        Ok(None)
+    }
     /// Whether the store is being browsed without the writer lease.
     fn read_only(&self) -> bool {
         false
@@ -355,7 +365,8 @@ enum CoreInit {
 }
 
 struct CoreBackend {
-    service: Service,
+    service: Arc<Service>,
+    session: Option<Arc<CoreSession>>,
     data_dir: PathBuf,
     init: Mutex<CoreInit>,
     writer_lock: Mutex<Option<StoreLock>>,
@@ -371,12 +382,32 @@ impl CoreBackend {
             },
         );
         Self {
-            service,
+            service: Arc::new(service),
+            session: None,
             data_dir,
             init: Mutex::new(CoreInit::New),
             writer_lock: Mutex::new(None),
         }
     }
+
+    /// Production backend over the one application session. The session
+    /// already bound the store, acquired the writer lease and bootstrapped Git;
+    /// this adapter must never bind or lock a second time.
+    fn from_session(session: Arc<CoreSession>) -> Self {
+        let init = if session.storage_mode() == StorageMode::Writable {
+            CoreInit::Ready
+        } else {
+            CoreInit::ReadOnly
+        };
+        Self {
+            service: session.service().clone(),
+            data_dir: session.data_dir().to_path_buf(),
+            session: Some(session),
+            init: Mutex::new(init),
+            writer_lock: Mutex::new(None),
+        }
+    }
+
 
     /// Bind the private store only after the user asks to load it. The writer
     /// lock is acquired before `bind_data_dir` and kept for this backend's
@@ -385,6 +416,9 @@ impl CoreBackend {
     /// sidebar can still read the saved list and scan projects into memory, but
     /// every mutation is refused.
     fn ensure_initialized(&self) -> Result<(), AppError> {
+        if self.session.is_some() {
+            return Ok(());
+        }
         let mut init = self
             .init
             .lock()
@@ -423,6 +457,9 @@ impl CoreBackend {
     }
 
     fn is_read_only(&self) -> bool {
+        if let Some(session) = &self.session {
+            return session.storage_mode() == StorageMode::ReadOnly;
+        }
         *self
             .init
             .lock()
@@ -544,6 +581,9 @@ impl ProjectTreeBackend for CoreBackend {
 
     fn scan_depth(&self) -> Result<u8, AppError> {
         self.ensure_initialized()?;
+        if let Some(session) = &self.session {
+            return Ok(session.preferences().discovery.scan_depth);
+        }
         Ok(self
             .service
             .get_settings(GetSettingsRequest {
@@ -556,6 +596,17 @@ impl ProjectTreeBackend for CoreBackend {
 
     fn set_scan_depth(&self, depth: u8) -> Result<u8, AppError> {
         self.ensure_writable()?;
+        if let Some(session) = &self.session {
+            session
+                .update_preferences(PreferencesPatch {
+                    discovery: Some(DiscoveryPatch {
+                        scan_depth: Some(depth),
+                    }),
+                    ..PreferencesPatch::default()
+                })
+                .map_err(|error| AppError::new("", ErrorCode::StorageFailed, error.message(), false))?;
+            return Ok(session.preferences().discovery.scan_depth);
+        }
         Ok(self
             .service
             .update_settings(UpdateSettingsRequest {
@@ -570,6 +621,22 @@ impl ProjectTreeBackend for CoreBackend {
             .preferences
             .discovery
             .scan_depth)
+    }
+
+    fn open_project(
+        &self,
+        project_id: &str,
+        repository_id: &str,
+        cancel: CancelToken,
+    ) -> Result<Option<(Arc<Service>, treering_core::service::PreparedProjectOpen)>, AppError> {
+        self.ensure_initialized()?;
+        // A fixture backend may have bound the store without discovering Git
+        // yet. This is a read-only probe and is retried only when missing.
+        if self.session.is_none() && !cancel.is_cancelled() && self.service.current_git().is_none() {
+            let _ = self.service.bootstrap();
+        }
+        let prepared = self.service.prepare_project_open(project_id, repository_id, cancel)?;
+        Ok(Some((self.service.clone(), prepared)))
     }
 
     fn begin_picker(self: Arc<Self>) -> Result<Box<dyn PickLease>, AppError> {
@@ -773,6 +840,7 @@ pub(super) struct ProjectTreePanel {
     startup_folder: Option<PathBuf>,
     startup_done: bool,
     pending_open_project: Option<String>,
+    pending_open_repository: Option<(String, String)>,
     pending_remove: Option<String>,
     depth: u8,
     depth_loaded: bool,
@@ -780,6 +848,8 @@ pub(super) struct ProjectTreePanel {
     #[cfg(test)]
     pick_override: Option<PathBuf>,
     init_slot: JobSlot,
+    open_slot: JobSlot,
+    watch_slot: JobSlot,
     refresh_slot: JobSlot,
     tree_slot: JobSlot,
     action_slot: JobSlot,
@@ -788,13 +858,27 @@ pub(super) struct ProjectTreePanel {
     names_slot: JobSlot,
     depth_slot: JobSlot,
     _state_observer: Subscription,
+    _preferences_subscription: Subscription,
     _activation_observer: Option<Subscription>,
 }
 
 #[allow(dead_code)] // the test harness includes this module without calling mount
 pub(super) fn mount(state: Entity<AppState>, window: &mut Window, cx: &mut App) -> AnyView {
-    let backend = private_app_data_dir()
-        .map(|dir| Arc::new(CoreBackend::new(dir)) as Arc<dyn ProjectTreeBackend>);
+    let backend = {
+        let (session, unavailable) = state.read_with(cx, |state, _| {
+            (state.session(), state.session_unavailable())
+        });
+        if unavailable {
+            None
+        } else {
+            session
+                .map(|session| Arc::new(CoreBackend::from_session(session)) as Arc<dyn ProjectTreeBackend>)
+                .or_else(|| {
+                    private_app_data_dir()
+                        .map(|dir| Arc::new(CoreBackend::new(dir)) as Arc<dyn ProjectTreeBackend>)
+                })
+        }
+    };
     let panel = cx.new(|cx| ProjectTreePanel::new(state, backend, cx));
     panel.update(cx, |panel, cx| panel.observe_activation(window, cx));
     panel.into()
@@ -854,6 +938,7 @@ impl ProjectTreePanel {
             startup_folder,
             startup_done: false,
             pending_open_project: None,
+            pending_open_repository: None,
             pending_remove: None,
             depth: 3,
             depth_loaded: false,
@@ -861,6 +946,8 @@ impl ProjectTreePanel {
             #[cfg(test)]
             pick_override: None,
             init_slot: JobSlot::default(),
+            open_slot: JobSlot::default(),
+            watch_slot: JobSlot::default(),
             refresh_slot: JobSlot::default(),
             tree_slot: JobSlot::default(),
             action_slot: JobSlot::default(),
@@ -869,6 +956,16 @@ impl ProjectTreePanel {
             names_slot: JobSlot::default(),
             depth_slot: JobSlot::default(),
             _state_observer: cx.observe(&observer_state, |_, _, cx| cx.notify()),
+            _preferences_subscription: cx.subscribe(
+                &observer_state,
+                |panel: &mut Self, state, event: &crate::app_state::AppEvent, cx| {
+                    if matches!(event, crate::app_state::AppEvent::PreferencesChanged { .. }) {
+                        panel.depth = state.read(cx).preferences().discovery.scan_depth;
+                        panel.depth_loaded = true;
+                        cx.notify();
+                    }
+                },
+            ),
             _activation_observer: None,
         }
     }
@@ -1156,6 +1253,8 @@ impl ProjectTreePanel {
             return;
         }
         if self.read_only {
+            // Read-only mode makes the add affordance visibly unavailable; a
+            // click that still arrives explains why nothing will change.
             self.set_notice(in_use_message(), Tone::Info, cx);
             return;
         }
@@ -1355,6 +1454,7 @@ impl ProjectTreePanel {
                 );
                 self.scan_if_needed(&project_id, cx);
                 self.start_next_names(cx);
+                self.pending_open_project = Some(project_id.clone());
             }
             Ok(Err(error)) => self.set_notice(
                 format!("Could not add project: {}", error.message),
@@ -1677,7 +1777,9 @@ impl ProjectTreePanel {
     }
 
     fn finish_startup_scan(&mut self, project_id: &str, cx: &mut Context<Self>) {
-        if self.pending_open_project.as_deref() != Some(project_id) {
+        if self.pending_open_project.as_deref() != Some(project_id)
+            || self.pending_open_repository.is_some()
+        {
             return;
         }
         self.pending_open_project = None;
@@ -2070,6 +2172,9 @@ impl ProjectTreePanel {
                     Ok(Ok(depth)) => {
                         panel.depth = depth;
                         panel.depth_loaded = true;
+                        panel.app.update(cx, |state, cx| {
+                            state.adopt_session_preferences(cx);
+                        });
                         panel.schedule_depth_rescan(cx);
                         cx.notify();
                     }
@@ -2132,16 +2237,80 @@ impl ProjectTreePanel {
         let same = self
             .app
             .read_with(cx, |state, _| state.requested_path() == path);
-        self.app.update(cx, |state, cx| {
-            if same {
-                state.refresh_graph(cx);
-            } else {
-                state.open_repo(path, cx);
+        if same {
+            self.open_slot.invalidate();
+            self.pending_open_repository = None;
+            self.app
+                .update(cx, |state, cx| state.refresh_graph(cx));
+            if !self.read_only {
+                self.notice = None;
             }
-        });
-        if !self.read_only {
-            self.notice = None;
+            cx.notify();
+            return;
         }
+        let Some(backend) = self.backend.clone() else {
+            self.app
+                .update(cx, |state, cx| state.open_repo(path, cx));
+            return;
+        };
+        let key = (project_id.to_string(), repository_id.to_string());
+        if self.pending_open_repository.as_ref() == Some(&key) {
+            return;
+        }
+        self.pending_open_repository = Some(key.clone());
+        let jobs = self.app.read_with(cx, |state, _| state.jobs());
+        let project = project_id.to_string();
+        let repository = repository_id.to_string();
+        self.open_slot.start(
+            &jobs,
+            cx,
+            move |cancel| backend.open_project(&project, &repository, cancel),
+            move |panel, result, cx| {
+                panel.pending_open_repository = None;
+                match result {
+                    Ok(Ok(Some((service, candidate)))) => {
+                        if candidate.root() != path {
+                            panel.set_notice("The registered repository path changed. Refresh the project tree and try again.", Tone::Error, cx);
+                            return;
+                        }
+                        if panel.app.read_with(cx, |state, _| state.action_running()) {
+                            panel.set_notice("Wait for the current action before switching repositories.", Tone::Info, cx);
+                            return;
+                        }
+                        let opened = match service.publish_project_open(candidate) {
+                            Ok(opened) => opened,
+                            Err(error) => {
+                                panel.set_notice(format!("Could not open the repository: {}", error.message), Tone::Error, cx);
+                                return;
+                            }
+                        };
+                        let repo_id = opened.repo.repo_id;
+                        panel.app.update(cx, |state, cx| {
+                            state.open_session_repo(path.clone(), repo_id.clone(), None, cx);
+                        });
+                        let jobs = panel.app.read_with(cx, |state, _| state.jobs());
+                        panel.watch_slot.start(&jobs, cx, move |cancel| {
+                            if !cancel.is_cancelled() { service.restart_watcher(&repo_id); }
+                        }, |_, _, _| {});
+                        if !panel.read_only {
+                            panel.notice = None;
+                        }
+                    }
+                    Ok(Ok(None)) => {
+                        panel
+                            .app
+                            .update(cx, |state, cx| state.open_repo(path.clone(), cx));
+                    }
+                    Ok(Err(error)) => panel.set_notice(
+                        format!("Could not open the repository: {}", error.message),
+                        Tone::Error,
+                        cx,
+                    ),
+                    Err(error) => panel.set_notice(job_error(error), Tone::Error, cx),
+                }
+                cx.notify();
+            },
+        );
         cx.notify();
     }
 
@@ -3296,10 +3465,7 @@ mod tests {
             )),
         );
         let expected = fs::canonicalize(&repo).unwrap();
-        assert_eq!(
-            state.read_with(cx, |state, _| state.requested_path().to_path_buf()),
-            expected
-        );
+        wait_for_state(cx, &state, |state| state.requested_path() == expected);
         assert!(
             state.read_with(cx, |state, _| state.graph_revision()) > before,
             "clicking a leaf must invalidate/reload the graph"
@@ -3886,10 +4052,7 @@ mod tests {
             )),
         );
         let expected = fs::canonicalize(&repo).unwrap();
-        assert_eq!(
-            state.read_with(cx, |state, _| state.requested_path().to_path_buf()),
-            expected
-        );
+        wait_for_state(cx, &state, |state| state.requested_path() == expected);
     }
 
     #[gpui::test]
@@ -4725,11 +4888,8 @@ mod tests {
                 repository.repository_id
             )),
         );
-        assert_eq!(
-            state.read_with(cx, |state, _| state.requested_path().to_path_buf()),
-            fs::canonicalize(&repo).unwrap(),
-            "the browse-only window must open a saved repository"
-        );
+        let expected = fs::canonicalize(&repo).unwrap();
+        wait_for_state(cx, &state, |state| state.requested_path() == expected);
         assert!(
             state.read_with(cx, |state, _| state.graph_revision()) > revision,
             "opening a repository must request its graph"

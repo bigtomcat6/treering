@@ -248,33 +248,33 @@ fn mounted_toolbar_shortcuts_and_settings_use_isolated_store(cx: &mut TestAppCon
 
     let home = std::env::var_os("HOME").expect("child HOME");
     #[cfg(target_os = "macos")]
-    let find_dir = Path::new(&home)
-        .join("Library/Application Support/io.github.bigtomcat6.treering-find");
-    #[cfg(target_os = "linux")]
-    let find_dir = std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .expect("child XDG_DATA_HOME")
-        .join("io.github.bigtomcat6.treering-find");
-    let settings = find_dir.join("preferences-v1.json");
-    let contents = fs::read_to_string(&settings).expect("find preferences written to isolated store");
-    assert!(
-        contents.contains("\"regex\":true"),
-        "confirmed regex option missing from {contents}"
-    );
-    assert!(
-        find_dir.join("settings.lock").exists(),
-        "the stable writer lock must live beside the find settings"
-    );
-
-    #[cfg(target_os = "macos")]
     let app_dir = Path::new(&home).join("Library/Application Support/io.github.bigtomcat6.treering");
     #[cfg(target_os = "linux")]
     let app_dir = std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
         .expect("child XDG_DATA_HOME")
         .join("io.github.bigtomcat6.treering");
+    let settings = app_dir.join("preferences-v1.json");
+    let contents = fs::read_to_string(&settings)
+        .expect("find preferences written to the one application store");
     assert!(
-        !app_dir.exists(),
-        "find must never create or touch the application store"
+        contents.contains("\"regex\":true"),
+        "confirmed regex option missing from {contents}"
+    );
+
+    // The earlier find-specific store is deliberately left untouched: the
+    // unified preferences file above is the only authority, and this fresh
+    // isolated HOME never creates the legacy directory.
+    #[cfg(target_os = "macos")]
+    let legacy_find_dir =
+        Path::new(&home).join("Library/Application Support/io.github.bigtomcat6.treering-find");
+    #[cfg(target_os = "linux")]
+    let legacy_find_dir = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .expect("child XDG_DATA_HOME")
+        .join("io.github.bigtomcat6.treering-find");
+    assert!(
+        !legacy_find_dir.exists(),
+        "find must not create, migrate or read the previous find-specific store"
     );
 }

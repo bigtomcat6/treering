@@ -1,5 +1,7 @@
+#[cfg(any(test, feature = "test-support"))]
+use std::sync::atomic::AtomicUsize;
 use std::{os::unix::ffi::OsStrExt,path::{Path,PathBuf},sync::{Arc,Mutex,MutexGuard,RwLock,atomic::{AtomicBool,Ordering}}};
-use crate::{askpass::AskpassBroker,avatars::AvatarService,exec::{UserEnv,OpRunner},git::*,integrations::launcher::BackgroundLauncher,notice::Notifier,review::{ReviewStore,repo_key},session::{Session,HistoryCandidate,OpenOwner,history_ids,error},projects::StoreTicket,store::Clock,types::*,watcher::{RepoWatcher,WatchGate}};
+use crate::{askpass::AskpassBroker,avatars::AvatarService,exec::{CancelToken,UserEnv,OpRunner,check_read_cancel},git::*,integrations::launcher::BackgroundLauncher,notice::Notifier,review::{ReviewStore,repo_key},session::{Session,HistoryCandidate,OpenOwner,history_ids,error},projects::StoreTicket,store::Clock,types::*,watcher::{RepoWatcher,WatchGate}};
 pub use crate::session::{PickerLease,DropAdmission,DropLease,DropPublishLease};
 
 /// Native folder picker behind `add_project`. Blocking: `pick_and_add` calls it
@@ -23,14 +25,33 @@ use settings::UserEnvSource;
 pub use project_tree::TreeScanLease;
 #[cfg(debug_assertions)]
 pub use project_tree::test_support as project_tree_test_support;
+/// Test-support counter proving a window did not construct a second core
+/// service. Compiled out of production builds.
+#[cfg(any(test, feature = "test-support"))]
+static SERVICE_CREATIONS:AtomicUsize=AtomicUsize::new(0);
+/// Number of core services constructed in this process (test support only).
+#[cfg(any(test, feature = "test-support"))]
+pub fn service_creation_count()->usize {SERVICE_CREATIONS.load(Ordering::SeqCst)}
+/// Reset the test-support construction counter.
+#[cfg(any(test, feature = "test-support"))]
+pub fn reset_service_creation_count() {SERVICE_CREATIONS.store(0,Ordering::SeqCst);}
+
 pub struct Service {runner:Runner,pub(crate) action_reads:Runner,environment:DiscoveryEnv,session:Arc<Mutex<Session>>,pub(crate) tree:project_tree::TreeService,pub(crate) user_env:Mutex<Option<UserEnv>>,pub(crate) askpass:Mutex<Option<AskpassBroker>>,pub(crate) ops:OpRunner,pub(crate) notifier:Mutex<Option<Notifier>>,pub(crate) watch:Arc<Mutex<WatchGate>>,pub(crate) watcher:Mutex<Option<RepoWatcher>>,pub(crate) data_dir:Mutex<Option<PathBuf>>,pub(crate) settings:Mutex<Option<SettingsState>>,pub(crate) reviews:Mutex<Option<ReviewStore>>,pub(crate) repo_states:Mutex<Option<crate::repo_state::RepoStateStore>>,pub(crate) opener:Mutex<Option<Arc<dyn crate::opener::Opener>>>,pub(crate) save_picker:Mutex<Option<Arc<dyn crate::integrations::archive::SavePicker>>>,pub(crate) folder_picker:Mutex<Option<Arc<dyn FolderPicker>>>,pub(crate) terminal_base:Mutex<PathBuf>,pub(crate) background:Mutex<Option<Arc<dyn BackgroundLauncher>>>,pub(crate) clock:Arc<RwLock<Clock>>,pub(crate) env_source:Mutex<UserEnvSource>,pub(crate) avatars:Mutex<Option<Arc<AvatarService>>>}
 pub struct OpenLease {session:Arc<Mutex<Session>>,pub(crate) owner:OpenOwner,project_id:String,repository_id:String,project_root:PathBuf,candidate_root:PathBuf,repo:Repo,consumed:AtomicBool}
+/// A validated open that has not changed the active repository yet.
+pub struct PreparedProjectOpen {lease:OpenLease, git:GitExec, repo:Repo, cancel:CancelToken}
+impl PreparedProjectOpen {
+    pub fn root(&self)->&Path { &self.repo.root }
+}
 pub struct MutationLease {session:Arc<Mutex<Session>>,ticket:StoreTicket}
 impl Drop for OpenLease {fn drop(&mut self) {match self.session.lock() {Ok(mut s)=>s.release_open(&self.owner),Err(p)=>p.into_inner().release_open(&self.owner)}}}
 fn attach<T>(result:Result<T,AppError>,request_id:&str)->Result<T,AppError> {result.map_err(|mut e|{e.request_id=request_id.into();e})}
 fn own_metadata_revocation(s:&Session,epoch:u64,revoked:bool)->bool {revoked&&Some(s.epoch)==epoch.checked_add(1)}
 impl Service {
-    pub fn new(runner:Runner,environment:DiscoveryEnv)->Self {Self {runner,action_reads:Runner::new(),environment,session:Arc::new(Mutex::new(Session::new())),tree:project_tree::TreeService::new(),user_env:Mutex::new(None),askpass:Mutex::new(None),ops:OpRunner::new(),notifier:Mutex::new(None),watch:Arc::new(Mutex::new(WatchGate::new())),watcher:Mutex::new(None),data_dir:Mutex::new(None),settings:Mutex::new(None),reviews:Mutex::new(None),repo_states:Mutex::new(None),opener:Mutex::new(None),save_picker:Mutex::new(None),folder_picker:Mutex::new(None),terminal_base:Mutex::new(std::env::temp_dir()),background:Mutex::new(None),clock:Arc::new(RwLock::new(crate::store::system_clock())),env_source:Mutex::new(UserEnvSource::Fixed),avatars:Mutex::new(None)}}
+    pub fn new(runner:Runner,environment:DiscoveryEnv)->Self {
+        #[cfg(any(test, feature = "test-support"))]
+        {let _=SERVICE_CREATIONS.fetch_add(1,Ordering::SeqCst);}
+        Self {runner,action_reads:Runner::new(),environment,session:Arc::new(Mutex::new(Session::new())),tree:project_tree::TreeService::new(),user_env:Mutex::new(None),askpass:Mutex::new(None),ops:OpRunner::new(),notifier:Mutex::new(None),watch:Arc::new(Mutex::new(WatchGate::new())),watcher:Mutex::new(None),data_dir:Mutex::new(None),settings:Mutex::new(None),reviews:Mutex::new(None),repo_states:Mutex::new(None),opener:Mutex::new(None),save_picker:Mutex::new(None),folder_picker:Mutex::new(None),terminal_base:Mutex::new(std::env::temp_dir()),background:Mutex::new(None),clock:Arc::new(RwLock::new(crate::store::system_clock())),env_source:Mutex::new(UserEnvSource::Fixed),avatars:Mutex::new(None)}}
     pub fn set_opener(&self,opener:Arc<dyn crate::opener::Opener>) {
         *self.opener.lock().unwrap_or_else(|p|p.into_inner())=Some(opener);
     }
@@ -117,13 +138,16 @@ impl Service {
         self.update_tree_state_inner(lease,request)
     }
     pub fn begin_open(&self,project_id:&str,repository_id:&str)->Result<OpenLease,AppError> {
+        self.begin_open_with(project_id,repository_id,None)
+    }
+    fn begin_open_with(&self,project_id:&str,repository_id:&str,cancel:Option<&CancelToken>)->Result<OpenLease,AppError> {
         validate_id(project_id,128).map_err(|c|error(c,"Invalid project identifier"))?;
         validate_id(repository_id,128).map_err(|c|error(c,"Invalid repository identifier"))?;
-        let ticket={let s=self.lock()?;s.live()?;s.project_operation_ticket()?};
+        let ticket={let s=self.lock()?;check_read_cancel(cancel)?;s.live()?;s.project_operation_ticket()?};
         // Lookup is a pure read: a rejected/removed/hidden leaf must not revoke
         // an earlier accepted open owner.
         let (project_root,candidate_root,repo)=self.open_tree_binding(&ticket,project_id,repository_id)?;
-        let owner={let mut s=self.lock()?;ticket.admit()?;Self::git(&s)?;s.begin_open(project_id,repository_id)?};
+        let owner={let mut s=self.lock()?;ticket.admit()?;Self::git(&s)?;check_read_cancel(cancel)?;s.begin_open(project_id,repository_id)?};
         Ok(OpenLease {session:self.session.clone(),owner,project_id:project_id.into(),repository_id:repository_id.into(),project_root,candidate_root,repo,consumed:AtomicBool::new(false)})
     }
     /// Canonical project root accepted for registration. Ordinary folders and
@@ -144,10 +168,46 @@ impl Service {
         }
     }
     pub fn open_project(&self,lease:&OpenLease)->Result<OpenProjectResult,AppError> {
+        self.open_project_with(lease,&self.runner,None)
+    }
+    /// Cancellable explicit open on a job-owned runner. A concurrent project
+    /// scan or name read then cannot make this fail with a transient Busy
+    /// simply because the shared runner has both slots occupied.
+    pub fn open_project_cancellable(&self,lease:&OpenLease,cancel:CancelToken)->Result<OpenProjectResult,AppError> {
+        let reads=Runner::for_cancellable_read(cancel.clone());
+        let result=self.open_project_with(lease,&reads,Some(&cancel));
+        reads.shutdown();
+        result
+    }
+    fn open_project_with(&self,lease:&OpenLease,reads:&Runner,cancel:Option<&CancelToken>)->Result<OpenProjectResult,AppError> {
         if !Arc::ptr_eq(&self.session,&lease.session)||lease.consumed.swap(true,Ordering::SeqCst) {return Err(error(ErrorCode::StaleRequest,"Open lease is stale or already consumed"));}
-        let result=(|| {
+        let result=self.read_project_open(lease,reads,cancel).and_then(|(git,repo)|self.bind_project_open(lease,git,repo,cancel));
+        match self.session.lock() {Ok(mut s)=>s.release_open(&lease.owner),Err(p)=>p.into_inner().release_open(&lease.owner)}
+        if let Ok(opened)=&result {self.restart_watcher(&opened.repo.repo_id);}
+        result
+    }
+    /// Worker phase: admission and repo validation use the caller's one token.
+    pub fn prepare_project_open(&self,project_id:&str,repository_id:&str,cancel:CancelToken)->Result<PreparedProjectOpen,AppError> {
+        #[cfg(feature = "test-support")]
+        {
+            let hook=self.tree.before_open.lock().unwrap().take();
+            if let Some(hook)=hook {hook();}
+        }
+        let lease=self.begin_open_with(project_id,repository_id,Some(&cancel))?;
+        let reads=Runner::for_cancellable_read(cancel.clone());
+        // Reads synchronously reap their children. Shutting down this runner
+        // would also cancel the caller's token before foreground publication.
+        let (git,repo)=self.read_project_open(&lease,&reads,Some(&cancel))?;
+        Ok(PreparedProjectOpen {lease,git,repo,cancel})
+    }
+    /// Commit the accepted candidate alongside the caller's UI publication.
+    /// Only touches in-memory authority. Start the watcher separately on a worker.
+    pub fn publish_project_open(&self,open:PreparedProjectOpen)->Result<OpenProjectResult,AppError> {
+        self.bind_project_open(&open.lease,open.git,open.repo,Some(&open.cancel))
+    }
+    fn read_project_open(&self,lease:&OpenLease,reads:&Runner,cancel:Option<&CancelToken>)->Result<(GitExec,Repo),AppError> {
             // Entry lease and presence check happen before any open Git spawn.
-            {let s=self.lock()?;s.check_open(&lease.owner)?;Self::git(&s)?;}
+            {let s=self.lock()?;check_read_cancel(cancel)?;s.check_open(&lease.owner)?;Self::git(&s)?;}
             let budget=Budget::rpc();
             // Capture every discovery/classification result before the final
             // owner/page/terminal gate; only the gate may reorder an error.
@@ -158,9 +218,10 @@ impl Service {
                 }
                 // Fresh discovery in the parent/candidate/ancestor domains: never
                 // query the cached Session executable first and then reject it.
-                let git=discover_git_cancellable(&self.runner,&environment,&budget,&ReadCancellation::new())?;
-                revalidate_repo(&self.runner,&git,&lease.repo,&budget)?;
-                let classified=classify_project_root(&self.runner,&git,&candidate_canonical,&budget,&ReadCancellation::new())?;
+                let read_cancel=cancel.cloned().map(ReadCancellation::from).unwrap_or_else(ReadCancellation::new);
+                let git=discover_git_cancellable(reads,&environment,&budget,&read_cancel)?;
+                revalidate_repo(reads,&git,&lease.repo,&budget)?;
+                let classified=classify_project_root(reads,&git,&candidate_canonical,&budget,&read_cancel)?;
                 let repo=match classified {
                     RootKind::Repository(repo) if repo.root==lease.repo.root&&repo.git_dir==lease.repo.git_dir&&repo.common_dir==lease.repo.common_dir&&repo.format==lease.repo.format=>repo,
                     _=>return Err(error(ErrorCode::RepositoryChanged,"Registered repository identity changed")),
@@ -168,19 +229,24 @@ impl Service {
                 Ok((git,repo))
             })();
             service_checkpoint(ServiceStage::Selected);
+            let s=self.lock()?;
+            check_read_cancel(cancel)?;
+            s.check_open(&lease.owner)?;
+            work
+    }
+    fn bind_project_open(&self,lease:&OpenLease,git:GitExec,repo:Repo,cancel:Option<&CancelToken>)->Result<OpenProjectResult,AppError> {
+            if !Arc::ptr_eq(&self.session,&lease.session) {return Err(error(ErrorCode::StaleRequest,"Open lease belongs to another service"));}
+            let repo_key=RepoKey::new(&repo_key(&repo.root)).map_err(|_|error(ErrorCode::RepositoryChanged,"Repository key changed"))?;
             let mut s=self.lock()?;
             s.check_open(&lease.owner)?;
-            let (git,repo)=work?;
-            let repo_key=RepoKey::new(&repo_key(&repo.root)).map_err(|_|error(ErrorCode::RepositoryChanged,"Repository key changed"))?;
+            check_read_cancel(cancel)?;
             let info=s.set_repo(repo)?;s.git=Some(git);
             self.watch.lock().unwrap_or_else(|p|p.into_inner()).activate(None);
             Ok(OpenProjectResult {project_id:lease.project_id.clone(),repository_id:lease.repository_id.clone(),repo_key,repo:info})
-        })();
-        match self.session.lock() {Ok(mut s)=>s.release_open(&lease.owner),Err(p)=>p.into_inner().release_open(&lease.owner)}
-        if let Ok(opened)=&result {self.restart_watcher(&opened.repo.repo_id);}
-        result
     }
     fn git(s:&Session)->Result<GitExec,AppError> {s.live()?;s.git.clone().ok_or_else(||error(ErrorCode::GitUnavailable,"Bootstrap has not discovered a usable Git"))}
+    /// The currently published Git executable, if bootstrap has discovered one.
+    pub fn current_git(&self)->Option<GitExec> {self.lock().ok().and_then(|s|s.git.clone())}
     pub fn arrive_drop(&self,total:usize)->Result<DropAdmission,AppError> {
         let budget=Budget::rpc();self.lock()?.arrive_drop(self.session.clone(),total,budget)
     }
@@ -300,10 +366,17 @@ impl Service {
         result
     }
     fn revalidate(&self,git:&GitExec,repo:&Repo,epoch:u64,budget:&Budget,revoked:&mut bool)->Result<(),AppError> {
-        match revalidate_repo(&self.runner,git,repo,budget) {
+        self.revalidate_with(&self.runner,git,repo,epoch,budget,revoked,None)
+    }
+    /// The same metadata authority for one job-owned read runner. Cancellation
+    /// only closes that runner's children; the shared runner and other jobs are
+    /// untouched.
+    fn revalidate_with(&self,reads:&Runner,git:&GitExec,repo:&Repo,epoch:u64,budget:&Budget,revoked:&mut bool,cancel:Option<&CancelToken>)->Result<(),AppError> {
+        match revalidate_repo(reads,git,repo,budget) {
             Ok(())=>Ok(()),
             Err(e)=>{
                 let mut s=self.lock()?;
+                check_read_cancel(cancel)?;
                 s.live()?;
                 if s.epoch!=epoch {return Err(error(ErrorCode::StaleRequest,"Repository validation belongs to an old operation"));}
                 if metadata_validation_failure(&e) {
@@ -317,6 +390,17 @@ impl Service {
                 Err(e)
             }
         }
+    }
+    /// Immutable native ref identities captured by one retained graph query.
+    /// This is the narrow bridge from a displayed ref id to exact raw ref
+    /// bytes; it never reads live refs.
+    pub fn retained_native_refs(&self,repo_id:&str,query_id:&str)->Result<Vec<NativeRef>,AppError> {
+        let s=self.lock()?;
+        s.repo_binding(repo_id)?;
+        validate_id(query_id,128).map_err(|code|error(code,"Invalid query identifier"))?;
+        let q=s.graph.query.as_ref().filter(|query|query.result.query_id==query_id)
+            .ok_or_else(||error(ErrorCode::StaleSession,"Query identifier is no longer active"))?;
+        Ok(q.refs.snapshot.refs.clone())
     }
     pub fn history(&self,request:LoadHistoryRequest)->Result<HistoryResult,AppError> {
         let request_id=history_ids(&request).0.to_owned();
@@ -422,6 +506,47 @@ mod tests {
         let info=add_and_open(&s,&t.root).unwrap();(t,s,info)
     }
     fn initial(info:&RepoInfo)->LoadHistoryRequest {LoadHistoryRequest::Initial{request_id:"realRequest".into(),repo_id:info.repo_id.clone(),filter_ref_id:None,show_remote_branches:true}}
+    #[test]
+    fn t5_cancelled_open_cannot_replace_active_binding() {
+        let (_t,s,info)=fixture();
+        let other=TestRepo::new(ObjectFormat::Sha1);
+        let (snapshot,project)=add_and_scan(&s,&other.root).unwrap();
+        let lease=s.begin_open(&project,&root_leaf(&snapshot)).unwrap();
+        let cancel=crate::exec::CancelToken::new();
+        let signal=cancel.clone();
+        let _hook=TestServiceHook::install(move|stage|if stage==ServiceStage::Selected {signal.cancel();});
+        assert_eq!(s.open_project_cancellable(&lease,cancel).unwrap_err().code,ErrorCode::Cancelled);
+        assert!(s.lock().unwrap().repo_binding(&info.repo_id).is_ok());
+    }
+    #[test]
+    fn t5_late_open_without_lease_cannot_displace_candidate_and_shutdown_revokes_pending_open() {
+        let (_t,s,info)=fixture();
+        let other=TestRepo::new(ObjectFormat::Sha1);
+        let (snapshot,project)=add_and_scan(&s,&other.root).unwrap();
+        let leaf=root_leaf(&snapshot);
+        let candidate=s.prepare_project_open(&project,&leaf,CancelToken::new()).unwrap();
+        let late=CancelToken::new();late.cancel();
+        assert_eq!(s.prepare_project_open(&project,&leaf,late).err().unwrap().code,ErrorCode::Cancelled);
+        assert!(s.lock().unwrap().repo_binding(&info.repo_id).is_ok(),"prepared, not delivered");
+        let opened=s.publish_project_open(candidate).unwrap();
+        let pending=s.prepare_project_open(&project,&leaf,CancelToken::new()).unwrap();
+        s.shutdown();
+        assert!(s.publish_project_open(pending).is_err());
+        assert!(s.lock().unwrap().repo_binding(&opened.repo.repo_id).is_err());
+    }
+    #[test]
+    fn t5_late_cancelled_reads_preserve_newer_details() {
+        let (_t,s,info)=fixture();
+        let load=LoadGraphRequest::Load{request_id:"graph".into(),repo_id:info.repo_id.clone(),selection:GraphSelection::All,options:graph_options(),count:10};
+        let graph=s.load_graph(load.clone()).unwrap();
+        let details=ChangeDetailsRequest{request_id:"details".into(),repo_id:info.repo_id.clone(),query_id:graph.query_id.clone(),target:ChangeTarget::Commit{oid:graph.commits[0].hash.clone()}};
+        let published=s.get_change_details(details.clone()).unwrap();
+        let cancel=crate::exec::CancelToken::new();cancel.cancel();
+        assert_eq!(s.load_graph_cancellable(load,cancel.clone()).unwrap_err().code,ErrorCode::Cancelled);
+        assert_eq!(s.get_change_details_cancellable(details,cancel).unwrap_err().code,ErrorCode::Cancelled);
+        let request=ChangeDiffRequest{request_id:"diff".into(),repo_id:info.repo_id,query_id:graph.query_id,details_id:published.details_id,file_id:published.files[0].file_id.clone()};
+        s.get_change_diff(request).unwrap();
+    }
     #[test]
     fn action_prechecks_use_the_dedicated_runner_not_history_slots() {
         let (_t,s,info)=fixture();

@@ -12,8 +12,12 @@ use gpui::{
 use treering_core::exec::CancelToken;
 
 use crate::app_state::AppState;
-use crate::data::{DEFAULT_COMMIT_LIMIT, GraphQuery, RepoGraph, load_query_cancellable};
+use crate::data::{
+    DEFAULT_COMMIT_LIMIT, GraphQuery, LoadedGraph, RepoGraph, load_query_cancellable,
+    repo_graph_from_result,
+};
 use crate::jobs::{JobError, JobSlot};
+use treering_core::types::LoadGraphRequest;
 use crate::perf_trace;
 use render::{centered_body, footer_view, header_view, render_ready};
 
@@ -206,19 +210,92 @@ impl GraphView {
     fn start_load(&mut self, revision: u64, cx: &mut Context<Self>) {
         self.load.invalidate();
         self.load_generation = self.load_generation.wrapping_add(1);
-        let (path, query, label) = self.app.read_with(cx, |state, _| {
-            (
-                state.requested_path().to_path_buf(),
-                state.graph_query().clone(),
-                state.requested_path().display().to_string(),
-            )
-        });
+        let (path, query, label, session, repo, request, raw_refs, preferences, repo_epoch) =
+            self.app.read_with(cx, |state, _| {
+                (
+                    state.requested_path().to_path_buf(),
+                    state.graph_query().clone(),
+                    state.requested_path().display().to_string(),
+                    state.session(),
+                    state.repo_session().cloned(),
+                    state.graph_request().clone(),
+                    state.requested_raw_refs().to_vec(),
+                    state.preferences(),
+                    state.repo_epoch(),
+                )
+            });
         self.state = LoadState::Loading {
             path: label.clone(),
         };
-        let loader = self.loader.clone();
         let state = self.app.clone();
         let jobs = self.app.read_with(cx, |state, _| state.jobs());
+        if let (Some(session), Some(repo)) = (session, repo) {
+            let count = preferences.paging.initial_count.max(1);
+            let first_parent = request.options.first_parent;
+            let path_label = label.clone();
+            let repo_id = repo.repo_id.clone();
+            self.load.start(
+                &jobs,
+                cx,
+                move |cancel| {
+                    let mut selection = request.selection.to_core();
+                    if !raw_refs.is_empty() && let treering_core::types::GraphSelection::Branches { ref_ids, .. } = &mut selection {
+                        ref_ids.clear(); // the worker rebinds exact retained bytes against the current catalog
+                    }
+                    let result = session.service().load_graph_for_retained_refs(
+                        LoadGraphRequest::Load {
+                            request_id: "graph-load".into(),
+                            repo_id: repo_id.clone(),
+                            selection,
+                            options: request.options,
+                            count,
+                        },
+                        &raw_refs, cancel,
+                    )?;
+                    let refs = session.retained_native_refs(&repo_id, &result.query_id)?;
+                    let view = repo_graph_from_result(&result, &refs, &path_label, first_parent)
+                        .map_err(|error| treering_core::types::AppError::new(
+                            "",
+                            treering_core::types::ErrorCode::ParseError,
+                            &error,
+                            false,
+                        ))?;
+                    Ok::<_, treering_core::types::AppError>(LoadedGraph {
+                        view,
+                        result: Arc::new(result),
+                        native_refs: refs,
+                    })
+                },
+                move |view, result, cx| {
+                    let live = state.read_with(cx, |state, _| {
+                        (state.graph_revision(), state.repo_epoch())
+                    });
+                    if live != (revision, repo_epoch) {
+                        return;
+                    }
+                    match result {
+                        Ok(Ok(loaded)) => {
+                            perf_trace::content_ready(loaded.view.commits.len());
+                            state.update(cx, |state, cx| {
+                                state.publish_session_graph(revision, loaded, cx);
+                            });
+                            view.sync_from_state(state.clone(), cx);
+                            view.start_perf_scroll_if_requested(cx);
+                        }
+                        Ok(Err(error)) => view.fail_load(label.clone(), error.message, cx),
+                        Err(JobError::Spawn(error)) => view.fail_load(label.clone(), error, cx),
+                        Err(JobError::Disconnected) => view.fail_load(
+                            label.clone(),
+                            "background graph worker disconnected".into(),
+                            cx,
+                        ),
+                        Err(JobError::Shutdown) => {}
+                    }
+                },
+            );
+            return;
+        }
+        let loader = self.loader.clone();
         self.load.start(
             &jobs,
             cx,
@@ -466,6 +543,12 @@ impl GraphView {
         }
         self.offset = (self.offset + delta).clamp(0.0, self.max_offset());
         perf_trace::scroll_request(self.offset);
+        // The v2 session owns the page append. Ask for the next page only when
+        // the user is already at the retained page boundary.
+        if self.offset >= self.max_offset() - 2.0 * ROW_HEIGHT {
+            self.app
+                .update(cx, |state, cx| state.request_more(cx));
+        }
         cx.notify();
     }
 

@@ -16,9 +16,11 @@ use treering_core::git::{
     read_file_diff, revalidate_repo,
 };
 use treering_core::types::{
-    AppError, ChangeStatus, Comparison, ComparisonFrom, DiffResult, DiffStatus, FileSide,
-    GitCommitDetails, SignatureInfo, SignatureStatus, Warning,
+    AppError, ChangeDetailsRequest, ChangeDetailsResult, ChangeDiffRequest, ChangeDiffResult,
+    ChangeFileStatus, ChangeStatus, ChangeTarget, Comparison, ComparisonFrom, DiffResult,
+    DiffStatus, FileSide, GitCommitDetails, SignatureInfo, SignatureStatus, Warning,
 };
+use crate::session::CoreSession;
 
 use super::patch::{DiffLine, LineKind, parse_patch};
 use crate::data::discovery_environment;
@@ -49,7 +51,15 @@ pub(super) struct ChangeView {
     pub deletions: Option<u64>,
     pub similarity: Option<u8>,
     /// The exact core identity used by the diff read; never rebuilt from text.
-    pub raw: NativeChange,
+    pub identity: ChangeIdentity,
+}
+
+/// The exact identity of one changed file. Session-backed rows use the core
+/// `detailsId`/`fileId` pair; fixture rows keep the native change.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum ChangeIdentity {
+    Native(NativeChange),
+    Bound { details_id: String, file_id: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -145,7 +155,7 @@ fn change_view(change: &NativeChange) -> Result<ChangeView, String> {
         additions: change.additions,
         deletions: change.deletions,
         similarity: change.similarity,
-        raw: change.clone(),
+        identity: ChangeIdentity::Native(change.clone()),
     })
 }
 
@@ -207,6 +217,146 @@ pub(super) fn load_diff(
     }
     let lines = result.patch.as_deref().map(parse_patch).unwrap_or_default();
     Ok(DiffData { result, lines })
+}
+
+/// Read one commit's details through the retained core query. The signature is
+/// part of the core result; no repo is reopened here.
+pub(super) fn load_session_details(
+    session: &CoreSession,
+    repo_id: &str,
+    query_id: &str,
+    oid: &str,
+    cancel: CancelToken,
+) -> Result<DetailView, String> {
+    let result = session
+        .change_details(
+            ChangeDetailsRequest {
+                request_id: "detail-load".into(),
+                repo_id: repo_id.into(),
+                query_id: query_id.into(),
+                target: ChangeTarget::Commit { oid: oid.into() },
+            },
+            cancel,
+        )
+        .map_err(|error| error.message)?;
+    detail_view_from_core(result)
+}
+
+fn detail_view_from_core(result: ChangeDetailsResult) -> Result<DetailView, String> {
+    let commit = result
+        .commit
+        .ok_or_else(|| "Details result has no commit".to_string())?;
+    let git_commit = GitCommitDetails {
+        hash: commit.hash.clone(),
+        parents: commit.parents.clone(),
+        author: commit.author.clone(),
+        email: commit.author_email.clone(),
+        committer: commit.committer.clone(),
+        body: commit.body.clone(),
+        date: commit.author_date,
+    };
+    let comparison = Comparison {
+        from: commit.parents.first().map_or(ComparisonFrom::EmptyTree, |parent| {
+            ComparisonFrom::Commit { oid: parent.clone() }
+        }),
+        to: treering_core::types::ComparisonTo::Commit { oid: commit.hash.clone() },
+        parent_index: None,
+    };
+    let changes = result
+        .files
+        .iter()
+        .map(|change| {
+            let status = match change.status {
+                ChangeFileStatus::A => ChangeStatus::A,
+                ChangeFileStatus::M => ChangeStatus::M,
+                ChangeFileStatus::D => ChangeStatus::D,
+                ChangeFileStatus::R => ChangeStatus::R,
+                ChangeFileStatus::T => ChangeStatus::T,
+                ChangeFileStatus::U => ChangeStatus::M,
+            };
+            Ok(ChangeView {
+                status,
+                from: change.from.as_ref().map(core_side_to_file_side).transpose()?,
+                to: change.to.as_ref().map(core_side_to_file_side).transpose()?,
+                additions: change.additions,
+                deletions: change.deletions,
+                similarity: change.similarity.map(|value| value.min(u8::MAX as u64) as u8),
+                identity: ChangeIdentity::Bound {
+                    details_id: result.details_id.clone(),
+                    file_id: change.file_id.clone(),
+                },
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    let mut warnings = result.warnings;
+    let signature_error = warnings
+        .iter()
+        .find(|warning| warning.code == "signatureError")
+        .map(|warning| warning.message.clone());
+    if signature_error.is_some() {
+        warnings.retain(|warning| warning.code != "signatureError");
+    }
+    Ok(DetailView {
+        commit: git_commit,
+        comparison,
+        changes,
+        warnings,
+        signature: commit.signature.clone(),
+        signature_error,
+    })
+}
+
+fn core_side_to_file_side(side: &treering_core::types::ChangeSide) -> Result<FileSide, String> {
+    Ok(FileSide {
+        display_path: side.display_path.clone(),
+        display_components: side.display_components.clone(),
+        path_encoding: side.path_encoding,
+        mode: side.mode.clone(),
+        object_kind: side.object_kind,
+        object_oid: side.object_oid.clone().unwrap_or_default(),
+    })
+}
+
+pub(super) fn load_session_diff(
+    session: &CoreSession,
+    repo_id: &str,
+    query_id: &str,
+    details_id: &str,
+    file_id: &str,
+    comparison: &Comparison,
+    cancel: CancelToken,
+) -> Result<DiffData, String> {
+    let result = session
+        .change_diff(
+            ChangeDiffRequest {
+                request_id: "diff-load".into(),
+                repo_id: repo_id.into(),
+                query_id: query_id.into(),
+                details_id: details_id.into(),
+                file_id: file_id.into(),
+            },
+            cancel,
+        )
+        .map_err(|error| error.message)?;
+    diff_data_from_core(result, comparison)
+}
+
+fn diff_data_from_core(
+    result: ChangeDiffResult,
+    comparison: &Comparison,
+) -> Result<DiffData, String> {
+    let lines = result.patch.as_deref().map(parse_patch).unwrap_or_default();
+    Ok(DiffData {
+        result: DiffResult {
+            comparison: comparison.clone(),
+            from: result.from.as_ref().map(core_side_to_file_side).transpose()?,
+            to: result.to.as_ref().map(core_side_to_file_side).transpose()?,
+            status: result.status,
+            patch: result.patch,
+            warnings: result.warnings,
+        },
+        lines,
+    })
 }
 
 pub(super) fn short_oid(oid: &str) -> &str {

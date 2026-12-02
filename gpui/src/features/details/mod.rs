@@ -22,9 +22,10 @@ use crate::app_state::AppState;
 use crate::jobs::{JobError, JobSlot, Jobs};
 
 use model::{
-    DetailLoader, DetailView, DiffData, DiffLoader, FileView, default_detail_loader,
-    default_diff_loader,
+    ChangeIdentity, DetailLoader, DetailView, DiffData, DiffLoader, FileView, default_detail_loader,
+    default_diff_loader, load_session_details, load_session_diff,
 };
+use crate::session::CoreSession;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct SelectionKey {
@@ -32,6 +33,8 @@ pub(super) struct SelectionKey {
     selection_epoch: u64,
     graph_revision: u64,
     oid: String,
+    repo_id: Option<String>,
+    query_id: Option<String>,
 }
 
 pub(super) enum DetailState {
@@ -101,25 +104,11 @@ impl DetailsPanel {
     }
 
     fn live_key(&self, cx: &mut Context<Self>) -> Option<SelectionKey> {
-        self.state.read_with(cx, |state, _| {
-            state.selected_oid().map(|oid| SelectionKey {
-                repo_epoch: state.repo_epoch(),
-                selection_epoch: state.selection_epoch(),
-                graph_revision: state.graph_revision(),
-                oid: oid.to_string(),
-            })
-        })
+        selection_key(self.state.read_with(cx, |state, _| detail_key(state)))
     }
 
     fn refresh_selection(&mut self, state: &Entity<AppState>, cx: &mut Context<Self>) {
-        let key = state.read_with(cx, |state, _| {
-            state.selected_oid().map(|oid| SelectionKey {
-                repo_epoch: state.repo_epoch(),
-                selection_epoch: state.selection_epoch(),
-                graph_revision: state.graph_revision(),
-                oid: oid.to_string(),
-            })
-        });
+        let key = state.read_with(cx, |state, _| detail_key(state));
         if key == self.selection {
             return;
         }
@@ -131,23 +120,48 @@ impl DetailsPanel {
         self.selected_file = None;
         self.closed_folders.clear();
         if let Some(key) = key {
-            let path = state.read_with(cx, |state, _| state.requested_path().to_path_buf());
+            let (path, session, repo) = state.read_with(cx, |state, _| {
+                (
+                    state.requested_path().to_path_buf(),
+                    state.session(),
+                    state.repo_session().cloned(),
+                )
+            });
             self.details = DetailState::Loading;
-            self.start_details(key, path, cx);
+            self.start_details(key, path, session, repo, cx);
         }
         cx.notify();
     }
 
-    fn start_details(&mut self, key: SelectionKey, path: PathBuf, cx: &mut Context<Self>) {
+    fn start_details(
+        &mut self,
+        key: SelectionKey,
+        path: PathBuf,
+        session: Option<Arc<CoreSession>>,
+        repo: Option<crate::session::RepoSession>,
+        cx: &mut Context<Self>,
+    ) {
         let jobs = self.jobs.clone();
         let loader = self.detail_loader.clone();
         let oid = key.oid.clone();
-        self.details_slot.start(
-            &jobs,
-            cx,
-            move |cancel| loader(&path, &oid, cancel),
-            move |panel, result, cx| panel.apply_details(key.clone(), result, cx),
-        );
+        if let (Some(session), Some(repo), Some(query_id)) =
+            (session, repo, key.query_id.clone())
+        {
+            let repo_id = repo.repo_id;
+            self.details_slot.start(
+                &jobs,
+                cx,
+                move |cancel| load_session_details(&session, &repo_id, &query_id, &oid, cancel),
+                move |panel, result, cx| panel.apply_details(key.clone(), result, cx),
+            );
+        } else {
+            self.details_slot.start(
+                &jobs,
+                cx,
+                move |cancel| loader(&path, &oid, cancel),
+                move |panel, result, cx| panel.apply_details(key.clone(), result, cx),
+            );
+        }
         cx.notify();
     }
 
@@ -171,7 +185,7 @@ impl DetailsPanel {
     fn select_file(
         &mut self,
         index: usize,
-        raw: treering_core::git::NativeChange,
+        identity: ChangeIdentity,
         action_key: SelectionKey,
         cx: &mut Context<Self>,
     ) {
@@ -184,7 +198,7 @@ impl DetailsPanel {
             return;
         }
         let key = action_key;
-        let (comparison, path) = {
+        let (comparison, path, session, repo) = {
             let DetailState::Ready(view) = &self.details else {
                 return;
             };
@@ -193,24 +207,60 @@ impl DetailsPanel {
             };
             // The row belongs to the render that produced it. A stale click
             // after another details result must not start a mismatched read.
-            if change.raw != raw {
+            if change.identity != identity {
                 return;
             }
-            let path = self
-                .state
-                .read_with(cx, |state, _| state.requested_path().to_path_buf());
-            (view.comparison.clone(), path)
+            let (path, session, repo) = self.state.read_with(cx, |state, _| {
+                (
+                    state.requested_path().to_path_buf(),
+                    state.session(),
+                    state.repo_session().cloned(),
+                )
+            });
+            (view.comparison.clone(), path, session, repo)
         };
         self.selected_file = Some(index);
         self.diff = DiffState::Loading;
         let jobs = self.jobs.clone();
         let loader = self.diff_loader.clone();
-        self.diff_slot.start(
-            &jobs,
-            cx,
-            move |cancel| loader(&path, &comparison, &raw, cancel),
-            move |panel, result, cx| panel.apply_diff(key.clone(), index, result, cx),
-        );
+        match (identity, session, repo, key.query_id.clone()) {
+            (
+                ChangeIdentity::Bound { details_id, file_id },
+                Some(session),
+                Some(repo),
+                Some(query_id),
+            ) => {
+                let repo_id = repo.repo_id;
+                self.diff_slot.start(
+                    &jobs,
+                    cx,
+                    move |cancel| {
+                        load_session_diff(
+                            &session,
+                            &repo_id,
+                            &query_id,
+                            &details_id,
+                            &file_id,
+                            &comparison,
+                            cancel,
+                        )
+                    },
+                    move |panel, result, cx| panel.apply_diff(key.clone(), index, result, cx),
+                );
+            }
+            (ChangeIdentity::Native(raw), _, _, _) => {
+                self.diff_slot.start(
+                    &jobs,
+                    cx,
+                    move |cancel| loader(&path, &comparison, &raw, cancel),
+                    move |panel, result, cx| panel.apply_diff(key.clone(), index, result, cx),
+                );
+            }
+            (ChangeIdentity::Bound { .. }, _, _, _) => {
+                self.diff = DiffState::Failed("Diff identity is no longer available.".into());
+                return;
+            }
+        }
         cx.notify();
     }
 
@@ -249,6 +299,21 @@ impl DetailsPanel {
         };
         cx.notify();
     }
+}
+
+fn detail_key(state: &AppState) -> Option<SelectionKey> {
+    state.selected_oid().map(|oid| SelectionKey {
+        repo_epoch: state.repo_epoch(),
+        selection_epoch: state.selection_epoch(),
+        graph_revision: state.graph_revision(),
+        oid: oid.to_string(),
+        repo_id: state.repo_session().map(|repo| repo.repo_id.clone()),
+        query_id: state.repo_session().and_then(|repo| repo.query_id.clone()),
+    })
+}
+
+fn selection_key(key: Option<SelectionKey>) -> Option<SelectionKey> {
+    key
 }
 
 fn job_error(error: JobError) -> String {

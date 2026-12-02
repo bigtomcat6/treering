@@ -6,7 +6,7 @@
 //! the trusted result. No failure path retries a write automatically.
 
 use treering_core::types::{
-    ActionResult, ActionStatus, Confirmation, ErrorCode, GraphResult, HeadKind, HeadState,
+    Action, ActionTarget, ActionResult, ActionStatus, Confirmation, ErrorCode, GraphResult, HeadKind, HeadState,
     ResetMode, TagType,
 };
 use treering_core::git::NativeRef;
@@ -16,7 +16,7 @@ use gpui::{
     rgba,
 };
 
-use crate::app_state::{AppState, ContextTarget};
+use crate::app_state::{ActionIntent, AppEvent, AppState, ContextTarget, StatusTone};
 use crate::jobs::{JobError, JobSlot, Jobs};
 
 use super::copy::{self, LocalActionKind};
@@ -97,6 +97,7 @@ impl DialogKind {
 struct DialogState {
     prepared: std::sync::Arc<PreparedAction>,
     title: &'static str,
+    intent_description: Option<String>,
     kind: DialogKind,
     name: Option<Entity<TextField>>,
     new_name: Option<Entity<TextField>>,
@@ -122,7 +123,6 @@ impl DialogState {
         intent: &LocalAction,
         title: &'static str,
         prepared: std::sync::Arc<PreparedAction>,
-        window: &mut Window,
         cx: &mut Context<ActionsController>,
     ) -> Option<Self> {
         let graph = prepared.graph.clone();
@@ -130,8 +130,9 @@ impl DialogState {
         let mut dialog = Self {
             prepared,
             title,
+            intent_description: None,
             kind: DialogKind::CheckoutCommit {
-                oid: target.commit_oid.clone(),
+                oid: target.commit_oid().unwrap_or_default().to_string(),
             },
             name: None,
             new_name: None,
@@ -164,7 +165,7 @@ impl DialogState {
                 dialog.kind = DialogKind::CheckoutRemoteBranch {
                     raw_ref: raw_ref.clone(),
                 };
-                dialog.branch_name = Some(new_field(branch_name.clone(), "分支名称", window, cx));
+                dialog.branch_name = Some(new_field(branch_name.clone(), "分支名称", cx));
             }
             LocalAction::CreateBranch {
                 target_oid,
@@ -175,7 +176,7 @@ impl DialogState {
                 dialog.kind = DialogKind::CreateBranch {
                     target_oid: target_oid.clone(),
                 };
-                dialog.name = Some(new_field(name.clone(), "分支名称", window, cx));
+                dialog.name = Some(new_field(name.clone(), "分支名称", cx));
                 dialog.checkout = *checkout;
                 dialog.force_ack = *force;
                 dialog.force_name = force.then(|| name.clone());
@@ -183,9 +184,9 @@ impl DialogState {
             LocalAction::RenameBranch { raw_ref, new_name } => {
                 dialog.kind = DialogKind::RenameBranch {
                     raw_ref: raw_ref.clone(),
-                    from: new_name.clone(),
+                    from: ref_name(&graph, raw_ref),
                 };
-                dialog.new_name = Some(new_field(new_name.clone(), "新分支名称", window, cx));
+                dialog.new_name = Some(new_field(new_name.clone(), "新分支名称", cx));
             }
             LocalAction::DeleteBranch { raw_ref, force } => {
                 dialog.kind = DialogKind::DeleteBranch {
@@ -266,7 +267,7 @@ impl DialogState {
                 dialog.kind = DialogKind::AddTag {
                     target_oid: target_oid.clone(),
                 };
-                dialog.name = Some(new_field(name.clone(), "标签名称", window, cx));
+                dialog.name = Some(new_field(name.clone(), "标签名称", cx));
                 dialog.annotated = *tag_type == TagType::Annotated;
                 dialog.message =
                     Some(new_multiline_field(message.clone(), "标签消息", cx));
@@ -291,7 +292,6 @@ impl DialogState {
 fn new_field(
     initial: impl Into<SharedString>,
     placeholder: &str,
-    _window: &mut Window,
     cx: &mut Context<ActionsController>,
 ) -> Entity<TextField> {
     cx.new(|cx| TextField::new(initial, placeholder.to_string(), cx))
@@ -366,6 +366,7 @@ pub(super) struct ActionsController {
     preview_pending: Option<(u64, u64)>,
     _state_subscription: Subscription,
     _state_observer: Subscription,
+    _intent_subscription: Subscription,
     menu: Option<MenuState>,
     dialog: Option<DialogState>,
     phase: Phase,
@@ -389,7 +390,11 @@ pub(super) fn mount(state: Entity<AppState>, _window: &mut Window, cx: &mut App)
 impl ActionsController {
     #[allow(dead_code)]
     fn new(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
-        Self::assemble(state, std::sync::Arc::new(ActionEngine::production(cx.background_executor().clone())), cx)
+        let engine = match state.read_with(cx, |state, _| state.session()) {
+            Some(session) => ActionEngine::for_session(session, cx.background_executor().clone()),
+            None => ActionEngine::production(cx.background_executor().clone()),
+        };
+        Self::assemble(state, std::sync::Arc::new(engine), cx)
     }
 
     #[cfg(test)]
@@ -416,6 +421,14 @@ impl ActionsController {
             let state = state.read(cx);
             this.graph_changed((state.repo_epoch(), state.graph_revision()), cx);
         });
+        let _intent_subscription = cx.subscribe(
+            &observer,
+            |this, _state, event: &AppEvent, cx| {
+                if let AppEvent::ActionRequested(intent) = event {
+                    this.on_action_intent(intent.clone(), cx);
+                }
+            },
+        );
         Self {
             state,
             engine,
@@ -425,6 +438,7 @@ impl ActionsController {
             preview_pending: None,
             _state_subscription,
             _state_observer,
+            _intent_subscription,
             menu: None,
             dialog: None,
             phase: Phase::Idle,
@@ -442,6 +456,10 @@ impl ActionsController {
     }
 
     fn on_context(&mut self, target: ContextTarget, cx: &mut Context<Self>) {
+        self.prepare_target(target, None, cx);
+    }
+
+    fn prepare_target(&mut self, target: ContextTarget, intent: Option<ActionIntent>, cx: &mut Context<Self>) {
         if matches!(
             self.phase,
             Phase::Running | Phase::Cancelling | Phase::ConfirmForce
@@ -452,21 +470,59 @@ impl ActionsController {
         if !self.target_is_current(&target, cx) {
             return;
         }
-        let (path, options, displayed) = self.state.read_with(cx, |state, _| (
-            state.requested_path().to_path_buf(), state.graph_query().options.clone(), displayed_ref(state, &target),
-        ));
+        if self
+            .state
+            .read_with(cx, |state, _| state.storage_mode())
+            == crate::app_state::StorageMode::ReadOnly
+        {
+            self.state.update(cx, |state, cx| {
+                state.post_status(
+                    "Actions are disabled while another instance owns the application data directory.",
+                    StatusTone::Info,
+                    cx,
+                );
+            });
+            return;
+        }
+        let (path, options, displayed, session, repo, core_graph, display_path) =
+            self.state.read_with(cx, |state, _| {
+                (
+                    state.requested_path().to_path_buf(),
+                    state.graph_query().options.clone(),
+                    displayed_ref(state, &target),
+                    state.session(),
+                    state.repo_session().cloned(),
+                    state.core_graph(),
+                    state.requested_path().display().to_string(),
+                )
+            });
         let engine = self.engine.clone();
         self.menu = None;
         self.modal_focus_pending = false;
         self.focus_restore_pending = true;
         self.preview_pending = Some(target_key(&target));
         self.preview_slot.start(&self.jobs, cx, move |cancel| {
-            engine.prepare(&path, &options, &target, displayed, cancel)
-        }, |this, result, cx| {
+            match (session, repo, core_graph) {
+                (Some(session), Some(repo), Some(core_graph)) => engine.prepare_retained(
+                    &session,
+                    &repo,
+                    core_graph,
+                    path,
+                    display_path,
+                    &target,
+                    displayed,
+                    cancel,
+                ),
+                _ => engine.prepare(&path, &options, &target, displayed, cancel),
+            }
+        }, move |this, result, cx| {
             let Some(key) = this.preview_pending.take() else { return; };
             if this.state.read_with(cx, |s, _| (s.repo_epoch(), s.graph_revision())) != key { return; }
             match result {
-                Ok(Ok(prepared)) => this.install_menu(prepared, cx),
+                Ok(Ok(prepared)) => match intent {
+                    Some(intent) => this.install_intent(prepared, intent, cx),
+                    None => this.install_menu(prepared, cx),
+                },
                 Ok(Err(error)) => this.preview_error(error.message, cx),
                 Err(JobError::Spawn(error)) => this.preview_error(error, cx),
                 Err(JobError::Disconnected) => this.preview_error(copy::UNCERTAIN.into(), cx),
@@ -528,6 +584,50 @@ impl ActionsController {
         }
     }
 
+    fn on_action_intent(&mut self, intent: ActionIntent, cx: &mut Context<Self>) {
+        let target = self.state.read_with(cx, |state, _| {
+            if !state.action_target_is_current(&intent) || state.session().is_none() || state.repo_session().is_none() { return None; }
+            let raw_ref = match action_ref_id(&intent.action) {
+                Some(id) => Some(state.core_graph()?.refs.iter().zip(state.native_refs())
+                    .find(|(r, native)| r.ref_id == id && native.commit_oid.as_deref() == intent.target.commit_oid())?.1.raw_name.clone()),
+                None => None,
+            };
+            Some(ContextTarget { repo_epoch: intent.repo_epoch, graph_revision: intent.graph_revision,
+                target: intent.target.clone(), raw_ref, position: Default::default() })
+        });
+        if let Some(target) = target {
+            self.prepare_target(target, Some(intent), cx);
+        } else {
+            self.preview_error(copy::STALE.to_string(), cx);
+        }
+    }
+
+    fn install_intent(&mut self, prepared: std::sync::Arc<PreparedAction>, intent: ActionIntent, cx: &mut Context<Self>) {
+        let local = match prepared.localize(intent.action) {
+            Ok(local) => local,
+            Err(error) => { self.preview_error(error.message, cx); return; }
+        };
+        let item = menu::build(&prepared.graph, &prepared.target).into_iter()
+            .find(|item| std::mem::discriminant(&item.action) == std::mem::discriminant(&local));
+        let Some(item) = item else { self.preview_error(copy::STALE.to_string(), cx); return; };
+        if let Some(reason) = item.disabled_reason { self.preview_error(reason, cx); return; }
+        // All currently supported writes require an explicit trust acknowledgement.
+        // A false needs_dialog can never suppress that existing confirmation.
+        self.dialog = DialogState::for_action(&local, item.label, prepared, cx);
+        if let Some(dialog) = &mut self.dialog {
+            dialog.intent_description = Some(if intent.needs_dialog { intent.description } else {
+                format!("{} — confirmation required", intent.description)
+            });
+        }
+        self.phase = Phase::Idle;
+        self.result = None;
+        self.error = None;
+        self.cancel_note = None;
+        self.modal_focus_pending = true;
+        self.focus_restore_pending = false;
+        cx.notify();
+    }
+
     fn restore_focus(&mut self, window: &mut Window) {
         if self.menu.is_none()
             && self.dialog.is_none()
@@ -574,7 +674,7 @@ impl ActionsController {
         }
         let _ = target;
         self.dialog =
-            DialogState::for_action(&item.action, item.label, menu.prepared, window, cx);
+            DialogState::for_action(&item.action, item.label, menu.prepared, cx);
         self.modal_focus_pending = true;
         if self.dialog.is_none() {
             self.error = Some("该操作尚未在当前阶段提供。".to_string());
@@ -629,6 +729,7 @@ impl ActionsController {
         let request_id = format!("act_{}", self.next_request);
         self.next_request = self.next_request.wrapping_add(1);
         self.phase = Phase::Running;
+        self.state.update(cx, |state, cx| state.set_action_running(true, cx));
         self.current = Some(RunningAction {
             request_id: request_id.clone(),
             intent: intent.clone(),
@@ -656,6 +757,7 @@ impl ActionsController {
         let Some(current) = self.current.take() else {
             return;
         };
+        self.state.update(cx, |state, cx| state.set_action_running(false, cx));
         self.cancel_note = None;
         let live_epoch = self.state.read_with(cx, |state, _| state.repo_epoch());
         if live_epoch != current.prepared.target.repo_epoch {
@@ -895,7 +997,25 @@ impl ActionsController {
     #[cfg(test)]
     fn prepare_for_test(&self, target: &ContextTarget, cx: &App) -> Result<std::sync::Arc<PreparedAction>, treering_core::types::AppError> {
         let s = self.state.read(cx);
-        self.engine.prepare(s.requested_path(), &s.graph_query().options, target, displayed_ref(s, target), Default::default())
+        match (s.session(), s.repo_session().cloned(), s.core_graph()) {
+            (Some(session), Some(repo), Some(core_graph)) => self.engine.prepare_retained(
+                &session,
+                &repo,
+                core_graph,
+                s.requested_path().to_path_buf(),
+                s.requested_path().display().to_string(),
+                target,
+                displayed_ref(s, target),
+                Default::default(),
+            ),
+            _ => self.engine.prepare(
+                s.requested_path(),
+                &s.graph_query().options,
+                target,
+                displayed_ref(s, target),
+                Default::default(),
+            ),
+        }
     }
 
     #[cfg(test)]
@@ -953,6 +1073,17 @@ impl Drop for ActionsController {
 
 fn target_key(target: &ContextTarget) -> (u64, u64) {
     (target.repo_epoch, target.graph_revision)
+}
+
+fn action_ref_id(action: &Action) -> Option<&str> {
+    match action {
+        Action::CheckoutBranch { ref_id, .. } | Action::CheckoutRemoteBranch { ref_id, .. }
+        | Action::RenameBranch { ref_id, .. } | Action::DeleteBranch { ref_id, .. }
+        | Action::DeleteTag { ref_id, .. }
+        | Action::Merge { target: ActionTarget::Ref { ref_id }, .. }
+        | Action::Rebase { target: ActionTarget::Ref { ref_id }, .. } => Some(ref_id),
+        _ => None,
+    }
 }
 
 fn displayed_ref(state: &AppState, target: &ContextTarget) -> Option<NativeRef> {
@@ -1362,6 +1493,7 @@ impl ActionsController {
             // Solid's CommitList passes the selected menu label to ActionDialog.
             .child(div().id("action-title").debug_selector(move || format!("treering-action-title-{}", dialog.title))
                 .text_lg().child(SharedString::from(dialog.title)))
+            .children(dialog.intent_description.clone().map(|description| div().text_xs().child(SharedString::from(description))))
             .child(
                 div()
                     .text_xs()

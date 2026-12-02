@@ -44,25 +44,13 @@ const ERROR: u32 = 0xfca5a5;
 const MENU_BG: u32 = 0x20242a;
 const BRANCH_PAGE_SIZE: usize = 12;
 
-/// One-line mount entry point. Unit tests inject no backend; integration and
-/// the real application use find's own locked core settings service.
+/// One-line mount entry point. The real application reads and writes the
+/// shared [`crate::session::CoreSession`] preferences handle; no find-specific
+/// store is opened or migrated. Unit tests may still inject an isolated
+/// [`CoreSettings`] for the legacy persistence coverage.
 #[allow(dead_code)]
 pub(super) fn mount(state: Entity<AppState>, window: &mut Window, cx: &mut App) -> AnyView {
-    #[cfg(test)]
     let backend = None;
-    #[cfg(not(test))]
-    let backend = {
-        // `WindowView::new_loaded` is the documented headless-test seeding
-        // path; it has no user at the keyboard and must not open a real store.
-        // The production `WindowView::new` starts without a graph and loads
-        // find's own locked settings before any commit is read.
-        let preloaded = state.read_with(cx, |state, _| state.graph().is_some());
-        if preloaded {
-            None
-        } else {
-            Some(CoreSettings::discover())
-        }
-    };
     cx.new(|cx| FindBar::new(state, backend, window, cx)).into()
 }
 
@@ -114,7 +102,10 @@ impl FindBar {
                 Err(error) => (Confirmed::default(), Some(error)),
             },
             Some(Err(error)) => (Confirmed::default(), Some(error.clone())),
-            None => (Confirmed::default(), None),
+            None => (
+                Confirmed::from_preferences(state.read_with(cx, |state, _| state.preferences())),
+                None,
+            ),
         };
         let find_letter = confirmed.find_letter;
         let focus = cx.focus_handle();
@@ -244,7 +235,13 @@ impl FindBar {
         self.app.update(cx, |state, cx| {
             state.set_graph_display(display, cx);
         });
-        let query = self.confirmed.query(self.branch_filter.as_deref());
+        let query = self
+            .app
+            .read_with(cx, |state, _| {
+                let mut query = state.graph_query().clone();
+                query.branches = self.branch_filter.as_ref().map(|raw| vec![raw.clone()]);
+                query
+            });
         let changed = self
             .app
             .read_with(cx, |state, _| state.graph_query() != &query);
@@ -284,15 +281,6 @@ impl FindBar {
             self.selection = 0..0;
             self.marked = None;
             self.last_refs.clear();
-            let query = self.confirmed.query(None);
-            let query_changed = self
-                .app
-                .read_with(cx, |state, _| state.graph_query() != &query);
-            if query_changed {
-                self.app.update(cx, |state, cx| {
-                    state.set_graph_query(query, cx);
-                });
-            }
             changed = true;
         }
         let revision_changed = graph_revision != self.last_graph_revision;
@@ -679,11 +667,32 @@ impl FindBar {
     }
 
     fn update_preferences(&mut self, patch: PreferencesPatch, cx: &mut Context<Self>) -> bool {
-        match self.persist(|backend| backend.update(patch.clone()), cx) {
-            Some(true) => {}
-            Some(false) => return false,
-            None => self.confirmed.apply_patch(&patch),
+        if self.backend.is_some() {
+            match self.persist(|backend| backend.update(patch.clone()), cx) {
+                Some(true) => {}
+                Some(false) => return false,
+                None => self.confirmed.apply_patch(&patch),
+            }
+        } else {
+            match self.app.update(cx, |state, cx| {
+                state.update_preferences(patch.clone(), cx)
+            }) {
+                Ok(()) => {
+                    self.confirmed = Confirmed::from_preferences(
+                        self.app.read_with(cx, |state, _| state.preferences()),
+                    );
+                    self.settings_error = None;
+                }
+                Err(error) => {
+                    self.settings_error = Some(error);
+                    cx.notify();
+                    return false;
+                }
+            }
         }
+        self.confirmed = Confirmed::from_preferences(
+            self.app.read_with(cx, |state, _| state.preferences()),
+        );
         self.apply_confirmed(cx);
         self.sync(cx);
         cx.notify();
@@ -764,15 +773,15 @@ impl FindBar {
 
     fn select_branch(&mut self, raw: Option<Vec<u8>>, cx: &mut Context<Self>) {
         self.branch_menu_open = false;
-        self.branch_filter = raw;
-        let query = self.confirmed.query(self.branch_filter.as_deref());
-        let changed = self
+        let query = self
             .app
-            .read_with(cx, |state, _| state.graph_query() != &query);
-        if changed {
-            self.app.update(cx, |state, cx| {
-                state.set_graph_query(query, cx);
+            .read_with(cx, |state, _| {
+                let mut query = state.graph_query().clone();
+                query.branches = raw.as_ref().map(|raw| vec![raw.clone()]);
+                query
             });
+        if self.app.update(cx, |state, cx| state.set_graph_query(query, cx)) {
+            self.branch_filter = raw;
         }
         self.sync(cx);
         cx.notify();
