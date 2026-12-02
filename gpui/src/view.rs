@@ -9,7 +9,7 @@ use gpui::{AnyView, App, Context, Entity, IntoElement, Render, Window, deferred,
 
 use crate::app_state::AppState;
 use crate::data::RepoGraph;
-use crate::graph::{GraphView, LIST_HEIGHT};
+use crate::graph::{FOOTER_HEIGHT, GraphView, HEADER_HEIGHT, ROW_HEIGHT};
 use crate::jobs::Jobs;
 use crate::mounts::Mounts;
 use crate::perf_trace;
@@ -17,6 +17,8 @@ use crate::perf_trace;
 pub const WINDOW_TITLE: &str = "TreeRing";
 pub const WINDOW_WIDTH: f32 = 1280.0;
 pub const WINDOW_HEIGHT: f32 = 760.0;
+pub const WINDOW_MIN_WIDTH: f32 = 900.0;
+pub const WINDOW_MIN_HEIGHT: f32 = 560.0;
 
 /// Height an occupied toolbar reserves from the graph list.
 pub const TOOLBAR_HEIGHT: f32 = 36.0;
@@ -37,9 +39,24 @@ pub struct WindowView {
 }
 
 impl WindowView {
-    /// Create a window around a repository that has not been read yet.
+    /// Create a window around a repository that has not been read yet. This
+    /// constructor is for feature-level tests; production startup uses
+    /// [`WindowView::new_launch`], which owns project-list autoload.
     pub fn new(path: PathBuf, jobs: Jobs, window: &mut Window, cx: &mut App) -> Self {
-        let state = cx.new(|cx| AppState::new(path, jobs.clone(), cx));
+        let state = cx.new(|cx| AppState::new_window(path, false, jobs.clone(), cx));
+        Self::assemble(state, jobs, window, cx)
+    }
+
+    /// Create a window before a repository is selected. `startup` is the
+    /// optional command-line project folder, never a repository to load until
+    /// discovery confirms the folder itself is a repository root.
+    pub fn new_launch(
+        startup: Option<PathBuf>,
+        jobs: Jobs,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self {
+        let state = cx.new(|cx| AppState::new_launch(startup, jobs.clone(), cx));
         Self::assemble(state, jobs, window, cx)
     }
 
@@ -54,7 +71,7 @@ impl WindowView {
     ) -> Self {
         perf_trace::content_ready(graph.commits.len());
         let state = cx.new(|cx| {
-            let mut state = AppState::new(path, jobs.clone(), cx);
+            let mut state = AppState::new_window(path, false, jobs.clone(), cx);
             let revision = state.graph_revision();
             state.publish_graph(revision, Arc::new(graph), cx);
             state
@@ -64,11 +81,14 @@ impl WindowView {
 
     fn assemble(state: Entity<AppState>, jobs: Jobs, window: &mut Window, cx: &mut App) -> Self {
         let mounts = Mounts::build(state.clone(), window, cx);
-        let list_height = if mounts.toolbar.is_some() {
-            LIST_HEIGHT - TOOLBAR_HEIGHT
+        let viewport_height = f32::from(window.viewport_size().height);
+        let toolbar_height = if mounts.toolbar.is_some() {
+            TOOLBAR_HEIGHT
         } else {
-            LIST_HEIGHT
+            0.0
         };
+        let list_height =
+            (viewport_height - toolbar_height - HEADER_HEIGHT - FOOTER_HEIGHT).max(ROW_HEIGHT);
         let graph = cx.new(|cx| GraphView::for_state(state.clone(), list_height, window, cx));
         Self {
             state,
@@ -95,7 +115,16 @@ impl WindowView {
 }
 
 impl Render for WindowView {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let toolbar_height = if self.toolbar.is_some() {
+            TOOLBAR_HEIGHT
+        } else {
+            0.0
+        };
+        let available = (f32::from(window.viewport_size().height) - toolbar_height).max(0.0);
+        self.graph
+            .update(cx, |graph, _| graph.set_available_height(available));
+
         let mut root = div()
             .id("treering-window")
             .relative()
