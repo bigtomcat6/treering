@@ -5,11 +5,15 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish = false
-description = "Pure Rust graph layout, rows and fixed-row virtual layout for TreeRing"
+description = "Streaming commit graph layout geometry"
 
-[dependencies]
-treering-core = { path = "../../core" }
-serde = { version = "=1.0.228", features = ["derive"] }
+[lib]
+name = "treering_graph"
+path = "src/lib.rs"
 
 [dev-dependencies]
-serde_json = "=1.0.145"
+proptest = "=1.12.0"
+
+[[bench]]
+name = "mixed_history_100k"
+harness = false

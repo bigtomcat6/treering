@@ -177,7 +177,7 @@ fn mounted_toolbar_shortcuts_and_settings_use_isolated_store(cx: &mut TestAppCon
         state.read_with(cx, |state, _| state.selected_oid().unwrap().to_owned())
     };
     assert_eq!(selected(cx), head);
-    assert_eq!(state.read_with(cx, |state, _| state.graph().unwrap().lanes), 2);
+    assert_eq!(state.read_with(cx, |state, _| state.graph().unwrap().layout.lanes), 2);
 
     // The graph owns focus initially. Cmd/Ctrl+Up must follow the parent, not
     // let the graph's plain arrow handler move one row.
@@ -240,8 +240,8 @@ fn mounted_toolbar_shortcuts_and_settings_use_isolated_store(cx: &mut TestAppCon
         state.read_with(cx, |state, _| {
             let actual = state.graph().unwrap();
             assert_eq!(actual.commits.iter().map(|c| c.hash.as_str()).collect::<Vec<_>>(), rows);
-            assert_eq!(actual.lanes, 1);
-            assert_eq!(actual.layout.vertices.iter().map(|v| v.x).collect::<Vec<_>>(), vec![0; rows.len()]);
+            assert_eq!(actual.layout.lanes, 1);
+            assert_eq!(actual.layout.rows.iter().map(|row| row.node_column).collect::<Vec<_>>(), vec![0; rows.len()]);
         });
         assert_eq!(selected(cx), selection);
     }

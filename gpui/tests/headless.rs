@@ -183,7 +183,7 @@ fn real_fixture_renders_bounded_rows_and_dispatches_input(cx: &mut gpui::TestApp
     let total = graph.commits.len();
     assert!(total > 120, "loaded {total} commits");
     assert!(total <= 500);
-    assert!(graph.lanes >= 2, "fixture must have multiple lanes, got {}", graph.lanes);
+    assert!(graph.layout.lanes >= 2, "fixture must have multiple lanes, got {}", graph.layout.lanes);
     assert!(
         graph.commits.iter().any(|row| row.parents.len() > 1),
         "fixture must contain a merge commit"

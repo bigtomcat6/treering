@@ -1640,9 +1640,8 @@ impl FindBar {
 #[allow(dead_code)]
 mod tests {
     use super::*;
-    use crate::data::{CommitRow, RefKind, RefLabel};
+    use crate::data::{CommitRow, GraphLayout, RefKind, RefLabel};
     use crate::jobs::Jobs;
-    use treering_graph::{LayoutCommit, build_graph_layout};
     use gpui::{Modifiers, TestAppContext, VisualTestContext, point, px};
     use std::fs;
     use std::path::PathBuf;
@@ -1668,13 +1667,16 @@ mod tests {
     }
 
     fn fixture_graph() -> RepoGraph {
-        let layout_commits = vec![
-            LayoutCommit::new(FIRST, vec![SECOND.to_string()]),
-            LayoutCommit::new(SECOND, vec![THIRD.to_string()]),
-            LayoutCommit::new(THIRD, vec![FOURTH.to_string()]),
-            LayoutCommit::new(FOURTH, Vec::new()),
-        ];
-        let layout = build_graph_layout(&layout_commits, Some(FIRST));
+        let layout = GraphLayout::from_commits(
+            [
+                (FIRST.to_string(), vec![SECOND.to_string()]),
+                (SECOND.to_string(), vec![THIRD.to_string()]),
+                (THIRD.to_string(), vec![FOURTH.to_string()]),
+                (FOURTH.to_string(), Vec::new()),
+            ],
+            false,
+        )
+        .unwrap();
         RepoGraph {
             repo_label: "fixture".to_string(),
             path: "fixture".to_string(),
@@ -1718,7 +1720,6 @@ mod tests {
                 },
             ],
             layout,
-            lanes: 1,
             more_commits_available: false,
             refs: vec![
                 native(b"refs/heads/main", "main", RefType::Head, FIRST),
@@ -2179,14 +2180,15 @@ mod tests {
                 refs: Vec::new(),
             });
         }
-        let layout = build_graph_layout(&Vec::<LayoutCommit>::new(), None);
+        // This fixture exercises find, not painting. As with the old empty
+        // layout fixture, the graph view tolerates absent geometry row data.
+        let layout = GraphLayout::default();
         let graph = RepoGraph {
             repo_label: "big".to_string(),
             path: "big".to_string(),
             head: commits.first().map(|commit| commit.hash.clone()),
             commits,
             layout,
-            lanes: 0,
             more_commits_available: false,
             refs: Vec::new(),
         };
