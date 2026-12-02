@@ -7,14 +7,16 @@
 //!
 //! The formatter is not a Markdown or HTML interpreter. Unknown shortcodes,
 //! unclosed markers and HTML-looking text are shown literally. Content inside
-//! an inline code span is never reinterpreted. C0 controls, DEL and C1 controls
-//! are replaced with visible characters (newlines are kept as line breaks and
-//! tabs become four spaces) so a message cannot inject terminal escapes or
-//! invisible text.
+//! an inline code span is never reinterpreted. C0 controls, DEL, C1 controls and
+//! Unicode bidirectional formatting characters are replaced with visible
+//! characters (newlines are kept as line breaks and tabs become four spaces) so
+//! a message cannot inject terminal escapes, reorder the display, or hide text.
 //!
 //! Parsing is capped at [`MAX_INPUT_BYTES`] and is linear in the input length.
-//! Links are opened only through [`open_link`], which accepts `http` and
-//! `https` URLs.
+//! A URL candidate cut by the cap is shown as plain text; it becomes a link only
+//! when the full input proves the candidate ends at the cap. Links are opened
+//! only through [`open_link`], which accepts `http` and `https` URLs without
+//! whitespace, controls or bidi formatting controls.
 
 use std::ops::Range;
 
@@ -29,6 +31,10 @@ mod emoji;
 pub const MAX_INPUT_BYTES: usize = 64 * 1024;
 
 const MAX_SHORTCODE_ALIAS_BYTES: usize = 64;
+/// Longest run of trailing punctuation examined past the input cap when deciding
+/// whether a URL candidate really ended there. Bounds work outside the capped
+/// input while covering ordinary prose punctuation.
+const MAX_URL_BOUNDARY_PUNCTUATION: usize = 32;
 const CODE_BACKGROUND: u32 = 0x80808024;
 const LINK_COLOR: u32 = 0x3b82f6ff;
 
@@ -64,8 +70,11 @@ pub struct InlineText {
 impl InlineText {
     /// Format at most [`MAX_INPUT_BYTES`] of `source`.
     pub fn parse(source: &str) -> Self {
-        let source = truncate_to_char_boundary(source, MAX_INPUT_BYTES);
-        let tokens = tokenize(source);
+        let cut = truncate_to_char_boundary(source, MAX_INPUT_BYTES);
+        // The text just past the cap decides whether a URL candidate that
+        // reaches the cap is complete or was cut in half.
+        let remainder = (cut.len() < source.len()).then(|| &source[cut.len()..]);
+        let tokens = tokenize(cut, remainder);
         build(tokens)
     }
 
@@ -157,13 +166,18 @@ pub fn open_link(cx: &mut App, url: &str) -> bool {
     true
 }
 
-/// Whether `url` is a non-empty `http://` or `https://` URL without whitespace
-/// or control characters.
+/// Whether `url` is a non-empty `http://` or `https://` URL without whitespace,
+/// C0/C1 controls or Unicode bidirectional formatting characters.
+///
+/// Bidi controls (U+061C, U+200E, U+200F, U+202A–U+202E, U+2066–U+2069) are
+/// rejected even though they are not ASCII controls, because they can visually
+/// reorder a displayed URL and make the activated destination differ from what
+/// the user reads. The parser already replaces them with visible symbols in
+/// rendered text; this check keeps the activation path consistent.
 pub fn is_http_url(url: &str) -> bool {
-    if url
-        .chars()
-        .any(|character| character.is_whitespace() || character.is_control())
-    {
+    if url.chars().any(|character| {
+        character.is_whitespace() || character.is_control() || is_bidi_control(character)
+    }) {
         return false;
     }
     let rest = if url
@@ -180,6 +194,24 @@ pub fn is_http_url(url: &str) -> bool {
         return false;
     };
     !rest.is_empty()
+}
+
+fn is_bidi_control(character: char) -> bool {
+    matches!(
+        character,
+        '\u{061C}'   // ARABIC LETTER MARK
+        | '\u{200E}' // LEFT-TO-RIGHT MARK
+        | '\u{200F}' // RIGHT-TO-LEFT MARK
+        | '\u{202A}' // LEFT-TO-RIGHT EMBEDDING
+        | '\u{202B}' // RIGHT-TO-LEFT EMBEDDING
+        | '\u{202C}' // POP DIRECTIONAL FORMATTING
+        | '\u{202D}' // LEFT-TO-RIGHT OVERRIDE
+        | '\u{202E}' // RIGHT-TO-LEFT OVERRIDE
+        | '\u{2066}' // LEFT-TO-RIGHT ISOLATE
+        | '\u{2067}' // RIGHT-TO-LEFT ISOLATE
+        | '\u{2068}' // FIRST STRONG ISOLATE
+        | '\u{2069}' // POP DIRECTIONAL ISOLATE
+    )
 }
 
 fn truncate_to_char_boundary(source: &str, limit: usize) -> &str {
@@ -213,7 +245,7 @@ enum Token {
     Delimiter(Delimiter),
 }
 
-fn tokenize(source: &str) -> Vec<Token> {
+fn tokenize(source: &str, remainder: Option<&str>) -> Vec<Token> {
     let mut tokens = Vec::new();
     let mut position = 0;
     while position < source.len() {
@@ -223,10 +255,25 @@ fn tokenize(source: &str) -> Vec<Token> {
             ':' => position = tokenize_shortcode(source, position, &mut tokens),
             '*' | '_' => position = tokenize_delimiter(source, position, &mut tokens),
             'h' | 'H' => {
-                if let Some(end) = scan_url(source, position) {
-                    let url = source[position..end].to_string();
-                    tokens.push(Token::Link { url });
-                    position = end;
+                if let Some(scan) = scan_url(source, position) {
+                    // A URL candidate that contains a bidi control is never a
+                    // link: its destination would hide behind the visible text.
+                    // The byte cap can also land inside a URL candidate. Only
+                    // link a candidate that is proven complete: either it ended
+                    // inside the cut, or the character just past the cap
+                    // terminates a URL (whitespace, control, or quote).
+                    // Otherwise show the whole raw candidate literally instead
+                    // of opening a destination that differs from the input.
+                    let cut_inside_candidate = scan.raw_end == source.len()
+                        && remainder.is_some_and(|remainder| !starts_url_terminator(remainder));
+                    if scan.has_bidi_control || cut_inside_candidate {
+                        append_text(&mut tokens, &clean_text(&source[position..scan.raw_end]));
+                        position = scan.raw_end;
+                    } else {
+                        let url = source[position..scan.end].to_string();
+                        tokens.push(Token::Link { url });
+                        position = scan.end;
+                    }
                 } else {
                     position = tokenize_literal_char(source, position, &mut tokens);
                 }
@@ -235,6 +282,59 @@ fn tokenize(source: &str) -> Vec<Token> {
         }
     }
     tokens
+}
+
+/// Whether the text just past the byte cap proves that a URL candidate ended at
+/// the cap. Whitespace, controls and quotes terminate a candidate outright;
+/// trailing punctuation that would be trimmed from a candidate also proves it
+/// is complete when followed by one of those or by the end of input. Bidi
+/// controls are intentionally not a terminator here: a candidate containing one
+/// is rejected rather than linked. The punctuation lookahead is bounded because
+/// the byte cap must also bound the work.
+fn starts_url_terminator(remainder: &str) -> bool {
+    let mut characters = remainder.chars();
+    for _ in 0..=MAX_URL_BOUNDARY_PUNCTUATION {
+        match characters.next() {
+            None => return true,
+            Some(character)
+                if character.is_whitespace()
+                    || character.is_control()
+                    || matches!(character, '<' | '>' | '"' | '\'' | '`') =>
+            {
+                return true;
+            }
+            Some(character) if is_url_trailing_punctuation(character) => {}
+            Some(_) => return false,
+        }
+    }
+    false
+}
+
+/// Punctuation that [`scan_url`] always removes from the end of a candidate.
+fn is_url_trailing_punctuation(character: char) -> bool {
+    matches!(
+        character,
+        '.' | ','
+            | ';'
+            | ':'
+            | '!'
+            | '?'
+            | '*'
+            | '_'
+            | '~'
+            | '\''
+            | '"'
+            | '`'
+            | '。'
+            | '、'
+            | '，'
+            | '．'
+            | '…'
+            | '！'
+            | '？'
+            | '；'
+            | '：'
+    )
 }
 
 fn tokenize_literal_char(source: &str, position: usize, tokens: &mut Vec<Token>) -> usize {
@@ -376,11 +476,27 @@ fn push_visible(output: &mut String, character: char, next: Option<char>) {
                 output.push('\u{fffd}');
             }
         }
+        // Bidi formatting characters are not ASCII controls but can reorder
+        // displayed text and hide a URL's true destination. Show them as the
+        // replacement character so they remain visible in every rendered path.
+        character if is_bidi_control(character) => output.push('\u{fffd}'),
         character => output.push(character),
     }
 }
 
-fn scan_url(source: &str, position: usize) -> Option<usize> {
+#[derive(Clone, Copy)]
+struct UrlScan {
+    /// The end of the link after trailing punctuation is removed.
+    end: usize,
+    /// The end of the raw candidate before trailing punctuation is removed.
+    raw_end: usize,
+    /// A bidi control appeared inside the candidate. The text still renders,
+    /// but it must never become a link whose destination contains hidden
+    /// directional formatting.
+    has_bidi_control: bool,
+}
+
+fn scan_url(source: &str, position: usize) -> Option<UrlScan> {
     let previous = source[..position].chars().next_back();
     if previous.is_some_and(char::is_alphanumeric) {
         return None;
@@ -400,17 +516,20 @@ fn scan_url(source: &str, position: usize) -> Option<usize> {
         return None;
     };
 
-    let mut end = position + scheme_len;
-    while end < source.len() {
-        let character = source[end..].chars().next().expect("valid position");
+    let mut raw_end = position + scheme_len;
+    let mut has_bidi_control = false;
+    while raw_end < source.len() {
+        let character = source[raw_end..].chars().next().expect("valid position");
         if character.is_whitespace()
             || character.is_control()
             || matches!(character, '<' | '>' | '"' | '\'' | '`')
         {
             break;
         }
-        end += character.len_utf8();
+        has_bidi_control |= is_bidi_control(character);
+        raw_end += character.len_utf8();
     }
+    let mut end = raw_end;
 
     let mut parentheses = 0i32;
     let mut brackets = 0i32;
@@ -419,10 +538,16 @@ fn scan_url(source: &str, position: usize) -> Option<usize> {
         match character {
             '(' => parentheses += 1,
             ')' => parentheses -= 1,
+            '（' => parentheses += 1,
+            '）' => parentheses -= 1,
             '[' => brackets += 1,
             ']' => brackets -= 1,
+            '［' => brackets += 1,
+            '］' => brackets -= 1,
             '{' => braces += 1,
             '}' => braces -= 1,
+            '｛' => braces += 1,
+            '｝' => braces -= 1,
             _ => {}
         }
     }
@@ -432,8 +557,12 @@ fn scan_url(source: &str, position: usize) -> Option<usize> {
             break;
         };
         let trim = match last {
-            '.' | ',' | ';' | ':' | '!' | '?' | '*' | '_' | '~' | '\'' | '"' | '`' => true,
+            character if is_url_trailing_punctuation(character) => true,
             ')' if parentheses < 0 => {
+                parentheses += 1;
+                true
+            }
+            '）' if parentheses < 0 => {
                 parentheses += 1;
                 true
             }
@@ -441,7 +570,15 @@ fn scan_url(source: &str, position: usize) -> Option<usize> {
                 brackets += 1;
                 true
             }
+            '］' if brackets < 0 => {
+                brackets += 1;
+                true
+            }
             '}' if braces < 0 => {
+                braces += 1;
+                true
+            }
+            '｝' if braces < 0 => {
                 braces += 1;
                 true
             }
@@ -457,20 +594,22 @@ fn scan_url(source: &str, position: usize) -> Option<usize> {
     if rest.is_empty() || !rest.chars().any(char::is_alphanumeric) {
         return None;
     }
-    Some(end)
+    Some(UrlScan {
+        end,
+        raw_end,
+        has_bidi_control,
+    })
 }
 
 #[derive(Clone, Copy)]
 struct OpenRun {
     token: usize,
-    character: char,
     remaining: usize,
 }
 
 fn match_delimiters(tokens: &mut [Token]) {
-    let mut open: Vec<OpenRun> = Vec::new();
-    let mut open_asterisks = 0usize;
-    let mut open_underscores = 0usize;
+    let mut asterisks: Vec<OpenRun> = Vec::new();
+    let mut underscores: Vec<OpenRun> = Vec::new();
 
     for index in 0..tokens.len() {
         let delimiter = match &tokens[index] {
@@ -481,34 +620,47 @@ fn match_delimiters(tokens: &mut [Token]) {
 
         if delimiter.can_close {
             while remaining > 0 {
-                let has_opener = if delimiter.character == '*' {
-                    open_asterisks > 0
+                // The nearest opener of this character is always the top of
+                // that character's stack.
+                let opener = if delimiter.character == '*' {
+                    asterisks.last()
                 } else {
-                    open_underscores > 0
+                    underscores.last()
                 };
-                if !has_opener {
+                let Some(opener) = opener else {
+                    break;
+                };
+                // Pair two markers as bold when both runs can supply two.
+                // A single remaining marker may close a single-marker run, but
+                // it must not take one marker out of a `**` run: that would
+                // turn `**Fix typo* today**` into broken italic and leave the
+                // intended bold unclosed. Leaving it literal keeps the outer
+                // bold pair intact. Triple-marker runs still pair both bold
+                // and italic because the two-marker step runs first.
+                if remaining == 1 && opener.remaining >= 2 {
                     break;
                 }
-                let position = open
-                    .iter()
-                    .rposition(|run| run.character == delimiter.character && run.remaining > 0)
-                    .expect("counted opener exists");
-                if position + 1 < open.len() {
-                    for removed in open.drain(position + 1..) {
-                        if removed.character == '*' {
-                            open_asterisks -= 1;
-                        } else {
-                            open_underscores -= 1;
-                        }
-                    }
+                let open_token = opener.token;
+                let opener_remaining = opener.remaining;
+
+                // Openers nested inside the matched one cannot pair with a
+                // later closer without crossing it, so discard them. This is
+                // the same rule as the previous single-stack matcher and keeps
+                // the match linear: each run is popped at most once.
+                let other = if delimiter.character == '*' {
+                    &mut underscores
+                } else {
+                    &mut asterisks
+                };
+                while other.last().is_some_and(|run| run.token > open_token) {
+                    other.pop();
                 }
 
-                let used = if remaining >= 2 && open[position].remaining >= 2 {
+                let used = if remaining >= 2 && opener_remaining >= 2 {
                     2
                 } else {
                     1
                 };
-                let open_token = open[position].token;
                 if let Token::Delimiter(opening) = &mut tokens[open_token] {
                     if used == 2 {
                         opening.open_bold += 1;
@@ -523,30 +675,31 @@ fn match_delimiters(tokens: &mut [Token]) {
                         closing.close_italic += 1;
                     }
                 }
-                open[position].remaining -= used;
+                let open = if delimiter.character == '*' {
+                    &mut asterisks
+                } else {
+                    &mut underscores
+                };
+                let opener = open.last_mut().expect("opener matched above");
+                opener.remaining -= used;
                 remaining -= used;
-
-                if open[position].remaining == 0 {
-                    let removed = open.remove(position);
-                    if removed.character == '*' {
-                        open_asterisks -= 1;
-                    } else {
-                        open_underscores -= 1;
-                    }
+                if opener.remaining == 0 {
+                    open.pop();
                 }
             }
         }
 
         if remaining > 0 && delimiter.can_open {
-            open.push(OpenRun {
-                token: index,
-                character: delimiter.character,
-                remaining,
-            });
             if delimiter.character == '*' {
-                open_asterisks += 1;
+                asterisks.push(OpenRun {
+                    token: index,
+                    remaining,
+                });
             } else {
-                open_underscores += 1;
+                underscores.push(OpenRun {
+                    token: index,
+                    remaining,
+                });
             }
         }
     }
