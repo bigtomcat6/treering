@@ -364,13 +364,9 @@ impl CoreSession {
         project_id: &str,
         repository_id: &str,
     ) -> Result<treering_core::types::OpenProjectResult, AppError> {
-        eprintln!("session open_project begin");
         let lease = self.service.begin_open(project_id, repository_id)?;
-        eprintln!("session open_project lease");
-        let result = self.service
-            .open_project_cancellable(&lease, treering_core::exec::CancelToken::new());
-        eprintln!("session open_project done");
-        result
+        self.service
+            .open_project_cancellable(&lease, treering_core::exec::CancelToken::new())
     }
 
     /// Read one graph page through the session's existing query authority.
