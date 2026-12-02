@@ -54,10 +54,19 @@ struct DetailBinding {id:String,data:DetailData,files:HashMap<String,usize>}
 struct HistoryPending {lease:HistoryLease,filter_raw:Option<Vec<u8>>,show_remote:bool}
 struct DetailsPending {lease:DetailsLease,oid:String}
 
+#[derive(Clone)]
+pub(crate) struct RegistryBinding {
+    pub repo_id:String,
+    pub project_id:String,
+    pub repository_id:String,
+    pub repo:Repo,
+}
+
 pub struct Session {
     pub(crate) epoch:u64,history_generation:u64,details_generation:u64,picker_generation:u64,
     bootstrap_generation:u64,bootstrap_pending:Option<(u64,u64)>,
     terminal:bool,closed:bool,repo:Option<(Repo,RepoInfo)>,query:Option<Query>,detail:Option<DetailBinding>,
+    pub(crate) registry_binding:Option<RegistryBinding>,
     pub(crate) graph:graph::GraphSession,
     history_pending:Option<HistoryPending>,details_pending:Option<DetailsPending>,
     picker_owner:Option<(u64,u64)>,pub(crate) git:Option<GitExec>,
@@ -70,7 +79,7 @@ pub struct Session {
 }
 impl Session {
     pub fn new()->Self {Self {epoch:0,history_generation:0,details_generation:0,picker_generation:0,bootstrap_generation:0,bootstrap_pending:None,
-        terminal:false,closed:false,repo:None,query:None,detail:None,graph:graph::GraphSession::default(),history_pending:None,details_pending:None,picker_owner:None,git:None,
+        terminal:false,closed:false,repo:None,query:None,detail:None,registry_binding:None,graph:graph::GraphSession::default(),history_pending:None,details_pending:None,picker_owner:None,git:None,
         open_generation:0,open_owner:None,picker_ticket:None,drop_lifecycle:0,
         drop_owner:None,drop_pending:None,drop_ticket:None,drop_publish:None,
         project_ticket:StoreTicket::new(),action:None,action_seq:0,
@@ -90,7 +99,7 @@ impl Session {
     }
     pub(crate) fn capacity_check(&self)->Result<(),AppError> {self.live()?;if self.allocator().load(Ordering::SeqCst)==u64::MAX {Err(capacity())}else {Ok(())}}
     fn fresh(&self,prefix:&str)->Result<String,AppError> {self.live()?;allocate(self.allocator(),prefix)}
-    fn clear(&mut self) {self.repo=None;self.query=None;self.detail=None;self.graph=graph::GraphSession::default();self.history_pending=None;self.details_pending=None;self.bootstrap_pending=None;}
+    fn clear(&mut self) {self.repo=None;self.registry_binding=None;self.query=None;self.detail=None;self.graph=graph::GraphSession::default();self.history_pending=None;self.details_pending=None;self.bootstrap_pending=None;}
     pub(crate) fn invalidate(&mut self) {
         self.project_ticket.revoke();self.project_ticket=StoreTicket::new();
         self.revoke_open();if let Some(ticket)=&self.picker_ticket {ticket.revoke();}
@@ -252,6 +261,11 @@ impl Session {
     }
     pub(crate) fn release_picker(&mut self,owner:(u64,u64)) {if self.picker_owner==Some(owner) {self.picker_owner=None;if let Some(t)=self.picker_ticket.take() {t.revoke();}}}
     fn revoke_open(&mut self) {if let Some(owner)=self.open_owner.take() {owner.ticket.revoke();}}
+    pub(crate) fn reopen_stamp(&self)->Result<(u64,u64),AppError> {
+        self.live()?;
+        if self.has_repo()||self.open_owner.is_some() {return Err(error(ErrorCode::StaleRequest,"A repository selection superseded refresh"));}
+        Ok((self.epoch,self.open_generation))
+    }
     pub fn begin_open(&mut self,project_id:&str,repository_id:&str)->Result<OpenOwner,AppError> {
         self.live()?;id(project_id,128)?;id(repository_id,128)?;
         if self.action_running() {return Err(error(ErrorCode::Busy,"已有写操作正在进行"));}
