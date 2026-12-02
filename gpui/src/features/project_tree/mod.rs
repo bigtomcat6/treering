@@ -9,10 +9,15 @@
 //! and scan settings are therefore not synchronized with any other build.
 //!
 //! The backend takes a nonblocking, lifetime-exclusive writer lock before it
-//! binds the store. A second GPUI instance keeps its graph usable but cannot
-//! read or write this sidebar store. The native picker is GPUI's asynchronous
-//! `prompt_for_paths` for exactly one directory; a core picker lease is held
-//! while it is open and the returned `PathBuf` is passed through unchanged.
+//! binds the store. When another instance already owns that lock, this window
+//! falls back to the read-only browse seam: it reads the saved project list and
+//! scans expanded projects into memory, but never creates, chmods, quarantines
+//! or writes the store, and every mutation is refused with the shared
+//! explanation. A command-line folder that is already registered is
+//! reselected; a new folder needs the writer lease. The native picker is GPUI's
+//! asynchronous `prompt_for_paths` for exactly one directory; a core picker
+//! lease is held while it is open and the returned `PathBuf` is passed through
+//! unchanged.
 //!
 //! This module is mounted by exactly one registration line in `mounts.rs`.
 //! All blocking core work runs through the shared `Jobs`/`JobSlot` path from
@@ -325,6 +330,11 @@ trait ProjectTreeBackend: Send + Sync {
     fn remove_project(&self, project_id: &str) -> Result<ProjectSnapshot, AppError>;
     fn scan_depth(&self) -> Result<u8, AppError>;
     fn set_scan_depth(&self, depth: u8) -> Result<u8, AppError>;
+    /// Whether the store is being browsed without the writer lease. Only the
+    /// real backend can report this; fakes remain writable by default.
+    fn read_only(&self) -> bool {
+        false
+    }
 }
 
 /// One core picker lease held while the native dialog is open. The dialog can
@@ -340,6 +350,7 @@ enum CoreInit {
     New,
     Bound,
     Ready,
+    ReadOnly,
 }
 
 struct CoreBackend {
@@ -368,20 +379,36 @@ impl CoreBackend {
 
     /// Bind the private store only after the user asks to load it. The writer
     /// lock is acquired before `bind_data_dir` and kept for this backend's
-    /// lifetime and any picker lease that outlives it.
+    /// lifetime and any picker lease that outlives it. When another instance
+    /// owns the writer lock, fall back to the read-only browse seam: the
+    /// sidebar can still read the saved list and scan projects into memory, but
+    /// every mutation is refused.
     fn ensure_initialized(&self) -> Result<(), AppError> {
         let mut init = self
             .init
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         if *init == CoreInit::New {
-            let lock = StoreLock::acquire(&self.data_dir)?;
-            self.service.bind_data_dir(self.data_dir.clone())?;
-            *self
-                .writer_lock
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner()) = Some(lock);
-            *init = CoreInit::Bound;
+            match StoreLock::acquire(&self.data_dir) {
+                Ok(lock) => {
+                    self.service.bind_data_dir(self.data_dir.clone())?;
+                    *self
+                        .writer_lock
+                        .lock()
+                        .unwrap_or_else(|poison| poison.into_inner()) = Some(lock);
+                    *init = CoreInit::Bound;
+                }
+                Err(error) if is_busy(&error) => {
+                    self.service
+                        .bind_data_dir_read_only(self.data_dir.clone())?;
+                    self.service.bind_project_tree_paths_read_only(
+                        self.data_dir.join("project-tree.json"),
+                        self.data_dir.join("projects.json"),
+                    )?;
+                    *init = CoreInit::ReadOnly;
+                }
+                Err(error) => return Err(error),
+            }
         }
         if *init == CoreInit::Bound {
             self.service.bind_project_tree_paths(
@@ -394,8 +421,27 @@ impl CoreBackend {
         Ok(())
     }
 
+    fn is_read_only(&self) -> bool {
+        *self
+            .init
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            == CoreInit::ReadOnly
+    }
+
+    fn ensure_writable(&self) -> Result<(), AppError> {
+        self.ensure_initialized()?;
+        if self.is_read_only() {
+            return Err(storage_in_use());
+        }
+        Ok(())
+    }
+
     fn snapshot_with(&self, project_id: Option<&str>) -> Result<ProjectSnapshot, AppError> {
         self.ensure_initialized()?;
+        if self.is_read_only() {
+            return self.service.read_only_snapshot(project_id);
+        }
         let lease = self.service.begin_project_operation()?;
         self.service.list_projects(&lease, project_id)
     }
@@ -450,8 +496,26 @@ impl ProjectTreeBackend for CoreBackend {
 
     fn add_path(&self, path: PathBuf) -> Result<AddProjectResult, AppError> {
         self.ensure_initialized()?;
+        if self.is_read_only() {
+            // Command-line reselection: an already registered project can be
+            // browsed (its saved state is authoritative), but a new folder
+            // needs the writer lease and is refused distinctly.
+            if let Some(project_id) = self.service.read_only_project_id(&path)? {
+                let snapshot = self.service.read_only_snapshot(Some(&project_id))?;
+                return Ok(AddProjectResult::Added {
+                    project_id,
+                    existing: true,
+                    snapshot,
+                });
+            }
+            return Err(storage_in_use());
+        }
         let lease = self.service.begin_picker()?;
         self.service.add_selected(&lease, &path)
+    }
+
+    fn read_only(&self) -> bool {
+        self.is_read_only()
     }
 
     fn update_expanded(
@@ -459,7 +523,7 @@ impl ProjectTreeBackend for CoreBackend {
         project_id: &str,
         expanded: bool,
     ) -> Result<ProjectSnapshot, AppError> {
-        self.ensure_initialized()?;
+        self.ensure_writable()?;
         let lease = self.service.begin_project_operation()?;
         self.service.update_project_tree_state(
             &lease,
@@ -472,7 +536,7 @@ impl ProjectTreeBackend for CoreBackend {
     }
 
     fn remove_project(&self, project_id: &str) -> Result<ProjectSnapshot, AppError> {
-        self.ensure_initialized()?;
+        self.ensure_writable()?;
         let lease = self.service.begin_project_operation()?;
         self.service.remove_project(&lease, project_id)
     }
@@ -490,7 +554,7 @@ impl ProjectTreeBackend for CoreBackend {
     }
 
     fn set_scan_depth(&self, depth: u8) -> Result<u8, AppError> {
-        self.ensure_initialized()?;
+        self.ensure_writable()?;
         Ok(self
             .service
             .update_settings(UpdateSettingsRequest {
@@ -508,7 +572,7 @@ impl ProjectTreeBackend for CoreBackend {
     }
 
     fn begin_picker(self: Arc<Self>) -> Result<Box<dyn PickLease>, AppError> {
-        self.ensure_initialized()?;
+        self.ensure_writable()?;
         let lease = self.service.begin_picker()?;
         Ok(Box::new(CorePickLease {
             lease: Mutex::new(Some(lease)),
@@ -522,6 +586,21 @@ impl ProjectTreeBackend for CoreBackend {
         control: Arc<ScanControl>,
     ) -> Result<ProjectSnapshot, AppError> {
         self.ensure_initialized()?;
+        if self.is_read_only() {
+            // Browse-only scans never reach the store. Cancellation is best
+            // effort because the read-only service has no publication slot;
+            // the depth change already revokes its ticket, so the worker still
+            // settles promptly.
+            let key = ScanKey {
+                project_id: request.project_id.clone(),
+                request_id: request.request_id.clone(),
+                generation: request.expected_generation.saturating_add(1),
+            };
+            control.install(key);
+            let result = self.service.read_only_scan(&request.project_id);
+            control.settle();
+            return result;
+        }
         let lease = self.service.begin_tree_scan(&RefreshProjectTreeRequest {
             request_id: request.request_id.clone(),
             project_id: request.project_id.clone(),
@@ -539,6 +618,9 @@ impl ProjectTreeBackend for CoreBackend {
     }
 
     fn cancel(&self, key: &ScanKey) -> Result<bool, AppError> {
+        if self.is_read_only() {
+            return Ok(false);
+        }
         Ok(self
             .service
             .cancel_project_scan(CancelProjectScanRequest {
@@ -551,7 +633,7 @@ impl ProjectTreeBackend for CoreBackend {
     }
 
     fn names(&self, keys: &[RepoKey]) -> Result<RepoNamesResult, AppError> {
-        self.ensure_initialized()?;
+        self.ensure_writable()?;
         let lease = self.service.begin_project_operation()?;
         self.service.get_repo_names(
             GetRepoNamesRequest {
@@ -563,7 +645,7 @@ impl ProjectTreeBackend for CoreBackend {
     }
 
     fn drop_paths(&self, paths: Vec<PathBuf>) -> Result<ProjectSnapshot, AppError> {
-        self.ensure_initialized()?;
+        self.ensure_writable()?;
         let total = paths.len();
         match self.service.arrive_drop(total)? {
             DropAdmission::Work(lease) => {
@@ -680,6 +762,7 @@ pub(super) struct ProjectTreePanel {
     app: Entity<AppState>,
     backend: Option<Arc<dyn ProjectTreeBackend>>,
     initialized: bool,
+    read_only: bool,
     loading: bool,
     projects: Vec<ProjectInfo>,
     trees: HashMap<String, ProjectTree>,
@@ -691,6 +774,7 @@ pub(super) struct ProjectTreePanel {
     expanded: HashMap<String, bool>,
     last_scan: HashMap<String, Instant>,
     state_inflight: bool,
+    depth_rescan_pending: bool,
     activation_seen: bool,
     action_busy: bool,
     add_generation: u64,
@@ -759,6 +843,7 @@ impl ProjectTreePanel {
             app,
             backend,
             initialized: false,
+            read_only: false,
             loading: false,
             projects: Vec::new(),
             trees: HashMap::new(),
@@ -770,6 +855,7 @@ impl ProjectTreePanel {
             expanded: HashMap::new(),
             last_scan: HashMap::new(),
             state_inflight: false,
+            depth_rescan_pending: false,
             activation_seen: false,
             action_busy: false,
             add_generation: 0,
@@ -812,9 +898,15 @@ impl ProjectTreePanel {
         self.loading = false;
         match result {
             Ok(Ok(snapshot)) => {
+                self.read_only = self.backend.as_ref().is_some_and(|backend| backend.read_only());
                 self.initialized = true;
                 self.adopt_snapshot(snapshot, cx);
                 self.seed_last_scans();
+                if self.read_only {
+                    // Keep the contention explanation visible while saved
+                    // projects are browsed and rescanned in memory.
+                    self.set_notice(in_use_message(), Tone::Info, cx);
+                }
                 self.enqueue_initial_scans(cx);
                 self.start_next_names(cx);
                 self.start_depth_read(cx);
@@ -927,15 +1019,19 @@ impl ProjectTreePanel {
                 self.action_busy = false;
                 self.adopt_snapshot(snapshot, cx);
                 self.expanded.insert(project_id.clone(), true);
-                self.set_notice(
-                    if existing {
-                        "Project already added."
-                    } else {
-                        "Project added."
-                    },
-                    Tone::Info,
-                    cx,
-                );
+                if self.read_only {
+                    self.set_notice(in_use_message(), Tone::Info, cx);
+                } else {
+                    self.set_notice(
+                        if existing {
+                            "Project already added."
+                        } else {
+                            "Project added."
+                        },
+                        Tone::Info,
+                        cx,
+                    );
+                }
                 self.pending_open_project = Some(project_id.clone());
                 self.enqueue_scan(project_id.clone(), cx);
                 self.start_next_names(cx);
@@ -1063,6 +1159,10 @@ impl ProjectTreePanel {
 
     fn start_add(&mut self, cx: &mut Context<Self>) {
         if self.action_busy {
+            return;
+        }
+        if self.read_only {
+            self.set_notice(in_use_message(), Tone::Info, cx);
             return;
         }
         if !self.initialized {
@@ -1274,6 +1374,10 @@ impl ProjectTreePanel {
 
     fn start_drop(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
         if self.action_busy || paths.is_empty() {
+            return;
+        }
+        if self.read_only {
+            self.set_notice(in_use_message(), Tone::Info, cx);
             return;
         }
         if !self.initialized {
@@ -1526,6 +1630,8 @@ impl ProjectTreePanel {
         {
             return;
         }
+        let depth_pending = self.depth_rescan_pending;
+        self.depth_rescan_pending = false;
         self.active_scan = None;
         self.names_retry_epoch = self.names_retry_epoch.wrapping_add(1);
         let project_id = key.project_id.clone();
@@ -1545,12 +1651,18 @@ impl ProjectTreePanel {
                 self.finish_startup_scan(&project_id, cx);
             }
             Ok(Err(error)) if error.code == ErrorCode::StaleRequest => {
-                self.set_notice(
-                    "Project changed during the scan; the list will be reloaded.",
-                    Tone::Error,
-                    cx,
-                );
-                self.start_refresh(cx);
+                if depth_pending {
+                    // The expected revocation from this window's own depth
+                    // change is not a user-visible scan failure.
+                    self.notice = None;
+                } else {
+                    self.set_notice(
+                        "Project changed during the scan; the list will be reloaded.",
+                        Tone::Error,
+                        cx,
+                    );
+                    self.start_refresh(cx);
+                }
             }
             Ok(Err(error)) => self.set_notice(
                 format!("Project scan failed: {}", error.message),
@@ -1560,7 +1672,12 @@ impl ProjectTreePanel {
             Err(error) if error == JobError::Shutdown => {}
             Err(error) => self.set_notice(job_error(error), Tone::Error, cx),
         }
-        self.start_next_scan(cx);
+        if depth_pending {
+            self.scan_queue.clear();
+            self.start_refresh(cx);
+        } else {
+            self.start_next_scan(cx);
+        }
         self.start_next_names(cx);
         cx.notify();
     }
@@ -1605,6 +1722,9 @@ impl ProjectTreePanel {
     }
 
     fn cancel_scan(&mut self, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
         let Some(active) = self.active_scan.as_mut() else {
             return;
         };
@@ -1644,7 +1764,7 @@ impl ProjectTreePanel {
     }
 
     fn start_next_names(&mut self, cx: &mut Context<Self>) {
-        if self.name_inflight || self.active_scan.is_some() {
+        if self.read_only || self.name_inflight || self.active_scan.is_some() {
             return;
         }
         let Some(backend) = self.backend.clone() else {
@@ -1767,6 +1887,13 @@ impl ProjectTreePanel {
     }
 
     fn toggle_project(&mut self, project_id: &str, cx: &mut Context<Self>) {
+        // A save in flight owns the stored expansion order. Dropping a newer
+        // click would let two writers race on the same store, so ignore toggles
+        // until the current save settles. The UI keeps showing the accepted
+        // value and a failed save still rolls back in its callback.
+        if self.state_inflight && !self.read_only {
+            return;
+        }
         let Some(project) = self
             .projects
             .iter()
@@ -1783,7 +1910,9 @@ impl ProjectTreePanel {
             self.start_next_names(cx);
         }
         cx.notify();
-        self.persist_expanded(project_id, previous, next, cx);
+        if !self.read_only {
+            self.persist_expanded(project_id, previous, next, cx);
+        }
     }
 
     fn persist_expanded(
@@ -1871,6 +2000,10 @@ impl ProjectTreePanel {
         if self.action_busy {
             return;
         }
+        if self.read_only {
+            self.set_notice(in_use_message(), Tone::Info, cx);
+            return;
+        }
         let Some(backend) = self.backend.clone() else {
             return;
         };
@@ -1917,7 +2050,7 @@ impl ProjectTreePanel {
     }
 
     fn change_depth(&mut self, delta: i8, cx: &mut Context<Self>) {
-        if self.depth_busy {
+        if self.depth_busy || self.read_only {
             return;
         }
         let next = (i16::from(self.depth) + i16::from(delta))
@@ -1940,8 +2073,7 @@ impl ProjectTreePanel {
                     Ok(Ok(depth)) => {
                         panel.depth = depth;
                         panel.depth_loaded = true;
-                        panel.abandon_scans(cx);
-                        panel.start_refresh(cx);
+                        panel.schedule_depth_rescan(cx);
                         cx.notify();
                     }
                     Ok(Err(error)) => panel.set_notice(
@@ -1963,15 +2095,23 @@ impl ProjectTreePanel {
         cx.notify();
     }
 
-    fn abandon_scans(&mut self, cx: &mut Context<Self>) {
-        if let Some(active) = self.active_scan.as_ref() {
-            if let Some(backend) = &self.backend {
-                let _ = backend.cancel(&active.key);
+    fn schedule_depth_rescan(&mut self, cx: &mut Context<Self>) {
+        // A depth change revokes the in-flight scan's publication ticket in
+        // core. Do not drop its receiver or start the replacement yet: the old
+        // worker still owns the core scan slot until it returns, so a new scan
+        // would be refused as Busy. Signal best-effort cancellation, keep the
+        // slot alive, and let `finish_scan` release it and refresh the list.
+        if self.active_scan.is_some() {
+            if let Some(active) = self.active_scan.as_ref() {
+                if let Some(backend) = &self.backend {
+                    let _ = backend.cancel(&active.key);
+                }
             }
+            self.depth_rescan_pending = true;
+        } else {
+            self.start_refresh(cx);
         }
-        self.active_scan = None;
         self.scan_queue.clear();
-        self.scan_slot.invalidate();
         cx.notify();
     }
 
@@ -2010,7 +2150,9 @@ impl ProjectTreePanel {
                 state.open_repo(path, cx);
             }
         });
-        self.notice = None;
+        if !self.read_only {
+            self.notice = None;
+        }
         cx.notify();
     }
 
@@ -2086,15 +2228,20 @@ impl Render for ProjectTreePanel {
                         this.change_depth(delta, cx);
                     }))
             };
-            header_controls = header_controls
-                .child(depth_button("−", "treering-project-tree-depth-dec", -1))
-                .child(
-                    div()
-                        .debug_selector(|| "treering-project-tree-depth".to_string())
-                        .text_color(rgb(DIM))
-                        .child(SharedString::from(format!("Depth {}", self.depth))),
-                )
-                .child(depth_button("+", "treering-project-tree-depth-inc", 1));
+            if !self.read_only {
+                header_controls = header_controls
+                    .child(depth_button("−", "treering-project-tree-depth-dec", -1));
+            }
+            header_controls = header_controls.child(
+                div()
+                    .debug_selector(|| "treering-project-tree-depth".to_string())
+                    .text_color(rgb(DIM))
+                    .child(SharedString::from(format!("Depth {}", self.depth))),
+            );
+            if !self.read_only {
+                header_controls = header_controls
+                    .child(depth_button("+", "treering-project-tree-depth-inc", 1));
+            }
         }
         root = root.child(
             div()
@@ -2112,6 +2259,18 @@ impl Render for ProjectTreePanel {
                 )
                 .child(header_controls),
         );
+        if self.read_only {
+            root = root.child(
+                div()
+                    .debug_selector(|| "treering-project-tree-read-only".to_string())
+                    .h(px(24.0))
+                    .px_2()
+                    .flex()
+                    .items_center()
+                    .text_color(rgb(WARNING))
+                    .child(SharedString::from(in_use_message())),
+            );
+        }
 
         if self.backend.is_some() && self.initialized {
             let mut controls = div()
@@ -2119,8 +2278,9 @@ impl Render for ProjectTreePanel {
                 .items_center()
                 .gap_1()
                 .h(px(24.0))
-                .px_2()
-                .child(
+                .px_2();
+            if !self.read_only {
+                controls = controls.child(
                     div()
                         .id("pt-add")
                         .debug_selector(|| "treering-project-tree-add".to_string())
@@ -2134,8 +2294,9 @@ impl Render for ProjectTreePanel {
                             "+ Add project folder"
                         })
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.start_add(cx))),
-                )
-                .child(
+                );
+            }
+            controls = controls.child(
                     div()
                         .id("pt-refresh")
                         .debug_selector(|| "treering-project-tree-refresh".to_string())
@@ -2147,7 +2308,7 @@ impl Render for ProjectTreePanel {
                             cx.listener(|this, _: &ClickEvent, _, cx| this.start_refresh(cx)),
                         ),
                 );
-            if self.active_scan.is_some() {
+            if self.active_scan.is_some() && !self.read_only {
                 controls = controls.child(
                     div()
                         .id("pt-cancel")
@@ -2222,36 +2383,49 @@ impl Render for ProjectTreePanel {
                     }),
             );
         } else if self.projects.is_empty() {
-            body = body.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .px_2()
-                    .py_2()
-                    .child(
-                        div()
-                            .id("pt-add-empty")
-                            .debug_selector(|| "treering-project-tree-add-empty".to_string())
-                            .w_full()
-                            .px_2()
-                            .py_2()
-                            .rounded_sm()
-                            .bg(rgb(0x2b3644))
-                            .text_color(rgb(ACCENT))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child("Add project folder")
-                            .on_click(
-                                cx.listener(|this, _: &ClickEvent, _, cx| this.start_add(cx)),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .debug_selector(|| "treering-project-tree-empty-help".to_string())
-                            .text_color(rgb(DIM))
-                            .child("Add a folder; TreeRing finds the Git repositories inside it."),
-                    ),
-            );
+            if self.read_only {
+                body = body.child(
+                    div()
+                        .debug_selector(|| "treering-project-tree-empty-help".to_string())
+                        .px_2()
+                        .py_2()
+                        .text_color(rgb(DIM))
+                        .child("No saved project folders are visible in this window."),
+                );
+            } else {
+                body = body.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .px_2()
+                        .py_2()
+                        .child(
+                            div()
+                                .id("pt-add-empty")
+                                .debug_selector(|| "treering-project-tree-add-empty".to_string())
+                                .w_full()
+                                .px_2()
+                                .py_2()
+                                .rounded_sm()
+                                .bg(rgb(0x2b3644))
+                                .text_color(rgb(ACCENT))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .child("Add project folder")
+                                .on_click(
+                                    cx.listener(|this, _: &ClickEvent, _, cx| this.start_add(cx)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .debug_selector(|| "treering-project-tree-empty-help".to_string())
+                                .text_color(rgb(DIM))
+                                .child(
+                                    "Add a folder; TreeRing finds the Git repositories inside it.",
+                                ),
+                        ),
+                );
+            }
         }
 
         for project in &self.projects {
@@ -2314,8 +2488,9 @@ impl Render for ProjectTreePanel {
                                 cx.stop_propagation();
                                 this.rescan_project(&pid_rescan, cx);
                             })),
-                    )
-                    .child(
+                    );
+                if !self.read_only {
+                    row = row.child(
                         div()
                             .id(SharedString::from(format!("pt-remove-{project_id}")))
                             .debug_selector({
@@ -2331,6 +2506,7 @@ impl Render for ProjectTreePanel {
                                 this.request_remove(&pid_remove, cx);
                             })),
                     );
+                }
             }
             body = body.child(row);
             if pending_remove_here {
@@ -2810,6 +2986,24 @@ mod tests {
         names_retry_confirmed: bool,
         depth_error: bool,
         depth_calls: AtomicUsize,
+        scan_inflight: AtomicBool,
+        scan_starts: AtomicUsize,
+        busy_starts: AtomicUsize,
+        expanded_calls: AtomicUsize,
+        after_depth: Mutex<Option<ProjectSnapshot>>,
+        revoke_scan_on_cancel: bool,
+        last_expanded: Mutex<Option<bool>>,
+        expanded_gate: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
+    }
+
+    struct ScanInflightGuard<'a> {
+        flag: &'a AtomicBool,
+    }
+
+    impl Drop for ScanInflightGuard<'_> {
+        fn drop(&mut self) {
+            self.flag.store(false, Ordering::SeqCst);
+        }
     }
 
     impl FakeBackend {
@@ -2833,6 +3027,14 @@ mod tests {
                 names_retry_confirmed: false,
                 depth_error: false,
                 depth_calls: AtomicUsize::new(0),
+                scan_inflight: AtomicBool::new(false),
+                scan_starts: AtomicUsize::new(0),
+                busy_starts: AtomicUsize::new(0),
+                expanded_calls: AtomicUsize::new(0),
+                after_depth: Mutex::new(None),
+                revoke_scan_on_cancel: false,
+                last_expanded: Mutex::new(None),
+                expanded_gate: Mutex::new(None),
             }
         }
 
@@ -2844,6 +3046,16 @@ mod tests {
 
         fn with_depth_error(mut self) -> Self {
             self.depth_error = true;
+            self
+        }
+
+        fn with_depth_rescan(self, after_depth: ProjectSnapshot) -> Self {
+            *self.after_depth.lock().unwrap() = Some(after_depth);
+            self
+        }
+
+        fn with_revoked_scan(mut self) -> Self {
+            self.revoke_scan_on_cancel = true;
             self
         }
     }
@@ -2872,8 +3084,14 @@ mod tests {
         fn update_expanded(
             &self,
             _project_id: &str,
-            _expanded: bool,
+            expanded: bool,
         ) -> Result<ProjectSnapshot, AppError> {
+            self.expanded_calls.fetch_add(1, Ordering::SeqCst);
+            *self.last_expanded.lock().unwrap() = Some(expanded);
+            if let Some((started, release)) = self.expanded_gate.lock().unwrap().take() {
+                let _ = started.send(());
+                let _ = release.recv_timeout(Duration::from_secs(10));
+            }
             Ok(self.initial.lock().unwrap().clone())
         }
 
@@ -2895,6 +3113,13 @@ mod tests {
                     true,
                 ));
             }
+            *self.initial.lock().unwrap() = self
+                .after_depth
+                .lock()
+                .unwrap()
+                .as_ref()
+                .cloned()
+                .unwrap_or_else(|| self.initial.lock().unwrap().clone());
             Ok(depth)
         }
 
@@ -2903,6 +3128,24 @@ mod tests {
             request: ScanRequest,
             control: Arc<ScanControl>,
         ) -> Result<ProjectSnapshot, AppError> {
+            // A real core scan claims a single publication slot. A replacement
+            // admitted while one is in flight is refused as Busy; the fixture
+            // models that contract so the panel cannot hide the race.
+            if self.scan_inflight.swap(true, Ordering::SeqCst) {
+                self.busy_starts.fetch_add(1, Ordering::SeqCst);
+                return Err(AppError::new(
+                    "",
+                    ErrorCode::Busy,
+                    "已有项目扫描正在进行",
+                    true,
+                ));
+            }
+            let _guard = ScanInflightGuard {
+                flag: &self.scan_inflight,
+            };
+            self.scan_starts.fetch_add(1, Ordering::SeqCst);
+            // Cancellation is per scan in core; a replacement starts clean.
+            self.cancelled.store(false, Ordering::SeqCst);
             let key = ScanKey {
                 project_id: request.project_id,
                 request_id: request.request_id,
@@ -2917,8 +3160,18 @@ mod tests {
             if let Some(release) = self.release.lock().unwrap().take() {
                 let _ = release.recv_timeout(Duration::from_secs(10));
             }
+            if self.revoke_scan_on_cancel && self.cancelled.load(Ordering::SeqCst) {
+                return Err(AppError::new(
+                    "",
+                    ErrorCode::StaleRequest,
+                    "项目扫描已过期",
+                    true,
+                ));
+            }
             if self.cancelled.load(Ordering::SeqCst) {
                 Ok(self.after_scan.lock().unwrap().clone())
+            } else if self.after_depth.lock().unwrap().is_some() {
+                Ok(self.after_depth.lock().unwrap().clone().unwrap())
             } else {
                 Ok(self.initial.lock().unwrap().clone())
             }
@@ -3343,12 +3596,27 @@ mod tests {
         cx.update(|_| {});
         assert!(weak.upgrade().is_none(), "worker must outlive the panel");
 
-        let second = CoreBackend::new(data);
+        let second = CoreBackend::new(data.clone());
         let admission = second.initialize();
         release.send(()).unwrap();
         jobs.join_after_exit();
-        assert_eq!(admission.unwrap_err().code, ErrorCode::Busy);
-        assert_eq!(second.initialize().unwrap().list.projects.len(), 1);
+        assert!(
+            admission.is_ok(),
+            "a second window browses while the picker worker holds the writer"
+        );
+        assert!(
+            ProjectTreeBackend::read_only(&second),
+            "the worker-held writer makes the second window read-only"
+        );
+        assert_eq!(
+            second.remove_project("project_anything").unwrap_err().code,
+            ErrorCode::Busy,
+            "the browse-only window cannot write"
+        );
+        // The picker worker held the writer until release; once it has
+        // finished, a fresh backend can take the lease and sees the add.
+        let third = CoreBackend::new(data);
+        assert_eq!(third.initialize().unwrap().list.projects.len(), 1);
     }
 
     #[gpui::test]
@@ -4044,6 +4312,178 @@ mod tests {
     }
 
     #[gpui::test]
+    fn depth_change_waits_for_an_inflight_scan_slot_release(cx: &mut TestAppContext) {
+        let project_id = "project_1".to_string();
+        let initial = snapshot(
+            1,
+            vec![project_info(
+                &project_id,
+                "fixture",
+                "/fixture",
+                true,
+                0,
+                scan_info(0, ScanState::Unscanned, 0, None),
+            )],
+            None,
+        );
+        let rescanned = snapshot(
+            2,
+            vec![project_info(
+                &project_id,
+                "fixture",
+                "/fixture",
+                true,
+                2,
+                scan_info(1, ScanState::Complete, 1, None),
+            )],
+            None,
+        );
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let fake = Arc::new(
+            FakeBackend::new(initial, rescanned.clone(), Some(started_tx), Some(release_rx), None)
+                .with_depth_rescan(rescanned)
+                .with_revoked_scan(),
+        );
+        let state = state_for(cx);
+        let (panel, cx) = mount_panel(cx, state, fake.clone());
+        load_panel(cx, &panel);
+        wait_for(cx, &panel, |panel| {
+            panel.active_scan.is_some() && panel.depth_loaded
+        });
+        started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the first scan must start");
+
+        click(cx, "treering-project-tree-depth-inc");
+        // The depth save must not admit a replacement while the old scan still
+        // owns the core slot. Give the worker time to reach the Busy branch if
+        // the panel wrongly dropped the receiver and started early.
+        for _ in 0..20 {
+            cx.executor().advance_clock(Duration::from_millis(20));
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(
+            fake.busy_starts.load(Ordering::SeqCst),
+            0,
+            "no replacement may be admitted before the slot is released"
+        );
+        assert_eq!(
+            fake.depth_calls.load(Ordering::SeqCst),
+            1,
+            "the depth save must still commit while the scan is in flight"
+        );
+        assert!(
+            panel.read_with(cx, |panel, _| panel.active_scan.is_some()),
+            "the in-flight scan must stay tracked until it settles"
+        );
+
+        release_tx.send(()).unwrap();
+        wait_for(cx, &panel, |panel| {
+            panel.depth == 4
+                && !panel.depth_busy
+                && panel.active_scan.is_none()
+                && panel.projects[0].scan.max_depth == Some(3)
+        });
+        // The in-flight scan was revoked by the depth commit and settled as a
+        // stale result. The replacement scan must then run under the new depth
+        // and publish its snapshot without a Busy error.
+        wait_for(cx, &panel, |panel| {
+            panel.active_scan.is_none()
+                && panel.scan_queue.is_empty()
+                && panel.projects[0].scan.state == ScanState::Complete
+        });
+        assert_eq!(
+            fake.scan_starts.load(Ordering::SeqCst),
+            2,
+            "one old scan and one replacement scan must run"
+        );
+        assert_eq!(
+            fake.busy_starts.load(Ordering::SeqCst),
+            0,
+            "the replacement must never be refused as Busy"
+        );
+        assert_eq!(
+            panel.read_with(cx, |panel, _| panel.depth),
+            4,
+            "the new depth must stay visible"
+        );
+    }
+
+    #[gpui::test]
+    fn rapid_expansion_toggle_waits_for_the_pending_save(cx: &mut TestAppContext) {
+        let project_id = "project_1".to_string();
+        let initial = snapshot(
+            1,
+            vec![project_info(
+                &project_id,
+                "fixture",
+                "/fixture",
+                true,
+                0,
+                scan_info(0, ScanState::Complete, 0, None),
+            )],
+            None,
+        );
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let fake = Arc::new(FakeBackend::new(initial.clone(), initial, None, None, None));
+        *fake.expanded_gate.lock().unwrap() = Some((started_tx, release_rx));
+        let state = state_for(cx);
+        let (panel, cx) = mount_panel(cx, state, fake.clone());
+        load_panel(cx, &panel);
+        let row = leaked(format!("treering-project-tree-project-{project_id}"));
+        click(cx, row);
+        started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the first expansion save must start");
+        assert_eq!(
+            fake.expanded_calls.load(Ordering::SeqCst),
+            1,
+            "the first toggle persists once"
+        );
+        assert_eq!(*fake.last_expanded.lock().unwrap(), Some(false));
+
+        // A second click while the save is pending must not start another
+        // write and must not change the visible state the save is settling.
+        click(cx, row);
+        assert_eq!(
+            fake.expanded_calls.load(Ordering::SeqCst),
+            1,
+            "a toggle during a save must not start another write"
+        );
+        assert!(
+            panel.read_with(cx, |panel, _| !panel
+                .expanded
+                .get(&project_id)
+                .copied()
+                .unwrap_or(true)),
+            "the pending save's accepted value must stay visible"
+        );
+
+        release_tx.send(()).unwrap();
+        wait_for(cx, &panel, |panel| !panel.state_inflight);
+        assert_eq!(
+            fake.expanded_calls.load(Ordering::SeqCst),
+            1,
+            "no write was queued or reordered"
+        );
+
+        // After settlement the next toggle persists again with the newest value.
+        click(cx, row);
+        wait_for(cx, &panel, |panel| {
+            !panel.state_inflight && panel.expanded.get(&project_id).copied() == Some(true)
+        });
+        assert_eq!(
+            fake.expanded_calls.load(Ordering::SeqCst),
+            2,
+            "the settled toggle persists exactly once"
+        );
+        assert_eq!(*fake.last_expanded.lock().unwrap(), Some(true));
+    }
+
+    #[gpui::test]
     fn depth_change_rescans_expanded_projects(cx: &mut TestAppContext) {
         let temp = TempDir::new("depth-change");
         let data = temp.path.join("data");
@@ -4141,21 +4581,54 @@ mod tests {
     }
 
     #[gpui::test]
-    fn second_writer_is_refused_without_affecting_the_graph(cx: &mut TestAppContext) {
+    fn second_instance_browses_without_writing_the_store(cx: &mut TestAppContext) {
         let temp = TempDir::new("writer");
         let data = temp.path.join("data");
         let initial = temp.path.join("initial");
         init_repo(&initial);
+        let project_root = temp.path.join("project");
+        let repo = project_root.join("nested").join("repo");
+        init_repo(&repo);
+        {
+            let seed = Arc::new(CoreBackend::new(data.clone()));
+            seed.initialize().unwrap();
+            let lease = seed.clone().begin_picker().unwrap();
+            assert!(matches!(
+                lease.add_selected(project_root.clone()).unwrap(),
+                AddProjectResult::Added { .. }
+            ));
+            let project_id = {
+                let lease = seed.service.begin_project_operation().unwrap();
+                let snapshot = seed.service.list_projects(&lease, None).unwrap();
+                snapshot.list.projects[0].project_id.clone()
+            };
+            // Leave the project expanded so the second window lists its tree.
+            let lease = seed.service.begin_project_operation().unwrap();
+            seed.service
+                .update_project_tree_state(
+                    &lease,
+                    &UpdateProjectTreeStateRequest {
+                        request_id: "seed-expand".into(),
+                        project_id,
+                        change: TreeStateChange::Expanded { expanded: true },
+                    },
+                )
+                .unwrap();
+        }
 
         let first = Arc::new(CoreBackend::new(data.clone()));
         first.initialize().expect("first writer must load");
         let second = Arc::new(CoreBackend::new(data.clone()));
-        assert_eq!(
-            second.initialize().unwrap_err().code,
-            ErrorCode::Busy,
-            "a second writer must be refused"
+        assert!(
+            second.initialize().is_ok(),
+            "a second window must browse instead of failing"
+        );
+        assert!(
+            ProjectTreeBackend::read_only(second.as_ref()),
+            "a second window without the writer lease is read-only"
         );
 
+        let stored = fs::read(data.join("project-tree.json")).unwrap();
         let state = state_for(cx);
         state.update(cx, |state, cx| {
             state.publish_graph(1, Arc::new(fixture_graph("writer")), cx);
@@ -4165,45 +4638,298 @@ mod tests {
         let (panel, cx) = mount_panel(cx, state.clone(), second);
         wait_for(cx, &panel, |panel| {
             !panel.loading
-                && !panel.initialized
-                && panel
-                    .notice
-                    .as_ref()
-                    .is_some_and(|notice| notice.text.contains("in use by another TreeRing window"))
+                && panel.initialized
+                && panel.read_only
+                && panel.projects.len() == 1
+                && panel.active_scan.is_none()
         });
         assert!(
-            panel.read_with(cx, |panel, _| {
-                panel.notice.as_ref().is_some_and(|notice| {
-                    notice.text
-                        == "The project list is in use by another TreeRing window. This window can browse but cannot change projects."
-                })
-            }),
+            panel.read_with(cx, |panel, _| panel.notice.as_ref().is_some_and(|notice| {
+                notice.text
+                    == "The project list is in use by another TreeRing window. This window can browse but cannot change projects."
+            })),
             "the sidebar must state why the project list is read-only"
         );
         assert!(
-            panel.read_with(cx, |panel, _| panel.notice.as_ref().is_some_and(|notice| {
-                notice.text.contains("cannot change projects")
-            })),
-            "the sidebar must state the available next step"
+            cx.debug_bounds("treering-project-tree-read-only").is_some(),
+            "the read-only banner must stay visible while browsing"
+        );
+        assert!(
+            cx.debug_bounds("treering-project-tree-add").is_none(),
+            "a read-only window must not offer Add project folder"
+        );
+        let project_id = panel.read_with(cx, |panel, _| panel.projects[0].project_id.clone());
+        assert!(
+            cx.debug_bounds(leaked(format!(
+                "treering-project-tree-project-{project_id}"
+            )))
+            .is_some(),
+            "the saved project must be browsable"
+        );
+        assert!(
+            panel.read_with(cx, |panel, _| {
+                panel
+                    .trees
+                    .values()
+                    .any(|tree| tree.repositories.iter().any(|node| node.relative_path == "nested/repo"))
+            }),
+            "the browse-only window must discover the saved project's repositories"
+        );
+        assert!(
+            cx.debug_bounds(&*leaked(format!(
+                "treering-project-tree-remove-{project_id}"
+            )))
+            .is_none(),
+            "a read-only window must not offer Remove"
         );
         assert_eq!(
             state.read_with(cx, |state, _| state.requested_path().to_path_buf()),
             requested,
-            "the sidebar refusal must not change the current repository"
+            "the read-only browse must not change the current repository"
         );
         assert_eq!(
             state.read_with(cx, |state, _| state.graph_revision()),
             revision,
-            "the sidebar refusal must not invalidate the current graph"
+            "the read-only browse must not invalidate the current graph"
         );
         assert!(
             state.read_with(cx, |state, _| state.graph().is_some()),
             "the already-published graph stays usable"
         );
+        let repository = panel.read_with(cx, |panel, _| {
+            panel
+                .trees
+                .values()
+                .flat_map(|tree| tree.repositories.iter())
+                .find(|node| node.relative_path == "nested/repo")
+                .cloned()
+                .expect("browse-only tree")
+        });
+        click(
+            cx,
+            leaked(format!(
+                "treering-project-tree-repo-{project_id}-{}",
+                repository.repository_id
+            )),
+        );
+        assert_eq!(
+            state.read_with(cx, |state, _| state.requested_path().to_path_buf()),
+            fs::canonicalize(&repo).unwrap(),
+            "the browse-only window must open a saved repository"
+        );
+        assert!(
+            state.read_with(cx, |state, _| state.graph_revision()) > revision,
+            "opening a repository must request its graph"
+        );
         assert!(
             first.initialize().is_ok(),
             "the first writer still owns the store"
         );
+        assert_eq!(
+            fs::read(data.join("project-tree.json")).unwrap(),
+            stored,
+            "browse-only initialization, scanning and expansion must not write the store"
+        );
+    }
+
+    #[gpui::test]
+    fn read_only_browse_starts_before_the_writer_has_saved_a_list(cx: &mut TestAppContext) {
+        let temp = TempDir::new("read-only-early");
+        let data = temp.path.join("data");
+        fs::create_dir_all(&data).unwrap();
+        // A writer window that holds the lifetime lease but has not read or
+        // created the list yet.
+        let writer = StoreLock::acquire(&data).expect("fixture writer lease");
+        assert!(
+            !data.join("project-tree.json").exists(),
+            "the writer has not saved a list yet"
+        );
+
+        let state = state_for(cx);
+        let (panel, cx) = mount_panel(cx, state, Arc::new(CoreBackend::new(data.clone())));
+        wait_for(cx, &panel, |panel| {
+            panel.initialized && panel.read_only && !panel.loading
+        });
+        assert!(
+            panel.read_with(cx, |panel, _| panel.projects.is_empty()),
+            "an unsaved list is empty, not a storage failure"
+        );
+        assert!(
+            panel.read_with(cx, |panel, _| panel.notice.as_ref().is_some_and(|notice| {
+                notice.text.contains("can browse but cannot change projects")
+            })),
+            "the contention explanation must be shown"
+        );
+        assert!(
+            cx.debug_bounds("treering-project-tree-add-empty").is_none(),
+            "read-only browse must not offer the add action"
+        );
+        assert!(
+            !data.join("project-tree.json").exists(),
+            "browsing must not create the writer's list"
+        );
+        drop(writer);
+        assert!(
+            StoreLock::acquire(&data).is_ok(),
+            "releasing the fixture writer frees the lease"
+        );
+    }
+
+    #[gpui::test]
+    fn read_only_initialization_reports_a_storage_error_distinct_from_contention(
+        cx: &mut TestAppContext,
+    ) {
+        let temp = TempDir::new("read-only-error");
+        let data = temp.path.join("data");
+        let first = Arc::new(CoreBackend::new(data.clone()));
+        first.initialize().expect("first writer must load");
+        fs::write(data.join("project-tree.json"), b"not a project tree").unwrap();
+
+        let second = Arc::new(CoreBackend::new(data));
+        let error = second.initialize().unwrap_err();
+        assert_eq!(
+            error.code,
+            ErrorCode::StorageFailed,
+            "a corrupt store in browse mode is a storage failure, not contention"
+        );
+        assert_ne!(error.code, ErrorCode::Busy);
+        let state = state_for(cx);
+        let (panel, cx) = mount_panel(cx, state, second);
+        for _ in 0..200 {
+            if panel.read_with(cx, |panel, _| {
+                panel.notice.as_ref().is_some_and(|notice| {
+                    notice.text.contains("Project list unavailable")
+                        && !notice.text.contains("in use by another")
+                })
+            }) {
+                break;
+            }
+            cx.executor().advance_clock(Duration::from_millis(20));
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            panel.read_with(cx, |panel, _| {
+                !panel.initialized
+                    && panel.notice.as_ref().is_some_and(|notice| {
+                        notice.text.contains("Project list unavailable")
+                            && !notice.text.contains("in use by another")
+                    })
+            }),
+            "a non-contention read error must be reported distinctly"
+        );
+    }
+
+    #[gpui::test]
+    fn read_only_cli_reselects_a_saved_project_without_registering(cx: &mut TestAppContext) {
+        let temp = TempDir::new("read-only-cli");
+        let data = temp.path.join("data");
+        let saved = temp.path.join("saved");
+        init_repo(&saved.join("repo"));
+        let new_folder = temp.path.join("new-folder");
+        init_repo(&new_folder.join("repo"));
+        {
+            let seed = Arc::new(CoreBackend::new(data.clone()));
+            seed.initialize().unwrap();
+            let lease = seed.begin_picker().unwrap();
+            assert!(matches!(
+                lease.add_selected(saved.clone()).unwrap(),
+                AddProjectResult::Added { .. }
+            ));
+        }
+        let first = Arc::new(CoreBackend::new(data.clone()));
+        first.initialize().expect("first writer must load");
+
+        let state = cx.new(|cx| AppState::new_launch(Some(saved.clone()), Jobs::default(), cx));
+        let (panel, cx) = mount_panel(cx, state.clone(), Arc::new(CoreBackend::new(data)));
+        wait_for(cx, &panel, |panel| {
+            panel.initialized
+                && panel.read_only
+                && panel.active_scan.is_none()
+                && !panel.action_busy
+                && panel
+                    .trees
+                    .values()
+                    .any(|tree| !tree.repositories.is_empty())
+        });
+        assert_eq!(
+            state.read_with(cx, |state, _| state.startup_error().map(str::to_string)),
+            None,
+            "a saved CLI folder must be reselected, not reported as unregisterable"
+        );
+        assert!(
+            panel.read_with(cx, |panel, _| panel.notice.as_ref().is_some_and(|notice| {
+                notice.text.contains("can browse but cannot change projects")
+            })),
+            "the contention notice must remain visible after reselection"
+        );
+
+        panel.update(cx, |panel, cx| {
+            panel.startup_done = false;
+            panel.startup_folder = Some(new_folder.clone());
+            panel.start_startup_folder(cx);
+        });
+        cx.run_until_parked();
+        wait_for(cx, &panel, |panel| !panel.action_busy);
+        wait_for_state(cx, &state, |state| state.startup_error().is_some());
+        assert_eq!(
+            state.read_with(cx, |state, _| state.startup_error().map(str::to_string)),
+            Some(
+                "The project list is in use by another TreeRing window. This window can browse but cannot change projects."
+                    .to_string()
+            ),
+            "an unregistered CLI folder must be distinctly blocked by contention"
+        );
+        assert!(
+            panel.read_with(cx, |panel, _| panel
+                .projects
+                .iter()
+                .all(|project| project.display_path != new_folder.display().to_string())),
+            "the read-only window must not register a new folder"
+        );
+        assert!(first.initialize().is_ok(), "the first writer still owns the store");
+    }
+
+    #[gpui::test]
+    fn read_only_cli_opens_an_already_registered_repository_root(cx: &mut TestAppContext) {
+        let temp = TempDir::new("read-only-cli-root");
+        let data = temp.path.join("data");
+        let repo = temp.path.join("repo");
+        init_repo(&repo);
+        {
+            let seed = Arc::new(CoreBackend::new(data.clone()));
+            seed.initialize().unwrap();
+            let lease = seed.clone().begin_picker().unwrap();
+            assert!(matches!(
+                lease.add_selected(repo.clone()).unwrap(),
+                AddProjectResult::Added { .. }
+            ));
+        }
+        let first = Arc::new(CoreBackend::new(data.clone()));
+        first.initialize().expect("first writer must load");
+
+        let expected = fs::canonicalize(&repo).unwrap();
+        let state = cx.new(|cx| AppState::new_launch(Some(repo.clone()), Jobs::default(), cx));
+        let (panel, cx) = mount_panel(cx, state.clone(), Arc::new(CoreBackend::new(data)));
+        wait_for_state(cx, &state, |state| {
+            state.has_repo() && state.requested_path() == expected.as_path()
+        });
+        assert_eq!(
+            state.read_with(cx, |state, _| state.startup_error().map(str::to_string)),
+            None,
+            "registered CLI reselection must not report a registration failure"
+        );
+        assert!(
+            panel.read_with(cx, |panel, _| panel.read_only && panel.initialized),
+            "the reselection must stay browse-only"
+        );
+        assert!(
+            panel.read_with(cx, |panel, _| panel.notice.as_ref().is_some_and(|notice| {
+                notice.text.contains("can browse but cannot change projects")
+            })),
+            "the contention explanation must stay visible"
+        );
+        assert!(first.initialize().is_ok(), "the first writer still owns the store");
     }
 
     #[gpui::test]

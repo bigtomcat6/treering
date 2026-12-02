@@ -387,6 +387,7 @@ impl GraphView {
         let list = available - HEADER_HEIGHT - FOOTER_HEIGHT;
         if list > ROW_HEIGHT && (list - self.list_height).abs() > 0.5 {
             self.list_height = list;
+            self.offset = self.offset.clamp(0.0, self.max_offset());
         }
     }
 
@@ -570,6 +571,12 @@ impl Render for GraphView {
         }
 
         let display = self.app.read_with(cx, |state, _| state.display());
+        // A viewport resize can grow the list while the offset was at the old
+        // end. Clamp before painting so the frame cannot start beyond the last
+        // row and render an empty page.
+        if matches!(self.state, LoadState::Ready(_)) {
+            self.offset = self.offset.clamp(0.0, self.max_offset());
+        }
         let (header, footer, body, report) = match &self.state {
             LoadState::Loading { path } => {
                 let body = centered_body(format!("Loading {path}…"), DIM, self.list_height)
@@ -1168,6 +1175,70 @@ mod tests {
         assert_eq!(
             state.read_with(cx, |state, _| state.selected_oid().map(str::to_string)),
             Some("n1".to_string())
+        );
+    }
+
+    #[gpui::test]
+    fn end_at_a_grown_list_height_keeps_the_last_row_visible(cx: &mut TestAppContext) {
+        // 200 rows at 24px = 4800px. A short list starts near the old end;
+        // growing it moves the maximum offset up, so a stale offset would start
+        // beyond the last row and render an empty page.
+        let total = 200usize;
+        let hashes = (0..total).map(|index| format!("{index:040x}")).collect::<Vec<_>>();
+        let rows = hashes
+            .iter()
+            .map(|hash| (hash.as_str(), "commit"))
+            .collect::<Vec<_>>();
+        let graph = fixture_graph("height", &rows);
+        let state = cx.new(|cx| AppState::new("height".into(), Jobs::default(), cx));
+        state.update(cx, |state, cx| {
+            state.publish_graph(state.graph_revision(), Arc::new(graph), cx);
+        });
+        let short_height = ROW_HEIGHT * 10.0;
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            GraphView::for_state(state.clone(), short_height, window, cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(view.read_with(cx, |view, _| view.total_rows()), total);
+
+        cx.simulate_keystrokes("end");
+        cx.run_until_parked();
+        assert_eq!(view.read_with(cx, |view, _| view.selected()), total - 1);
+        let short_offset = view.read_with(cx, |view, _| view.offset());
+        assert!(
+            (short_offset - (total as f32 * ROW_HEIGHT - short_height)).abs() < 0.5,
+            "End must scroll the last row to the bottom: {short_offset}"
+        );
+
+        // Increase the available height while the offset is at the old end.
+        // 40 rows stays under the painter's ROW_CAP, so the selected row must
+        // be inside the painted span.
+        let tall_height = ROW_HEIGHT * 40.0;
+        view.update(cx, |view, _| {
+            view.set_available_height(tall_height + HEADER_HEIGHT + FOOTER_HEIGHT)
+        });
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        let list_height = view.read_with(cx, |view, _| view.list_height());
+        let report = view.read_with(cx, |view, _| view.last_render().clone());
+        assert!(
+            report.offset <= total as f32 * ROW_HEIGHT - list_height + 0.5,
+            "the offset must be clamped to the new maximum: {}",
+            report.offset
+        );
+        assert!(
+            report.total_rows > 0 && report.rows > 0,
+            "the grown list must still paint rows after End"
+        );
+        assert_eq!(
+            report.selected,
+            total - 1,
+            "clamping must not change the selected row"
+        );
+        assert!(
+            report.selected >= report.first && report.selected < report.last,
+            "the selected last row must remain inside the painted span: selected={} first={} last={} offset={} rows={}",
+            report.selected, report.first, report.last, report.offset, report.rows
         );
     }
 

@@ -14,12 +14,349 @@ mod view {
     pub use treering::view::*;
 }
 
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
 use app_state::AppState;
-use gpui::{AppContext, TestAppContext, px, size};
+use gpui::{
+    AppContext, Entity, Modifiers, TestAppContext, VisualTestContext, point, px, size,
+};
 use jobs::Jobs;
 use treering::data::{CommitRow, GraphLayout, RepoGraph};
-use treering::graph::{GraphView, LIST_HEIGHT};
+use treering::graph::{GraphView, LIST_HEIGHT, ROW_HEIGHT};
 use view::WindowView;
+
+/// Parent process variables. The children get their own isolated HOME and a
+/// phase; the test process itself never mutates its environment.
+const STARTUP_HOME: &str = "TREERING_TEST_STARTUP_HOME";
+const STARTUP_PHASE: &str = "TREERING_TEST_STARTUP_PHASE";
+const STARTUP_PROJECT: &str = "TREERING_TEST_STARTUP_PROJECT";
+static NEXT_DIR: AtomicUsize = AtomicUsize::new(0);
+
+const PHASE_EMPTY: &str = "empty";
+const PHASE_FIRST: &str = "first";
+const PHASE_RELAUNCH: &str = "relaunch";
+const PHASE_CONTENTION: &str = "contention";
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        let base = fs::canonicalize(std::env::temp_dir()).expect("canonical temp root");
+        let path = base.join(format!(
+            "treering-startup-{}-{}-{label}",
+            std::process::id(),
+            NEXT_DIR.fetch_add(1, Ordering::SeqCst)
+        ));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).unwrap();
+        Self { path }
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let executable = std::env::var_os("TEST_GIT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("git"));
+    let output = Command::new(executable)
+        .current_dir(dir)
+        .args(args)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_ATTR_NOSYSTEM", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("HOME", dir)
+        .env("XDG_CONFIG_HOME", dir.join(".config"))
+        .env("GIT_AUTHOR_NAME", "Fixture")
+        .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
+        .env("GIT_COMMITTER_NAME", "Fixture")
+        .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
+        .output()
+        .expect("run fixture git");
+    assert!(
+        output.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
+fn init_repo(path: &Path) {
+    fs::create_dir_all(path).unwrap();
+    git(path, &["init", "-q", "-b", "main"]);
+    fs::write(path.join("tracked.txt"), b"one\n").unwrap();
+    git(path, &["add", "tracked.txt"]);
+    git(path, &["commit", "-q", "-m", "one"]);
+}
+
+fn pump(cx: &mut VisualTestContext) {
+    cx.executor().advance_clock(Duration::from_millis(20));
+    cx.run_until_parked();
+    std::thread::sleep(Duration::from_millis(1));
+}
+
+fn click_repository_row(cx: &mut VisualTestContext) {
+    let Some(body) = cx.debug_bounds("treering-project-tree-body") else {
+        return;
+    };
+    cx.simulate_click(
+        point(
+            body.origin.x + px(48.0),
+            body.origin.y + px(4.0 + ROW_HEIGHT * 1.5),
+        ),
+        Modifiers::none(),
+    );
+    cx.run_until_parked();
+}
+
+fn wait_for_sidebar(cx: &mut VisualTestContext, writable: bool) {
+    let expected = if writable {
+        "treering-project-tree-add"
+    } else {
+        "treering-project-tree-read-only"
+    };
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while cx.debug_bounds(expected).is_none() {
+        assert!(
+            Instant::now() < deadline,
+            "the sidebar did not reach {expected}"
+        );
+        pump(cx);
+    }
+}
+
+fn open_nested_repository(
+    cx: &mut VisualTestContext,
+    state: &Entity<AppState>,
+    repository: &Path,
+) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while state.read_with(cx, |state, _| state.requested_path() != repository) {
+        assert!(
+            Instant::now() < deadline,
+            "the sidebar never opened {}",
+            repository.display()
+        );
+        click_repository_row(cx);
+        pump(cx);
+    }
+    while state.read_with(cx, |state, _| {
+        state
+            .graph()
+            .is_none_or(|graph| graph.commits.is_empty())
+    }) {
+        assert!(
+            Instant::now() < deadline,
+            "the opened repository never published its graph"
+        );
+        pump(cx);
+    }
+}
+
+fn app_data_dir(home: &Path) -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        home.join("Library")
+            .join("Application Support")
+            .join("io.github.bigtomcat6.treering")
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        // The child sets XDG_DATA_HOME to its isolated HOME.
+        home.join("io.github.bigtomcat6.treering")
+    }
+}
+
+fn remove_window(cx: &mut VisualTestContext, jobs: &Jobs) {
+    cx.update(|window, _| window.remove_window());
+    cx.run_until_parked();
+    jobs.join_after_exit();
+}
+
+fn launch_child(phase: &str, home: &Path, project: Option<&Path>) {
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command.args([
+        "--exact",
+        "production_launch_registers_a_nested_repository_and_persists_across_relaunch",
+    ]);
+    command
+        .env(STARTUP_HOME, home)
+        .env(STARTUP_PHASE, phase)
+        .env("HOME", home)
+        .env("XDG_DATA_HOME", home);
+    if let Some(project) = project {
+        command.env(STARTUP_PROJECT, project);
+    }
+    let output = command.output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "startup child {phase}: {stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[gpui::test]
+fn production_launch_registers_a_nested_repository_and_persists_across_relaunch(
+    cx: &mut TestAppContext,
+) {
+    let phase = std::env::var(STARTUP_PHASE).ok();
+    if phase.is_none() {
+        // Parent: one isolated empty HOME, two separate child processes. The
+        // second process proves the list survived a real process restart.
+        let home = TempDir::new("isolated-home");
+        let fixtures = TempDir::new("fixtures");
+        let project = fixtures.path.join("project-folder");
+        fs::create_dir_all(&project).unwrap();
+        init_repo(&project.join("nested").join("repo"));
+        assert!(
+            fs::symlink_metadata(project.join(".git")).is_err(),
+            "the project folder itself is not a repository"
+        );
+        assert!(
+            fs::read_dir(&home.path).unwrap().next().is_none(),
+            "the child HOME must start empty"
+        );
+        let empty_home = TempDir::new("isolated-empty-home");
+        launch_child(PHASE_EMPTY, &empty_home.path, None);
+        launch_child(PHASE_FIRST, &home.path, Some(&project));
+        assert!(
+            app_data_dir(&home.path).join("project-tree.json").exists(),
+            "the first child must persist the list inside the isolated store"
+        );
+        launch_child(PHASE_RELAUNCH, &home.path, Some(&project));
+        launch_child(PHASE_CONTENTION, &home.path, Some(&project));
+        return;
+    }
+
+    // Child process: the isolated HOME is already set; never mutate the
+    // parent process environment from here.
+    let home = PathBuf::from(std::env::var_os(STARTUP_HOME).unwrap());
+    assert_eq!(
+        home.parent(),
+        Some(fs::canonicalize(std::env::temp_dir()).unwrap().as_path())
+    );
+    assert!(
+        home.file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("treering-startup-")
+            && home
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .contains("-isolated-"),
+    );
+    assert_eq!(
+        std::env::var_os("HOME").map(PathBuf::from).as_deref(),
+        Some(home.as_path()),
+        "the child must run with its own isolated HOME"
+    );
+
+    let project = std::env::var_os(STARTUP_PROJECT).map(PathBuf::from);
+    let first = phase.as_deref() == Some(PHASE_FIRST);
+    let empty = phase.as_deref() == Some(PHASE_EMPTY);
+    if empty {
+        let jobs = Jobs::default();
+        let (window_view, cx) = cx.add_window_view(|window, cx| {
+            WindowView::new_launch(None, jobs.clone(), window, cx)
+        });
+        let graph = window_view.read_with(cx, |view, _| view.graph());
+        wait_for_sidebar(cx, true);
+        assert!(
+            cx.debug_bounds("treering-project-tree-add-empty").is_some(),
+            "an empty isolated HOME must show the Add project folder action"
+        );
+        assert_eq!(
+            graph.read_with(cx, |graph, _| graph.empty_message().map(|(m, _)| m.to_string())),
+            Some("Select a repository in the sidebar".to_string())
+        );
+        assert!(
+            cx.debug_bounds("treering-empty-state").is_some(),
+            "the production graph must show its empty-selection state"
+        );
+        remove_window(cx, &jobs);
+        return;
+    }
+    let project = project.expect("both startup children need the fixture project folder");
+    if phase.as_deref() == Some(PHASE_CONTENTION) {
+        // Hold the production writer lease from this process, then launch the
+        // real no-argument window against the saved list.
+        let data = app_data_dir(&home);
+        let writer = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(data.join("writer.lock"))
+            .expect("saved writer lock");
+        writer.try_lock().expect("fixture holds the writer lease");
+        let jobs = Jobs::default();
+        let (window_view, cx) = cx.add_window_view(|window, cx| {
+            WindowView::new_launch(None, jobs.clone(), window, cx)
+        });
+        let state = window_view.read_with(cx, |view, _| view.state());
+        wait_for_sidebar(cx, false);
+        assert!(
+            cx.debug_bounds("treering-project-tree-add").is_none(),
+            "a read-only window must not offer Add project folder"
+        );
+        let repo = fs::canonicalize(project.join("nested").join("repo")).unwrap();
+        open_nested_repository(cx, &state, &repo);
+        assert_eq!(
+            state.read_with(cx, |state, _| state.startup_error().map(str::to_string)),
+            None,
+            "browsing the saved list must not report a registration failure"
+        );
+        remove_window(cx, &jobs);
+        drop(writer);
+        return;
+    }
+
+    let jobs = Jobs::default();
+    let startup = if first {
+        Some(project.clone())
+    } else {
+        None
+    };
+    let (window_view, cx) = cx.add_window_view(|window, cx| {
+        WindowView::new_launch(startup.clone(), jobs.clone(), window, cx)
+    });
+    let state = window_view.read_with(cx, |view, _| view.state());
+
+    if first {
+        // The command-line folder is registered and scanned, but not opened.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while state.read_with(cx, |state, _| state.has_repo()) {
+            assert!(
+                Instant::now() < deadline,
+                "launch must not auto-open a non-repository folder"
+            );
+            pump(cx);
+        }
+    } else {
+        assert!(
+            !state.read_with(cx, |state, _| state.has_repo()),
+            "a no-argument launch starts with no repository selected"
+        );
+    }
+
+    wait_for_sidebar(cx, true);
+    let repo = fs::canonicalize(project.join("nested").join("repo")).unwrap();
+    open_nested_repository(cx, &state, &repo);
+    remove_window(cx, &jobs);
+}
 
 #[gpui::test]
 fn launch_without_a_path_shows_the_empty_selection_state(cx: &mut TestAppContext) {

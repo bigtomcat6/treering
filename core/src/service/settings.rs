@@ -40,6 +40,28 @@ impl Service {
         Ok(())
     }
 
+    /// Bind only the preferences store for a browse-only window. The directory
+    /// must already exist: this path never creates it and never opens a store
+    /// that could rewrite or quarantine another instance's files.
+    pub fn bind_data_dir_read_only(&self, dir: PathBuf) -> Result<(), AppError> {
+        let mut bound = self.data_dir.lock().unwrap_or_else(|p| p.into_inner());
+        if bound.is_some() { return Err(error(ErrorCode::InvalidRequest, "数据目录已绑定")); }
+        match fs::symlink_metadata(&dir) {
+            Ok(metadata) if metadata.is_dir() => {}
+            _ => return Err(AppError::new(
+                "",
+                ErrorCode::StorageFailed,
+                "The saved project storage directory is unavailable.",
+                true,
+            )),
+        }
+        let state = SettingsState::open(&dir)
+            .map_err(|_| error(ErrorCode::StorageFailed, "偏好无法读取"))?;
+        *self.settings.lock().unwrap_or_else(|p| p.into_inner()) = Some(state);
+        *bound = Some(dir);
+        Ok(())
+    }
+
     pub fn data_dir(&self) -> Result<PathBuf, AppError> {
         self.data_dir.lock().unwrap_or_else(|p| p.into_inner()).clone()
             .ok_or_else(|| error(ErrorCode::NotConfigured, "数据目录未初始化"))
@@ -235,6 +257,7 @@ mod tests {
         let old_generation = lease.generation;
         let settings_before = ts::settings_generation(&service);
         update_depth(&service, 7).unwrap();
+        assert!(lease.cancel.is_cancelled(), "a committed depth change must signal the running scan");
         assert_eq!(read_depth(&service), 7);
         assert_eq!(ts::settings_generation(&service), settings_before + 1);
         let view = ts::cache_view(&service, &project_id).unwrap();

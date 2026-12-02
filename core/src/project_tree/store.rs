@@ -139,8 +139,25 @@ impl ProjectTreeStore {
     }
 
     pub fn load_new(path: PathBuf) -> Result<Option<Self>, AppError> {
-        let directory = prepare_directory(&path)?;
-        let Some(loaded) = load_document(&path, &directory)? else { return Ok(None); };
+        Self::load_with(path, true)
+    }
+
+    /// Read an existing store for a browse-only window. This never creates the
+    /// data directory, chmods the store or quarantines invalid bytes: the
+    /// writer-only paths above own those side effects.
+    pub fn load_new_read_only(path: PathBuf) -> Result<Option<Self>, AppError> {
+        Self::load_with(path, false)
+    }
+
+    fn load_with(path: PathBuf, normalize_permissions: bool) -> Result<Option<Self>, AppError> {
+        let directory = if normalize_permissions {
+            prepare_directory(&path)?
+        } else {
+            prepare_directory_read_only(&path)?
+        };
+        let Some(loaded) = load_document_with(&path, &directory, normalize_permissions)? else {
+            return Ok(None);
+        };
         let projects = assign_ids(loaded.projects, None)?;
         Ok(Some(Self {
             directory,
@@ -232,7 +249,7 @@ impl ProjectTreeStore {
         self.committed = false;
         let path = self.path.clone();
         let directory = prepare_directory(&path)?;
-        let Some(loaded) = load_document(&path, &directory)? else { return Err(storage()); };
+        let Some(loaded) = load_document_with(&path, &directory, true)? else { return Err(storage()); };
         let projects = assign_ids(loaded.projects, Some(&self.projects))?;
         let warnings = self.warnings.clone();
         #[cfg(debug_assertions)]
@@ -642,6 +659,14 @@ fn validate_path(path: &Path) -> Result<(), AppError> {
 }
 
 fn prepare_directory(path: &Path) -> Result<File, AppError> {
+    prepare_directory_with(path, true)
+}
+
+fn prepare_directory_read_only(path: &Path) -> Result<File, AppError> {
+    prepare_directory_with(path, false)
+}
+
+fn prepare_directory_with(path: &Path, normalize_permissions: bool) -> Result<File, AppError> {
     validate_path(path)?;
     let parent = path.parent().filter(|parent| !parent.as_os_str().is_empty()).ok_or_else(storage)?;
     path.file_name().ok_or_else(storage)?;
@@ -649,7 +674,11 @@ fn prepare_directory(path: &Path) -> Result<File, AppError> {
     match fs::symlink_metadata(parent) {
         Ok(metadata) if metadata.is_dir() => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            fs::DirBuilder::new().mode(0o700).create(parent).map_err(|_| storage())?
+            if normalize_permissions {
+                fs::DirBuilder::new().mode(0o700).create(parent).map_err(|_| storage())?;
+            } else {
+                return Err(storage());
+            }
         }
         _ => return Err(storage()),
     }
@@ -664,17 +693,19 @@ fn prepare_directory(path: &Path) -> Result<File, AppError> {
     let metadata = directory.metadata().map_err(|_| storage())?;
     if !metadata.is_dir() || identity(&metadata) != expected { return Err(storage()); }
     parent_valid(&directory, parent).map_err(|_| storage())?;
-    #[cfg(debug_assertions)]
-    {
-        use test_support::Stage;
-        test_support::checkpoint(Stage::DirPermissions, parent);
+    if normalize_permissions {
+        #[cfg(debug_assertions)]
+        {
+            use test_support::Stage;
+            test_support::checkpoint(Stage::DirPermissions, parent);
+        }
+        directory.set_permissions(fs::Permissions::from_mode(0o700)).map_err(|_| storage())?;
+        parent_valid(&directory, parent).map_err(|_| storage())?;
     }
-    directory.set_permissions(fs::Permissions::from_mode(0o700)).map_err(|_| storage())?;
-    parent_valid(&directory, parent).map_err(|_| storage())?;
     Ok(directory)
 }
 
-fn load_document(path: &Path, directory: &File) -> Result<Option<Loaded>, AppError> {
+fn load_document_with(path: &Path, directory: &File, normalize_permissions: bool) -> Result<Option<Loaded>, AppError> {
     let check_parent = || parent_valid(directory, path.parent().unwrap()).map_err(|_| storage());
     check_parent()?;
     #[cfg(debug_assertions)]
@@ -703,16 +734,18 @@ fn load_document(path: &Path, directory: &File) -> Result<Option<Loaded>, AppErr
     check_parent()?;
     file_valid(&file, path, expected).map_err(|_| storage())?;
     check_parent()?;
-    #[cfg(debug_assertions)]
-    {
-        use test_support::Stage;
-        test_support::checkpoint(Stage::FilePermissions, path);
+    if normalize_permissions {
+        #[cfg(debug_assertions)]
+        {
+            use test_support::Stage;
+            test_support::checkpoint(Stage::FilePermissions, path);
+        }
+        check_parent()?;
+        file.set_permissions(fs::Permissions::from_mode(0o600)).map_err(|_| storage())?;
+        check_parent()?;
+        file_valid(&file, path, expected).map_err(|_| storage())?;
+        check_parent()?;
     }
-    check_parent()?;
-    file.set_permissions(fs::Permissions::from_mode(0o600)).map_err(|_| storage())?;
-    check_parent()?;
-    file_valid(&file, path, expected).map_err(|_| storage())?;
-    check_parent()?;
     #[cfg(debug_assertions)]
     {
         use test_support::Stage;
