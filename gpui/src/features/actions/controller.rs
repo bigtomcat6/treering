@@ -419,7 +419,11 @@ impl ActionsController {
             });
         let _state_observer = cx.observe(&observer, |this, state, cx| {
             let state = state.read(cx);
-            this.graph_changed((state.repo_epoch(), state.graph_revision()), cx);
+            let key = (state.repo_epoch(), state.graph_revision());
+            this.graph_changed(key, cx);
+            if this.menu.is_some() || this.dialog.is_some() || this.confirm.is_some() {
+                cx.notify();
+            }
         });
         let _intent_subscription = cx.subscribe(
             &observer,
@@ -573,7 +577,7 @@ impl ActionsController {
             self.modal_focus_pending = false;
             self.menu = None;
             self.dialog = None;
-            self.confirm = None;
+            self.finish_force_confirmation(cx);
             self.phase = Phase::Idle;
             cx.notify();
         } else if self.current.as_ref().is_some_and(|run| run.prepared.target.repo_epoch != key.0) {
@@ -664,6 +668,11 @@ impl ActionsController {
         let Some(menu) = self.menu.take() else {
             return;
         };
+        if self.state.read(cx).graph_stale() {
+            self.menu = Some(menu);
+            cx.notify();
+            return;
+        }
         if item.disabled_reason.is_some() || !self.prepared_is_current(&menu.prepared, cx) {
             self.dialog = None;
             self.phase = Phase::Idle;
@@ -713,6 +722,11 @@ impl ActionsController {
             cx.notify();
             return Err(());
         }
+        if self.state.read(cx).graph_stale() {
+            self.error = Some(crate::app_state::STALE_WRITE_GUIDANCE.to_string());
+            cx.notify();
+            return Err(());
+        }
         if !self.prepared_is_current(&prepared, cx) {
             self.error = Some(copy::STALE.to_string());
             cx.notify();
@@ -757,10 +771,11 @@ impl ActionsController {
         let Some(current) = self.current.take() else {
             return;
         };
-        self.state.update(cx, |state, cx| state.set_action_running(false, cx));
+        let epoch = current.prepared.target.repo_epoch;
         self.cancel_note = None;
         let live_epoch = self.state.read_with(cx, |state, _| state.repo_epoch());
-        if live_epoch != current.prepared.target.repo_epoch {
+        if live_epoch != epoch {
+            self.state.update(cx, |s, cx| s.finish_action(epoch, false, cx));
             self.phase = Phase::Idle;
             self.result = None;
             self.error = None;
@@ -770,16 +785,11 @@ impl ActionsController {
             return;
         }
         self.modal_focus_pending = false;
-        match outcome {
+        let refresh_needed = match outcome {
             Ok(RunOutcome::Completed(result)) => {
-                // A force-delete confirmation is not a terminal outcome: keep
-                // the bound snapshot live until the explicit follow-up settles.
-                if result.refresh && result.status != ActionStatus::ConfirmationRequired {
-                    let state = self.state.clone();
-                    state.update(cx, |state, cx| state.refresh_graph(cx));
-                }
                 if result.status == ActionStatus::ConfirmationRequired {
                     if !self.prepared_is_current(&current.prepared, cx) {
+                        self.state.update(cx, |s, cx| s.finish_action(epoch, false, cx));
                         self.preview_error(copy::STALE.into(), cx);
                         self.focus_restore_pending = true;
                         return;
@@ -799,40 +809,40 @@ impl ActionsController {
                         return;
                     }
                 }
+                let refresh = result.refresh && result.status != ActionStatus::ConfirmationRequired;
                 self.result = Some(result);
                 self.phase = Phase::Result;
+                refresh
             }
             Ok(RunOutcome::CancelledBeforeStart) => {
                 self.result = Some(cancelled_result());
                 self.phase = Phase::Result;
+                false
             }
             Ok(RunOutcome::Failed(error)) => {
-                if matches!(
-                    error.code,
-                    ErrorCode::RepositoryChanged | ErrorCode::StaleSession
-                ) {
-                    let state = self.state.clone();
-                    state.update(cx, |state, cx| state.refresh_graph(cx));
-                }
+                let refresh = matches!(error.code, ErrorCode::RepositoryChanged | ErrorCode::StaleSession);
                 self.phase = Phase::Error;
                 self.error = Some(error.message);
+                refresh
             }
             Err(JobError::Shutdown) => {
                 self.phase = Phase::Idle;
+                false
             }
             Err(JobError::Spawn(message)) => {
                 self.phase = Phase::Error;
                 self.error = Some(message);
+                false
             }
             Err(JobError::Disconnected) => {
                 // The worker may have written before it panicked. The outcome
                 // is unconfirmed, so re-read instead of trusting the old graph.
-                let state = self.state.clone();
-                state.update(cx, |state, cx| state.refresh_graph(cx));
                 self.phase = Phase::Error;
                 self.error = Some(copy::UNCERTAIN.to_string());
+                true
             }
-        }
+        };
+        self.state.update(cx, |s, cx| s.finish_action(epoch, refresh_needed, cx));
         self.focus_restore_pending = true;
         cx.notify();
     }
@@ -857,7 +867,7 @@ impl ActionsController {
                 cx.notify();
             }
             Phase::ConfirmForce => {
-                self.confirm = None;
+                self.finish_force_confirmation(cx);
                 self.phase = Phase::Idle;
                 self.result = None;
                 cx.notify();
@@ -878,10 +888,16 @@ impl ActionsController {
     }
 
     fn confirm_force(&mut self, cx: &mut Context<Self>) {
+        if self.state.read(cx).graph_stale() {
+            cx.notify();
+            return;
+        }
         let Some(confirm) = self.confirm.take() else {
             return;
         };
+        let epoch = confirm.prepared.target.repo_epoch;
         let LocalAction::DeleteBranch { raw_ref, .. } = confirm.intent else {
+            self.state.update(cx, |s, cx| s.finish_action(epoch, false, cx));
             self.phase = Phase::Idle;
             cx.notify();
             return;
@@ -892,14 +908,24 @@ impl ActionsController {
             raw_ref,
             force: true,
         };
-        let _ = self.start_action(confirm.prepared, intent, cx);
-        let _ = confirm.result;
+        if self.start_action(confirm.prepared, intent, cx).is_err() {
+            self.state.update(cx, |s, cx| s.finish_action(epoch, false, cx));
+            self.phase = Phase::Error;
+            self.focus_restore_pending = true;
+        }
+    }
+
+    fn finish_force_confirmation(&mut self, cx: &mut Context<Self>) {
+        if let Some(confirm) = self.confirm.take() {
+            let epoch = confirm.prepared.target.repo_epoch;
+            self.state.update(cx, |s, cx| s.finish_action(epoch, false, cx));
+        }
     }
 
     fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.result = None;
         self.error = None;
-        self.confirm = None;
+        self.finish_force_confirmation(cx);
         self.phase = Phase::Idle;
         self.restore_focus(window);
         cx.notify();
@@ -918,6 +944,10 @@ impl ActionsController {
             return;
         };
         if self.phase != Phase::Idle {
+            return;
+        }
+        if self.state.read(cx).graph_stale() {
+            self.set_dialog_error(crate::app_state::STALE_WRITE_GUIDANCE, cx);
             return;
         }
         if !self.prepared_is_current(&dialog.prepared, cx) {
@@ -1426,6 +1456,10 @@ impl ActionsController {
             .border_color(rgb(0x3b414a))
             .rounded_md()
             .occlude();
+        let stale = self.state.read(cx).graph_stale();
+        if stale {
+            list = list.child(dialog_note(crate::app_state::STALE_WRITE_GUIDANCE));
+        }
         for (index, item) in menu.items.clone().into_iter().enumerate() {
             let disabled = item.disabled_reason.clone();
             let target = menu.target.clone();
@@ -1439,7 +1473,9 @@ impl ActionsController {
                 .flex()
                 .flex_col()
                 .gap_1();
-            if let Some(reason) = &disabled {
+            if stale {
+                entry = entry.opacity(0.55).child(SharedString::from(label));
+            } else if let Some(reason) = &disabled {
                 entry = entry.opacity(0.55).child(SharedString::from(label)).child(
                     div()
                         .text_xs()
@@ -1830,12 +1866,13 @@ impl ActionsController {
             ),
         };
 
-        if let Some(error) = &dialog.error {
+        let stale = self.state.read(cx).graph_stale();
+        if let Some(error) = stale.then_some(crate::app_state::STALE_WRITE_GUIDANCE).or(dialog.error.as_deref()) {
             panel = panel.child(
                 div()
                     .text_xs()
                     .text_color(rgb(0xe07b7b))
-                    .child(SharedString::from(error.clone())),
+                    .child(SharedString::from(error.to_string())),
             );
         }
         panel = panel.child(
@@ -1854,9 +1891,10 @@ impl ActionsController {
                     button(copy::submit_label(kind))
                         .debug_selector(|| "treering-action-submit".to_string())
                         .bg(rgb(0x3d6fd8))
-                        .on_click(
+                        .when(stale, |button| button.opacity(0.55))
+                        .when(!stale, |button| button.on_click(
                             cx.listener(|this, _: &gpui::ClickEvent, _, cx| this.submit_dialog(cx)),
-                        ),
+                        )),
                 ),
         );
         backdrop(panel).into_any_element()
@@ -1903,6 +1941,10 @@ impl ActionsController {
                     .child(SharedString::from(message)),
             );
         }
+        let stale = self.state.read(cx).graph_stale();
+        if stale {
+            panel = panel.child(dialog_note(crate::app_state::STALE_WRITE_GUIDANCE));
+        }
         panel =
             panel
                 .child(
@@ -1916,15 +1958,19 @@ impl ActionsController {
                         .flex()
                         .justify_end()
                         .gap_2()
-                        .child(button(copy::KEEP_BRANCH).on_click(
+                        .child(button(copy::KEEP_BRANCH)
+                            .debug_selector(|| "treering-action-keep-branch".to_string())
+                            .on_click(
                             cx.listener(|this, _: &gpui::ClickEvent, window, cx| this.cancel(Some(window), cx)),
                         ))
                         .child(
                             button(copy::CONFIRM_FORCE_DELETE)
+                                .debug_selector(|| "treering-action-force-delete".to_string())
                                 .bg(rgb(0xb04444))
-                                .on_click(cx.listener(|this, _: &gpui::ClickEvent, _, cx| {
+                                .when(stale, |button| button.opacity(0.55))
+                                .when(!stale, |button| button.on_click(cx.listener(|this, _: &gpui::ClickEvent, _, cx| {
                                     this.confirm_force(cx)
-                                })),
+                                }))),
                         ),
                 );
         backdrop(panel).into_any_element()
