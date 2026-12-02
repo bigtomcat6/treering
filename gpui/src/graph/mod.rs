@@ -710,6 +710,52 @@ mod tests {
         }
     }
 
+    #[gpui::test]
+    fn wide_scrolled_frame_spends_edge_budget_only_on_visible_strokes(cx: &mut TestAppContext) {
+        use crate::data::GraphSegment;
+        use treering_graph::SegmentPart::{Outgoing, Through};
+
+        let ids: Vec<_> = (0..40).map(|i| i.to_string()).collect();
+        let rows: Vec<_> = ids.iter().map(|id| (id.as_str(), "commit")).collect();
+        let mut graph = fixture_graph("wide", &rows);
+        graph.layout.lanes = 64 + EDGE_CAP;
+        for row in &mut graph.layout.rows {
+            row.segments.clear();
+        }
+        let segment = |part, start_column, end_column| GraphSegment {
+            part,
+            start_column,
+            end_column,
+            color_index: 0,
+        };
+        graph.layout.rows[7].segments = vec![segment(Through, 0, 0)]; // Entirely above.
+        let corner = &mut graph.layout.rows[8].segments;
+        // These diagonals cross the right gutter edge while still above the
+        // viewport. Their bounding boxes overlap its top-right corner.
+        corner.extend((64..64 + EDGE_CAP).map(|lane| segment(Outgoing, 0, lane)));
+        corner.push(segment(Outgoing, 0, MAX_VISIBLE_LANES)); // Visible crossing.
+        corner.push(segment(Outgoing, 0, 32)); // Only the stroke width reaches the viewport.
+        graph.layout.rows[9].segments = vec![
+            segment(Through, MAX_VISIBLE_LANES, MAX_VISIBLE_LANES), // Entirely right.
+            segment(Through, 0, 0),                                // Fully visible.
+        ];
+
+        let state = cx.new(|cx| AppState::new("wide".into(), Jobs::default(), cx));
+        state.update(cx, |state, cx| {
+            state.publish_graph(state.graph_revision(), Arc::new(graph), cx);
+        });
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            GraphView::for_state(state.clone(), LIST_HEIGHT, window, cx)
+        });
+        let offset = 8.0 * ROW_HEIGHT + 18.0;
+        view.update(cx, |view, cx| view.scroll_by(offset, cx));
+        cx.run_until_parked();
+        let report = view.read_with(cx, |view, _| view.last_render().clone());
+        assert_eq!(report.offset, offset);
+        assert!(report.first <= 7 && report.last > 9);
+        assert_eq!(report.edge_paths, 3);
+    }
+
     struct Pending {
         path: String,
         cancel: CancelToken,

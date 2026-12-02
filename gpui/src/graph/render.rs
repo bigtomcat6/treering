@@ -16,11 +16,48 @@ use crate::app_state::GraphDisplay;
 use crate::data::{GraphSegment, RefKind, RepoGraph};
 use crate::view::WINDOW_TITLE;
 
+const EDGE_WIDTH: f32 = 2.0;
+
 /// Straight GPUI line for one coalesced segment, in list-local pixels.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct ProjectedSegment {
     pub start: (f32, f32),
     pub end: (f32, f32),
+}
+
+impl ProjectedSegment {
+    fn intersects_viewport(self, width: f32, height: f32) -> bool {
+        let ((x0, y0), (x1, y1)) = (self.start, self.end);
+        let radius = EDGE_WIDTH / 2.0;
+        if width <= 0.0 || height <= 0.0 {
+            return false;
+        }
+        if x0 == x1 {
+            return x0 + radius > 0.0
+                && x0 - radius < width
+                && y1 > 0.0
+                && y0 < height
+                && y1 > y0;
+        }
+
+        // A butt-capped stroke is a rectangle. Test both viewport axes and
+        // both stroke axes; viewport axes alone accept corner misses.
+        let (x0, y0) = (f64::from(x0), f64::from(y0));
+        let (x1, y1) = (f64::from(x1), f64::from(y1));
+        let (dx, dy) = (x1 - x0, y1 - y0);
+        let length = dx.hypot(dy);
+        let (ux, uy) = (dx / length, dy / length);
+        let (half_w, half_h) = (f64::from(width) / 2.0, f64::from(height) / 2.0);
+        let (cx, cy) = (x0 + dx / 2.0 - half_w, y0 + dy / 2.0 - half_h);
+        let radius = f64::from(radius);
+        let overlaps = |ax: f64, ay: f64, stroke_extent: f64| {
+            (ax * cx + ay * cy).abs() < ax.abs() * half_w + ay.abs() * half_h + stroke_extent
+        };
+        overlaps(1.0, 0.0, dx.abs() / 2.0 + uy.abs() * radius)
+            && overlaps(0.0, 1.0, dy.abs() / 2.0 + ux.abs() * radius)
+            && overlaps(ux, uy, length / 2.0)
+            && overlaps(-uy, ux, radius)
+    }
 }
 
 /// Incoming is top-to-centre, Through is top-to-bottom and Outgoing is
@@ -148,7 +185,10 @@ pub(super) fn render_ready(
                 if paths.len() >= EDGE_CAP {
                     break 'rows;
                 }
-                paths.push((project_segment(segment, row, offset), lane_colour(segment.color_index)));
+                let projected = project_segment(segment, row, offset);
+                if projected.intersects_viewport(gutter, list_height) {
+                    paths.push((projected, lane_colour(segment.color_index)));
+                }
             }
         }
     }
@@ -316,7 +356,7 @@ pub(super) fn render_ready(
             let mask = ContentMask { bounds };
             window.with_content_mask(Some(mask), |window| {
                 for (segment, colour) in &paths {
-                    let mut path = PathBuilder::stroke(px(2.0));
+                    let mut path = PathBuilder::stroke(px(EDGE_WIDTH));
                     path.move_to(point(
                         bounds.origin.x + px(segment.start.0),
                         bounds.origin.y + px(segment.start.1),

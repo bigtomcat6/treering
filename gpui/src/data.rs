@@ -16,6 +16,7 @@ use treering_core::types::{GraphOptions, Preferences};
 use treering_graph::{Commit, Layout, SegmentPart};
 
 pub const DEFAULT_COMMIT_LIMIT: usize = 100_000;
+const MAX_LAYOUT_SEGMENTS: usize = 1_000_000;
 
 /// One read-only graph request.
 ///
@@ -106,10 +107,20 @@ impl GraphLayout {
         commits: impl IntoIterator<Item = (String, Vec<String>)>,
         first_parent_only: bool,
     ) -> Result<Self, String> {
+        Self::from_commits_cancellable(commits, first_parent_only, &CancelToken::new())
+    }
+
+    fn from_commits_cancellable(
+        commits: impl IntoIterator<Item = (String, Vec<String>)>,
+        first_parent_only: bool,
+        cancel: &CancelToken,
+    ) -> Result<Self, String> {
         let commits: Vec<Commit<String>> = commits
             .into_iter()
             .map(|(id, parents)| Commit { id, parents })
             .collect();
+        check_segment_budget(&commits, first_parent_only, cancel)?;
+        check_load_cancelled(cancel)?;
         let (mut layout, synthetic) = Layout::new(first_parent_only, None);
         debug_assert!(synthetic.is_none(), "the commit-only view has no synthetic row");
         let rows = layout
@@ -157,6 +168,59 @@ impl GraphLayout {
             lanes,
         })
     }
+}
+
+fn check_load_cancelled(cancel: &CancelToken) -> Result<(), String> {
+    if cancel.is_cancelled() {
+        return Err("Repository load cancelled".into());
+    }
+    Ok(())
+}
+
+fn check_segment_budget(
+    commits: &[Commit<String>],
+    first_parent_only: bool,
+    cancel: &CancelToken,
+) -> Result<(), String> {
+    // Invalid snapshots still go through Layout::append, whose validation
+    // reports the first LayoutError before emitting any geometry.
+    let mut positions = HashMap::with_capacity(commits.len());
+    for (index, commit) in commits.iter().enumerate() {
+        check_load_cancelled(cancel)?;
+        if positions.insert(commit.id.as_str(), index).is_some() {
+            return Ok(());
+        }
+    }
+
+    // Keep checking for invalid edges even after running out of budget.
+    let mut remaining = Some(MAX_LAYOUT_SEGMENTS);
+    for (child, commit) in commits.iter().enumerate() {
+        check_load_cancelled(cancel)?;
+        let parents = if first_parent_only {
+            &commit.parents[..commit.parents.len().min(1)]
+        } else {
+            &commit.parents
+        };
+        let mut seen_parents = HashSet::new();
+        for parent in parents {
+            check_load_cancelled(cancel)?;
+            if parents.len() > 1 && !seen_parents.insert(parent.as_str()) {
+                return Ok(());
+            }
+            let cost = match positions.get(parent.as_str()).copied() {
+                // Outgoing, through rows, and the parent's incoming leg.
+                Some(parent) if parent > child => parent - child + 1,
+                Some(_) => return Ok(()),
+                None => commits.len() - child,
+            };
+            remaining = remaining.and_then(|budget| budget.checked_sub(cost));
+        }
+    }
+
+    if remaining.is_none() {
+        return Err("Graph layout exceeds the 1,000,000-segment limit for this view.".into());
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug)]
@@ -255,9 +319,7 @@ fn read_repo_query(
     )
     .map_err(|e| e.message)?;
 
-    if cancel.is_cancelled() {
-        return Err("Repository load cancelled".into());
-    }
+    check_load_cancelled(&cancel)?;
 
     let mut refs_by_commit: HashMap<String, Vec<RefLabel>> = HashMap::new();
     let head_oid = refs.snapshot.head.oid.clone();
@@ -289,16 +351,15 @@ fn read_repo_query(
             });
     }
 
-    let layout = GraphLayout::from_commits(
+    let layout = GraphLayout::from_commits_cancellable(
         page.commits
             .iter()
             .map(|c| (c.hash.clone(), c.parent_hashes.clone())),
         options.first_parent,
+        &cancel,
     )?;
 
-    if cancel.is_cancelled() {
-        return Err("Repository load cancelled".into());
-    }
+    check_load_cancelled(&cancel)?;
 
     let commits = page
         .commits
@@ -428,6 +489,87 @@ mod tests {
             .iter()
             .flat_map(|row| &row.segments)
             .any(|segment| segment.end_column == 1 && segment.start_column == 0));
+    }
+
+    #[test]
+    fn segment_budget_rejects_ten_thousand_parents_on_first_row() {
+        let parents = (0..10_000).map(|i| i.to_string()).collect();
+        let commits = std::iter::once(("merge".into(), parents))
+            .chain((0..10_000).map(|i| (i.to_string(), Vec::new())));
+        assert_eq!(
+            GraphLayout::from_commits(commits, false).err().as_deref(),
+            Some("Graph layout exceeds the 1,000,000-segment limit for this view.")
+        );
+    }
+
+    fn segment_budget_fixture(tail_parents: Vec<String>) -> Vec<(String, Vec<String>)> {
+        let parents = std::iter::once("tail".into())
+            .chain((0..999).map(|i| format!("absent-{i}")))
+            .collect();
+        std::iter::once(("merge".into(), parents))
+            .chain((0..998).map(|i| (i.to_string(), Vec::new())))
+            .chain(std::iter::once(("tail".into(), tail_parents)))
+            .collect()
+    }
+
+    #[test]
+    fn segment_budget_counts_missing_parent_tails_and_includes_the_limit() {
+        // Each first-row edge spans exactly 1,000 rows, including the visible
+        // parent's incoming leg. One absent parent at the tail adds one more.
+        let at_limit = GraphLayout::from_commits(segment_budget_fixture(Vec::new()), false).unwrap();
+        assert_eq!(at_limit.rows.len(), 1_000);
+        assert_eq!(
+            at_limit
+                .rows
+                .iter()
+                .map(|row| row.segments.len())
+                .sum::<usize>(),
+            1_000_000
+        );
+
+        let over_limit = segment_budget_fixture(vec!["another-absent-parent".into()]);
+        assert_eq!(
+            GraphLayout::from_commits(over_limit, false).err().as_deref(),
+            Some("Graph layout exceeds the 1,000,000-segment limit for this view.")
+        );
+    }
+
+    #[test]
+    fn segment_budget_only_counts_retained_parents() {
+        let commits = segment_budget_fixture(vec!["another-absent-parent".into()]);
+        let layout = GraphLayout::from_commits(commits, true).unwrap();
+        assert_eq!(layout.rows.len(), 1_000);
+        assert_eq!(
+            layout
+                .rows
+                .iter()
+                .map(|row| row.segments.len())
+                .sum::<usize>(),
+            1_001
+        );
+    }
+
+    #[test]
+    fn segment_budget_does_not_mask_layout_validation() {
+        let commits = segment_budget_fixture(vec!["another-absent-parent".into(), "tail".into()]);
+        let error = GraphLayout::from_commits(commits, false).unwrap_err();
+        assert!(
+            error.starts_with("invalid graph history: SelfParent"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn segment_budget_honours_load_cancellation() {
+        let cancel = CancelToken::new();
+        cancel.cancel();
+        let commits = segment_budget_fixture(Vec::new());
+        assert_eq!(
+            GraphLayout::from_commits_cancellable(commits, false, &cancel)
+                .err()
+                .as_deref(),
+            Some("Repository load cancelled")
+        );
     }
 
     #[test]
