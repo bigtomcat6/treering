@@ -1,21 +1,31 @@
 //! Shared per-window UI state for the independent GPUI mounts.
 //!
-//! [`AppState`] is the only cross-feature contract: the graph owns painting and
-//! loading presentation, while every panel may read the requested repository,
-//! the published graph snapshot and the selected commit, and may mutate them
-//! through the commands below. A panel keeps its own feature-specific state in
-//! its own entity; only `(repo_epoch, selection_epoch)` and the graph revision
-//! cross the boundary.
+//! [`AppState`] is the only cross-feature contract. It owns the window's
+//! session identity (`repo_id`/`query_id`), selection target, graph request and
+//! confirmed preferences. Panels read through getters and mutate only through
+//! the commands below; every published core page is generation-checked before
+//! it becomes visible.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
-use gpui::{Context, EventEmitter, Point, Pixels};
+use gpui::{Context, EventEmitter, Point, Pixels, Task};
+use treering_core::git::NativeRef;
+use treering_core::notice::Notice;
+use treering_core::types::{
+    GraphOptions, GraphResult, GraphSelection, LoadGraphRequest, Preferences,
+    PreferencesPatch,
+};
 
-use crate::data::{GraphQuery, RepoGraph, format_date_only};
-use crate::jobs::Jobs;
+use crate::data::{
+    GraphQuery, LoadedGraph, RepoGraph, append_graph_page, format_date_only,
+    repo_graph_from_result,
+};
+use crate::jobs::{JobSlot, Jobs};
+pub use crate::session::{CoreSession, RepoSession, StorageMode};
 
-/// Lightweight commit-row display configuration. The formatter is a plain
+/// One lightweight commit-row display configuration. The formatter is a plain
 /// function, so switching it never touches core or starts a graph read.
 #[derive(Clone, Copy, Debug)]
 pub struct GraphDisplay {
@@ -34,16 +44,129 @@ impl Default for GraphDisplay {
     }
 }
 
-/// A commit/ref context-menu request, emitted by [`AppState`] rather than by a
-/// panel. It carries the identities needed to reject a stale target before a
-/// future menu or action uses it.
+/// One addressable row identity. Stash and uncommitted rows are defined here so
+/// later waves share the same selection type, but T5 only renders commit rows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RowTarget {
+    Commit { oid: String },
+    Stash { stash_id: String },
+    Uncommitted,
+}
+
+impl RowTarget {
+    pub fn commit_oid(&self) -> Option<&str> {
+        match self {
+            Self::Commit { oid } => Some(oid),
+            Self::Stash { .. } | Self::Uncommitted => None,
+        }
+    }
+}
+
+/// A commit/ref context-menu request emitted by [`AppState`]. It carries the
+/// exact row identity and optionally the exact raw ref bytes.
 #[derive(Clone, Debug)]
 pub struct ContextTarget {
     pub repo_epoch: u64,
     pub graph_revision: u64,
-    pub commit_oid: String,
+    pub target: RowTarget,
     pub raw_ref: Option<Vec<u8>>,
     pub position: Point<Pixels>,
+}
+
+impl ContextTarget {
+    pub fn commit_oid(&self) -> Option<&str> {
+        self.target.commit_oid()
+    }
+}
+
+/// One graph request selection. `ref_ids` are retained query identities; `names`
+/// and `globs` are resolved by core against the same immutable ref snapshot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GraphSelectionRequest {
+    All,
+    Head,
+    Branches {
+        ref_ids: Vec<String>,
+        names: Vec<String>,
+        globs: Vec<String>,
+    },
+}
+
+impl GraphSelectionRequest {
+    pub fn to_core(&self) -> GraphSelection {
+        match self {
+            Self::All => GraphSelection::All,
+            Self::Head => GraphSelection::Head,
+            Self::Branches {
+                ref_ids,
+                names,
+                globs,
+            } => GraphSelection::Branches {
+                ref_ids: ref_ids.clone(),
+                names: names.clone(),
+                globs: globs.clone(),
+            },
+        }
+    }
+}
+
+/// The v2 graph request shared by the find toolbar and the graph view.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GraphRequest {
+    pub selection: GraphSelectionRequest,
+    pub options: GraphOptions,
+}
+
+impl Default for GraphRequest {
+    fn default() -> Self {
+        Self {
+            selection: GraphSelectionRequest::All,
+            options: treering_core::settings::graph_options(&Preferences::default(), None, None),
+        }
+    }
+}
+
+pub use crate::session::ActionIntent;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PanelKind {
+    Preferences,
+    RepositorySettings,
+    About,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StatusTone {
+    Info,
+    Success,
+    Error,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StatusMessage {
+    pub text: String,
+    pub tone: StatusTone,
+    pub epoch: u64,
+}
+
+/// Typed window events. `ContextTarget` stays a separate event so existing
+/// panels keep their narrow subscription.
+#[derive(Clone, Debug)]
+pub enum AppEvent {
+    PreferencesChanged {
+        epoch: u64,
+        reload_graph: bool,
+    },
+    RepoChanged {
+        generation: u64,
+    },
+    PromptPending {
+        generation: u64,
+    },
+    ActionRequested(ActionIntent),
+    OpenPanel(PanelKind),
+    ActionRunningChanged(bool),
+    StatusChanged,
 }
 
 /// One window's shared state. The graph entity and every mounted panel observe
@@ -56,21 +179,40 @@ pub struct AppState {
     auto_load_projects: bool,
     repo_epoch: u64,
     selected_oid: Option<String>,
+    selected_target: Option<RowTarget>,
     selection_epoch: u64,
     graph: Option<Arc<RepoGraph>>,
+    core_graph: Option<Arc<GraphResult>>,
+    native_refs: Vec<NativeRef>,
     graph_revision: u64,
     graph_query: GraphQuery,
+    graph_request: GraphRequest,
     display: GraphDisplay,
     display_epoch: u64,
     jobs: Jobs,
+    session: Option<Arc<CoreSession>>,
+    repo_session: Option<RepoSession>,
+    preferences: Preferences,
+    preferences_epoch: u64,
+    compare: Option<(RowTarget, RowTarget)>,
+    more_available: bool,
+    limit_reached: bool,
+    loading_more: bool,
+    graph_stale: bool,
+    status: Option<StatusMessage>,
+    status_epoch: u64,
+    action_running: bool,
+    more_slot: JobSlot,
+    _notice_task: Option<Task<()>>,
 }
 
 impl EventEmitter<ContextTarget> for AppState {}
+impl EventEmitter<AppEvent> for AppState {}
 
 impl AppState {
     /// Open a window around a repository that is already known.
-    pub fn new(path: PathBuf, jobs: Jobs, _cx: &mut Context<Self>) -> Self {
-        Self::with_startup(path, true, None, true, jobs)
+    pub fn new(path: PathBuf, jobs: Jobs, cx: &mut Context<Self>) -> Self {
+        Self::with_startup(path, true, None, true, None, jobs, cx)
     }
 
     /// Window construction with an explicit project-autoload policy. Production
@@ -80,25 +222,79 @@ impl AppState {
         path: PathBuf,
         auto_load_projects: bool,
         jobs: Jobs,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) -> Self {
-        Self::with_startup(path, true, None, auto_load_projects, jobs)
+        Self::with_startup(path, true, None, auto_load_projects, None, jobs, cx)
     }
 
     /// Open a window before a repository is selected. `startup` is an optional
     /// command-line project folder for the sidebar to register; the graph stays
     /// in its empty-selection state until a repository is opened.
-    pub fn new_launch(startup: Option<PathBuf>, jobs: Jobs, _cx: &mut Context<Self>) -> Self {
-        Self::with_startup(PathBuf::new(), false, startup, true, jobs)
+    pub fn new_launch(startup: Option<PathBuf>, jobs: Jobs, cx: &mut Context<Self>) -> Self {
+        Self::with_startup(PathBuf::new(), false, startup, true, None, jobs, cx)
     }
 
+    /// Production launch carries the one application session.
+    pub fn new_launch_with_session(
+        startup: Option<PathBuf>,
+        session: Arc<CoreSession>,
+        jobs: Jobs,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::with_startup(PathBuf::new(), false, startup, true, Some(session), jobs, cx)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn with_startup(
         path: PathBuf,
         has_repo: bool,
         startup_path: Option<PathBuf>,
         auto_load_projects: bool,
+        session: Option<Arc<CoreSession>>,
         jobs: Jobs,
+        cx: &mut Context<Self>,
     ) -> Self {
+        let preferences = session
+            .as_ref()
+            .map(|session| session.preferences())
+            .unwrap_or_default();
+        let mut graph_request = GraphRequest {
+            selection: GraphSelectionRequest::All,
+            options: preferences.graph_options(),
+        };
+        if session.is_some() {
+            force_session_graph_limits(&mut graph_request.options);
+        }
+        let graph_query = GraphQuery {
+            options: graph_request.options.clone(),
+            branches: None,
+        };
+        let display = GraphDisplay {
+            show_author: preferences.rows.show_author,
+            show_date: preferences.rows.show_date,
+            format_date: format_date_only,
+        };
+        let notice_task = session.as_ref().and_then(|session| {
+            let receiver = session.take_notice_receiver()?;
+            let jobs = jobs.clone();
+            Some(cx.spawn(async move |this, cx| {
+                loop {
+                    if jobs.is_shutdown() {
+                        return;
+                    }
+                    match receiver.try_recv() {
+                        Ok(notice) => {
+                            let _ = this.update(cx, |state, cx| state.on_core_notice(notice, cx));
+                        }
+                        Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => return,
+                    }
+                    cx.background_executor()
+                        .timer(Duration::from_millis(20))
+                        .await;
+                }
+            }))
+        });
         Self {
             path,
             has_repo,
@@ -107,13 +303,31 @@ impl AppState {
             auto_load_projects,
             repo_epoch: 1,
             selected_oid: None,
+            selected_target: None,
             selection_epoch: 0,
             graph: None,
+            core_graph: None,
+            native_refs: Vec::new(),
             graph_revision: 1,
-            graph_query: GraphQuery::default(),
-            display: GraphDisplay::default(),
+            graph_query,
+            graph_request,
+            display,
             display_epoch: 0,
             jobs,
+            session,
+            repo_session: None,
+            preferences,
+            preferences_epoch: 0,
+            compare: None,
+            more_available: false,
+            limit_reached: false,
+            loading_more: false,
+            graph_stale: false,
+            status: None,
+            status_epoch: 0,
+            action_running: false,
+            more_slot: JobSlot::default(),
+            _notice_task: notice_task,
         }
     }
 
@@ -125,8 +339,9 @@ impl AppState {
         self.has_repo
     }
 
-    /// Production windows load the saved project list as soon as they mount.
-    /// Narrow feature and graph tests construct the state without that owner.
+    /// Whether production windows load the saved project list as soon as they
+    /// mount. Narrow feature and graph tests construct the state without that
+    /// owner.
     pub fn should_auto_load_projects(&self) -> bool {
         self.auto_load_projects
     }
@@ -151,8 +366,31 @@ impl AppState {
         self.jobs.clone()
     }
 
+    /// The one application session. Feature tests without an installed session
+    /// return `None` and keep the historical fixture path loaders.
+    pub fn session(&self) -> Option<Arc<CoreSession>> {
+        self.session.clone()
+    }
+
+    pub fn storage_mode(&self) -> StorageMode {
+        self.session
+            .as_ref()
+            .map(|session| session.storage_mode())
+            .unwrap_or(StorageMode::Writable)
+    }
+
+    pub fn storage_error(&self) -> Option<&str> {
+        self.session
+            .as_ref()
+            .and_then(|session| session.storage_error())
+    }
+
     pub fn repo_epoch(&self) -> u64 {
         self.repo_epoch
+    }
+
+    pub fn repo_session(&self) -> Option<&RepoSession> {
+        self.repo_session.as_ref()
     }
 
     pub fn graph_revision(&self) -> u64 {
@@ -163,8 +401,16 @@ impl AppState {
         &self.graph_query
     }
 
+    pub fn graph_request(&self) -> &GraphRequest {
+        &self.graph_request
+    }
+
     pub fn selected_oid(&self) -> Option<&str> {
         self.selected_oid.as_deref()
+    }
+
+    pub fn selection(&self) -> Option<&RowTarget> {
+        self.selected_target.as_ref()
     }
 
     pub fn selection_epoch(&self) -> u64 {
@@ -175,6 +421,17 @@ impl AppState {
         self.graph.clone()
     }
 
+    /// The immutable captured core page that produced the displayed graph. It
+    /// carries the query identity and the exact ref ids actions use.
+    pub fn core_graph(&self) -> Option<Arc<GraphResult>> {
+        self.core_graph.clone()
+    }
+
+    /// Exact native ref identities captured with the displayed graph.
+    pub fn native_refs(&self) -> &[NativeRef] {
+        &self.native_refs
+    }
+
     pub fn display(&self) -> GraphDisplay {
         self.display
     }
@@ -183,8 +440,77 @@ impl AppState {
         self.display_epoch
     }
 
-    /// Switch repositories. This clears the graph and selection (reporting the
-    /// new empty identity); an unchanged path is a no-op.
+    pub fn preferences(&self) -> Preferences {
+        self.preferences.clone()
+    }
+
+    pub fn preferences_epoch(&self) -> u64 {
+        self.preferences_epoch
+    }
+
+    pub fn compare(&self) -> Option<&(RowTarget, RowTarget)> {
+        self.compare.as_ref()
+    }
+
+    pub fn more_available(&self) -> bool {
+        self.more_available
+    }
+
+    pub fn limit_reached(&self) -> bool {
+        self.limit_reached
+    }
+
+    pub fn loading_more(&self) -> bool {
+        self.loading_more
+    }
+
+    pub fn action_running(&self) -> bool {
+        self.action_running
+    }
+
+    pub fn graph_stale(&self) -> bool {
+        self.graph_stale
+    }
+
+    pub fn status(&self) -> Option<&StatusMessage> {
+        self.status.as_ref()
+    }
+
+    /// Switch to a repository opened through the project registry.
+    pub fn open_session_repo(
+        &mut self,
+        path: PathBuf,
+        repo_id: String,
+        query_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.path = path;
+        self.has_repo = true;
+        self.startup_error = None;
+        self.repo_epoch = self.repo_epoch.wrapping_add(1);
+        self.repo_session = Some(RepoSession {
+            repo_id,
+            query_id,
+            generation: self.repo_epoch,
+        });
+        self.graph_revision = self.graph_revision.wrapping_add(1);
+        self.graph_query.branches = None;
+        self.graph_request.selection = GraphSelectionRequest::All;
+        self.graph = None;
+        self.core_graph = None;
+        self.native_refs.clear();
+        self.more_available = false;
+        self.limit_reached = false;
+        self.loading_more = false;
+        self.graph_stale = false;
+        self.compare = None;
+        self.more_slot.invalidate();
+        self.set_selected_target(None);
+        cx.notify();
+    }
+
+    /// Switch repositories without a core session. Used by headless fixtures and
+    /// the T1 path-only fallback.
     pub fn open_repo(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         if self.has_repo && path == self.path {
             return;
@@ -192,38 +518,94 @@ impl AppState {
         self.path = path;
         self.has_repo = true;
         self.startup_error = None;
+        self.repo_session = None;
         self.repo_epoch = self.repo_epoch.wrapping_add(1);
         self.graph_revision = self.graph_revision.wrapping_add(1);
+        self.graph_query.branches = None;
+        self.graph_request.selection = GraphSelectionRequest::All;
         self.graph = None;
-        self.set_selected(None);
+        self.core_graph = None;
+        self.native_refs.clear();
+        self.more_available = false;
+        self.limit_reached = false;
+        self.loading_more = false;
+        self.graph_stale = false;
+        self.compare = None;
+        self.more_slot.invalidate();
+        self.set_selected_target(None);
         cx.notify();
     }
 
     /// Reload the current request. The previous snapshot is invalidated, but the
-    /// selected OID is retained until publication resolves it in the new graph.
+    /// selected target is retained until publication resolves it.
     pub fn refresh_graph(&mut self, cx: &mut Context<Self>) {
         if !self.has_repo {
             return;
         }
         self.graph_revision = self.graph_revision.wrapping_add(1);
         self.graph = None;
+        self.core_graph = None;
+        self.loading_more = false;
+        self.more_slot.invalidate();
         cx.notify();
     }
 
-    /// Replace the request and reload. Like a refresh, the previous OID is kept
-    /// until publication.
+    /// Refresh now. The refresh policy is a placeholder in this wave; callers
+    /// that already know the graph is stale use this explicit command.
+    pub fn refresh_now(&mut self, cx: &mut Context<Self>) {
+        self.graph_stale = false;
+        self.refresh_graph(cx);
+    }
+
+    /// Replace the request and reload. Like a refresh, the previous target is
+    /// kept until publication.
     pub fn set_graph_query(&mut self, query: GraphQuery, cx: &mut Context<Self>) {
         if !self.has_repo || query == self.graph_query {
             return;
         }
-        self.graph_query = query;
+        let mut options = query.options.clone();
+        if self.session.is_some() {
+            force_session_graph_limits(&mut options);
+        }
+        self.graph_query = GraphQuery {
+            options: options.clone(),
+            branches: query.branches.clone(),
+        };
+        self.graph_request = GraphRequest {
+            selection: selection_from_query(&query),
+            options,
+        };
+        self.invalidate_request(cx);
+    }
+
+    /// Replace the v2 request and reload.
+    pub fn set_graph_request(&mut self, request: GraphRequest, cx: &mut Context<Self>) {
+        if !self.has_repo || request == self.graph_request {
+            return;
+        }
+        let mut request = request;
+        if self.session.is_some() {
+            force_session_graph_limits(&mut request.options);
+        }
+        self.graph_query = GraphQuery {
+            options: request.options.clone(),
+            branches: None,
+        };
+        self.graph_request = request;
+        self.invalidate_request(cx);
+    }
+
+    fn invalidate_request(&mut self, cx: &mut Context<Self>) {
         self.graph_revision = self.graph_revision.wrapping_add(1);
         self.graph = None;
+        self.core_graph = None;
+        self.loading_more = false;
+        self.more_slot.invalidate();
         cx.notify();
     }
 
     /// Select a row from a rendered snapshot. Stale revisions and out-of-range
-    /// rows are rejected. An unchanged OID does not notify.
+    /// rows are rejected.
     pub fn select_row(&mut self, graph_revision: u64, row: usize, cx: &mut Context<Self>) -> bool {
         if graph_revision != self.graph_revision {
             return false;
@@ -234,19 +616,43 @@ impl AppState {
         let Some(commit) = graph.commits.get(row) else {
             return false;
         };
-        let oid = commit.hash.clone();
-        if self.selected_oid.as_deref() == Some(oid.as_str()) {
-            return true;
+        let target = RowTarget::Commit {
+            oid: commit.hash.clone(),
+        };
+        self.set_selected_target(Some(target));
+        cx.notify();
+        true
+    }
+
+    /// Select one v2 target from a rendered snapshot. Only commit rows are
+    /// renderable in this wave; stash and uncommitted targets stay reserved.
+    pub fn select_target(
+        &mut self,
+        graph_revision: u64,
+        target: RowTarget,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if graph_revision != self.graph_revision {
+            return false;
         }
-        self.selected_oid = Some(oid);
-        self.selection_epoch = self.selection_epoch.wrapping_add(1);
+        let Some(graph) = &self.graph else {
+            return false;
+        };
+        match &target {
+            RowTarget::Commit { oid } if !graph.commits.iter().any(|commit| &commit.hash == oid) => {
+                return false;
+            }
+            RowTarget::Stash { .. } | RowTarget::Uncommitted => return false,
+            RowTarget::Commit { .. } => {}
+        }
+        self.set_selected_target(Some(target));
         cx.notify();
         true
     }
 
     /// Publish a graph produced for `graph_revision`, resolving the selection
-    /// atomically: keep the previous OID when it still exists, otherwise select
-    /// the first row (or nothing for an empty graph).
+    /// atomically: keep the previous target when it still exists, otherwise
+    /// select the first row (or nothing for an empty graph).
     pub fn publish_graph(
         &mut self,
         graph_revision: u64,
@@ -256,23 +662,326 @@ impl AppState {
         if graph_revision != self.graph_revision {
             return false;
         }
-        let resolved = self
-            .selected_oid
-            .as_ref()
-            .filter(|oid| graph.commits.iter().any(|commit| &commit.hash == *oid))
-            .cloned()
-            .or_else(|| graph.commits.first().map(|commit| commit.hash.clone()));
-        self.set_selected(resolved);
+        self.resolve_selection(&graph);
+        self.more_available = graph.more_commits_available;
         self.graph = Some(graph);
+        self.graph_stale = false;
         cx.notify();
         true
     }
 
-    /// Update row display options without a core reload. The formatter is a
-    /// plain function pointer, so equality is intentionally not compared.
+    /// Publish one session-backed page together with its captured core result
+    /// and exact native refs. Publication is atomic and revision-gated.
+    pub fn publish_session_graph(
+        &mut self,
+        graph_revision: u64,
+        loaded: LoadedGraph,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if graph_revision != self.graph_revision {
+            return false;
+        }
+        if let Some(repo) = self.repo_session.as_mut() {
+            repo.query_id = Some(loaded.result.query_id.clone());
+        }
+        self.more_available = loaded.result.more_commits_available;
+        self.limit_reached = loaded.result.limit_reached;
+        self.loading_more = false;
+        self.native_refs = loaded.native_refs;
+        self.core_graph = Some(loaded.result);
+        self.publish_graph(graph_revision, Arc::new(loaded.view), cx)
+    }
+
+    /// Load one more page through the session. Returns false when no more page
+    /// can start (no session, no retained query, or already loading).
+    pub fn request_more(&mut self, cx: &mut Context<Self>) -> bool {
+        let (Some(session), Some(repo), Some(query_id), Some(current), true) = (
+            self.session.clone(),
+            self.repo_session.clone(),
+            self.repo_session
+                .as_ref()
+                .and_then(|repo| repo.query_id.clone()),
+            self.graph.clone(),
+            self.more_available && !self.loading_more && self.has_repo,
+        ) else {
+            return false;
+        };
+        let count = self.preferences.paging.more_count.max(1);
+        let revision = self.graph_revision;
+        let generation = repo.generation;
+        let repo_id = repo.repo_id.clone();
+        let first_parent = self.graph_request.options.first_parent;
+        let path = self.path.display().to_string();
+        self.loading_more = true;
+        cx.notify();
+        self.more_slot.start(
+            &self.jobs,
+            cx,
+            move |cancel| {
+                let request = LoadGraphRequest::More {
+                    request_id: "graph-more".into(),
+                    repo_id: repo_id.clone(),
+                    query_id: query_id.clone(),
+                    count,
+                };
+                let result = session.load_graph(request, cancel)?;
+                let refs = session.retained_native_refs(&repo_id, &result.query_id)?;
+                let _ = &current;
+                let _ = &path;
+                let _ = first_parent;
+                Ok::<_, treering_core::types::AppError>((result, refs))
+            },
+            move |state, result, cx| state.apply_more(revision, generation, result, cx),
+        );
+        true
+    }
+
+    fn apply_more(
+        &mut self,
+        revision: u64,
+        generation: u64,
+        result: Result<Result<(GraphResult, Vec<NativeRef>), treering_core::types::AppError>, crate::jobs::JobError>,
+        cx: &mut Context<Self>,
+    ) {
+        if revision != self.graph_revision
+            || self.repo_session.as_ref().map(|repo| repo.generation) != Some(generation)
+        {
+            return;
+        }
+        self.loading_more = false;
+        let (result, refs) = match result {
+            Ok(Ok(value)) => value,
+            Ok(Err(error)) => {
+                self.post_status(format!("Unable to load more commits: {}", error.message), StatusTone::Error, cx);
+                return;
+            }
+            Err(error) => {
+                self.post_status(format!("Unable to load more commits: {error:?}"), StatusTone::Error, cx);
+                return;
+            }
+        };
+        let Some(current) = self.graph.clone() else {
+            return;
+        };
+        let first_parent = self.graph_request.options.first_parent;
+        match append_graph_page(&current, &result, &refs, first_parent) {
+            Ok(Some(appended)) => {
+                self.more_available = result.more_commits_available;
+                self.limit_reached = result.limit_reached;
+                self.native_refs = refs;
+                self.core_graph = Some(Arc::new(result));
+                self.publish_graph(revision, Arc::new(appended), cx);
+            }
+            Ok(None) => {
+                // The frozen rerun no longer extends the displayed prefix. Rebuild
+                // the whole page atomically and advance the revision so every
+                // target captured against the mismatched rows is rejected.
+                let rebuilt = repo_graph_from_result(&result, &refs, &self.path.display().to_string(), first_parent)
+                    .map_err(|error| self.post_status(format!("Unable to rebuild graph: {error}"), StatusTone::Error, cx));
+                let Ok(rebuilt) = rebuilt else {
+                    return;
+                };
+                self.graph_revision = self.graph_revision.wrapping_add(1);
+                self.more_available = result.more_commits_available;
+                self.limit_reached = result.limit_reached;
+                self.native_refs = refs;
+                self.core_graph = Some(Arc::new(result));
+                let live = self.graph_revision;
+                self.publish_graph(live, Arc::new(rebuilt), cx);
+            }
+            Err(error) => {
+                self.post_status(format!("Unable to append graph page: {error}"), StatusTone::Error, cx);
+            }
+        }
+    }
+
+    fn resolve_selection(&mut self, graph: &RepoGraph) {
+        let resolved = match self.selected_target.as_ref() {
+            Some(RowTarget::Commit { oid }) => graph
+                .commits
+                .iter()
+                .any(|commit| &commit.hash == oid)
+                .then(|| RowTarget::Commit { oid: oid.clone() }),
+            Some(RowTarget::Stash { .. } | RowTarget::Uncommitted) => None,
+            None => None,
+        }
+        .or_else(|| {
+            graph
+                .commits
+                .first()
+                .map(|commit| RowTarget::Commit {
+                    oid: commit.hash.clone(),
+                })
+        });
+        self.set_selected_target(resolved);
+    }
+
+    /// Update row display options without a core reload.
     pub fn set_graph_display(&mut self, display: GraphDisplay, cx: &mut Context<Self>) {
         self.display = display;
         self.display_epoch = self.display_epoch.wrapping_add(1);
+        cx.notify();
+    }
+
+    /// Apply one confirmed preferences patch through the session handle. The
+    /// patch can arrive from the find toolbar or the sidebar depth control.
+    pub fn update_preferences(
+        &mut self,
+        patch: PreferencesPatch,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let before_options = self.preferences.graph_options();
+        let before_display = (
+            self.preferences.rows.show_author,
+            self.preferences.rows.show_date,
+            self.preferences.timeline.date_display,
+        );
+        if let Some(session) = self.session.clone() {
+            match session.update_preferences(patch) {
+                Ok((preferences, warning)) => {
+                    self.preferences = preferences;
+                    if let Some(warning) = warning {
+                        self.post_status(warning, StatusTone::Info, cx);
+                    }
+                }
+                Err(error) => {
+                    self.post_status(error.message().to_string(), StatusTone::Error, cx);
+                    return Err(error.message().to_string());
+                }
+            }
+        } else {
+            self.preferences.apply_patch(&patch);
+        }
+        let reload_graph = self.preferences.graph_options() != before_options;
+        if reload_graph {
+            self.graph_request.options = self.preferences.graph_options();
+            if self.session.is_some() {
+                force_session_graph_limits(&mut self.graph_request.options);
+            }
+            self.graph_query.options = self.graph_request.options.clone();
+            self.preferences_epoch = self.preferences_epoch.wrapping_add(1);
+            self.refresh_graph(cx);
+            cx.emit(AppEvent::PreferencesChanged {
+                epoch: self.preferences_epoch,
+                reload_graph: true,
+            });
+            return Ok(());
+        }
+        let now_display = (
+            self.preferences.rows.show_author,
+            self.preferences.rows.show_date,
+            self.preferences.timeline.date_display,
+        );
+        if now_display != before_display {
+            let mut display = self.display;
+            display.show_author = self.preferences.rows.show_author;
+            display.show_date = self.preferences.rows.show_date;
+            self.set_graph_display(display, cx);
+        }
+        self.preferences_epoch = self.preferences_epoch.wrapping_add(1);
+        cx.emit(AppEvent::PreferencesChanged {
+            epoch: self.preferences_epoch,
+            reload_graph: false,
+        });
+        Ok(())
+    }
+
+    /// Adopt preferences written by another panel through the shared session
+    /// handle (for example the sidebar depth control) and notify observers.
+    pub fn adopt_session_preferences(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        let before_options = self.preferences.graph_options();
+        self.preferences = session.preferences();
+        let reload_graph = self.preferences.graph_options() != before_options;
+        if reload_graph {
+            self.graph_request.options = self.preferences.graph_options();
+            if self.session.is_some() {
+                force_session_graph_limits(&mut self.graph_request.options);
+            }
+            self.graph_query.options = self.graph_request.options.clone();
+            self.refresh_graph(cx);
+        }
+        self.preferences_epoch = self.preferences_epoch.wrapping_add(1);
+        let mut display = self.display;
+        display.show_author = self.preferences.rows.show_author;
+        display.show_date = self.preferences.rows.show_date;
+        self.set_graph_display(display, cx);
+        cx.emit(AppEvent::PreferencesChanged {
+            epoch: self.preferences_epoch,
+            reload_graph,
+        });
+        cx.notify();
+    }
+
+    /// Publish one line to the window status footer.
+    pub fn post_status(
+        &mut self,
+        text: impl Into<String>,
+        tone: StatusTone,
+        cx: &mut Context<Self>,
+    ) {
+        self.status_epoch = self.status_epoch.wrapping_add(1);
+        self.status = Some(StatusMessage {
+            text: text.into(),
+            tone,
+            epoch: self.status_epoch,
+        });
+        cx.emit(AppEvent::StatusChanged);
+        cx.notify();
+    }
+
+    pub fn request_action(&mut self, intent: ActionIntent, cx: &mut Context<Self>) -> bool {
+        if self.storage_mode() == StorageMode::ReadOnly {
+            self.post_status(
+                "Actions are disabled while another instance owns the application data directory.",
+                StatusTone::Info,
+                cx,
+            );
+            return false;
+        }
+        if self.action_running {
+            self.post_status("Another action is already running.", StatusTone::Info, cx);
+            return false;
+        }
+        cx.emit(AppEvent::ActionRequested(intent));
+        true
+    }
+
+    pub fn set_action_running(&mut self, running: bool, cx: &mut Context<Self>) {
+        if self.action_running == running {
+            return;
+        }
+        self.action_running = running;
+        cx.emit(AppEvent::ActionRunningChanged(running));
+        cx.notify();
+    }
+
+    pub fn open_panel(&mut self, kind: PanelKind, cx: &mut Context<Self>) {
+        cx.emit(AppEvent::OpenPanel(kind));
+    }
+
+    pub fn set_compare(&mut self, from: RowTarget, to: RowTarget, cx: &mut Context<Self>) -> bool {
+        let Some(graph) = &self.graph else {
+            return false;
+        };
+        for target in [&from, &to] {
+            if let RowTarget::Commit { oid } = target {
+                if !graph.commits.iter().any(|commit| &commit.hash == oid) {
+                    return false;
+                }
+            } else {
+                return false;
+            }
+        }
+        self.compare = Some((from, to));
+        cx.notify();
+        true
+    }
+
+    pub fn clear_compare(&mut self, cx: &mut Context<Self>) {
+        self.compare = None;
         cx.notify();
     }
 
@@ -306,7 +1015,9 @@ impl AppState {
         let target = ContextTarget {
             repo_epoch: self.repo_epoch,
             graph_revision: self.graph_revision,
-            commit_oid: commit_oid.to_string(),
+            target: RowTarget::Commit {
+                oid: commit_oid.to_string(),
+            },
             raw_ref,
             position,
         };
@@ -314,11 +1025,56 @@ impl AppState {
         true
     }
 
-    fn set_selected(&mut self, oid: Option<String>) {
-        if self.selected_oid != oid {
+    fn set_selected_target(&mut self, target: Option<RowTarget>) {
+        let oid = target.as_ref().and_then(|target| target.commit_oid()).map(str::to_string);
+        if self.selected_target != target || self.selected_oid != oid {
+            self.selected_target = target;
             self.selected_oid = oid;
             self.selection_epoch = self.selection_epoch.wrapping_add(1);
         }
+    }
+
+    fn on_core_notice(&mut self, notice: Notice, cx: &mut Context<Self>) {
+        match notice {
+            Notice::RepoChanged(_) => {
+                self.graph_stale = true;
+                cx.emit(AppEvent::RepoChanged {
+                    generation: self.repo_session.as_ref().map_or(0, |repo| repo.generation),
+                });
+            }
+            Notice::PromptPending(generation) => {
+                cx.emit(AppEvent::PromptPending { generation });
+            }
+            Notice::AvatarsReady(_) => {}
+        }
+    }
+}
+
+fn force_session_graph_limits(options: &mut GraphOptions) {
+    // T5 renders commit rows only; T7 turns these back on with the synthetic
+    // rows and their target identities.
+    options.show_stashes = false;
+    options.show_uncommitted = false;
+    options.show_untracked = false;
+}
+
+fn selection_from_query(query: &GraphQuery) -> GraphSelectionRequest {
+    match &query.branches {
+        None => GraphSelectionRequest::All,
+        Some(branches) => GraphSelectionRequest::Branches {
+            ref_ids: Vec::new(),
+            names: branches
+                .iter()
+                .map(|raw| {
+                    String::from_utf8_lossy(raw)
+                        .rsplit('/')
+                        .next()
+                        .unwrap_or_default()
+                        .to_string()
+                })
+                .collect(),
+            globs: Vec::new(),
+        },
     }
 }
 

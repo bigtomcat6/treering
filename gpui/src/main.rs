@@ -82,4 +82,7 @@ fn main() {
     // Linux can stop the native event loop on close before the async waiter
     // finishes. Join after the loop returns, never in a UI callback.
     jobs.join_after_exit();
+    if let Some(session) = treering::session::installed() {
+        session.shutdown();
+    }
 }

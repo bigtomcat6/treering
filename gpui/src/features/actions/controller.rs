@@ -16,7 +16,7 @@ use gpui::{
     rgba,
 };
 
-use crate::app_state::{AppState, ContextTarget};
+use crate::app_state::{ActionIntent, AppEvent, AppState, ContextTarget, StatusTone};
 use crate::jobs::{JobError, JobSlot, Jobs};
 
 use super::copy::{self, LocalActionKind};
@@ -131,7 +131,7 @@ impl DialogState {
             prepared,
             title,
             kind: DialogKind::CheckoutCommit {
-                oid: target.commit_oid.clone(),
+                oid: target.commit_oid().unwrap_or_default().to_string(),
             },
             name: None,
             new_name: None,
@@ -366,6 +366,7 @@ pub(super) struct ActionsController {
     preview_pending: Option<(u64, u64)>,
     _state_subscription: Subscription,
     _state_observer: Subscription,
+    _intent_subscription: Subscription,
     menu: Option<MenuState>,
     dialog: Option<DialogState>,
     phase: Phase,
@@ -389,7 +390,11 @@ pub(super) fn mount(state: Entity<AppState>, _window: &mut Window, cx: &mut App)
 impl ActionsController {
     #[allow(dead_code)]
     fn new(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
-        Self::assemble(state, std::sync::Arc::new(ActionEngine::production(cx.background_executor().clone())), cx)
+        let engine = match state.read_with(cx, |state, _| state.session()) {
+            Some(session) => ActionEngine::for_session(session, cx.background_executor().clone()),
+            None => ActionEngine::production(cx.background_executor().clone()),
+        };
+        Self::assemble(state, std::sync::Arc::new(engine), cx)
     }
 
     #[cfg(test)]
@@ -416,6 +421,14 @@ impl ActionsController {
             let state = state.read(cx);
             this.graph_changed((state.repo_epoch(), state.graph_revision()), cx);
         });
+        let _intent_subscription = cx.subscribe(
+            &observer,
+            |this, _state, event: &AppEvent, cx| {
+                if let AppEvent::ActionRequested(intent) = event {
+                    this.on_action_intent(intent.clone(), cx);
+                }
+            },
+        );
         Self {
             state,
             engine,
@@ -425,6 +438,7 @@ impl ActionsController {
             preview_pending: None,
             _state_subscription,
             _state_observer,
+            _intent_subscription,
             menu: None,
             dialog: None,
             phase: Phase::Idle,
@@ -452,16 +466,51 @@ impl ActionsController {
         if !self.target_is_current(&target, cx) {
             return;
         }
-        let (path, options, displayed) = self.state.read_with(cx, |state, _| (
-            state.requested_path().to_path_buf(), state.graph_query().options.clone(), displayed_ref(state, &target),
-        ));
+        if self
+            .state
+            .read_with(cx, |state, _| state.storage_mode())
+            == crate::app_state::StorageMode::ReadOnly
+        {
+            self.state.update(cx, |state, cx| {
+                state.post_status(
+                    "Actions are disabled while another instance owns the application data directory.",
+                    StatusTone::Info,
+                    cx,
+                );
+            });
+            return;
+        }
+        let (path, options, displayed, session, repo, core_graph, display_path) =
+            self.state.read_with(cx, |state, _| {
+                (
+                    state.requested_path().to_path_buf(),
+                    state.graph_query().options.clone(),
+                    displayed_ref(state, &target),
+                    state.session(),
+                    state.repo_session().cloned(),
+                    state.core_graph(),
+                    state.requested_path().display().to_string(),
+                )
+            });
         let engine = self.engine.clone();
         self.menu = None;
         self.modal_focus_pending = false;
         self.focus_restore_pending = true;
         self.preview_pending = Some(target_key(&target));
         self.preview_slot.start(&self.jobs, cx, move |cancel| {
-            engine.prepare(&path, &options, &target, displayed, cancel)
+            match (session, repo, core_graph) {
+                (Some(session), Some(repo), Some(core_graph)) => engine.prepare_retained(
+                    &session,
+                    &repo,
+                    core_graph,
+                    path,
+                    display_path,
+                    &target,
+                    displayed,
+                    cancel,
+                ),
+                _ => engine.prepare(&path, &options, &target, displayed, cancel),
+            }
         }, |this, result, cx| {
             let Some(key) = this.preview_pending.take() else { return; };
             if this.state.read_with(cx, |s, _| (s.repo_epoch(), s.graph_revision())) != key { return; }
@@ -526,6 +575,28 @@ impl ActionsController {
             self.return_focus = None;
             cx.notify();
         }
+    }
+
+    fn on_action_intent(&mut self, intent: ActionIntent, cx: &mut Context<Self>) {
+        if matches!(self.phase, Phase::Running | Phase::Cancelling) {
+            self.state.update(cx, |state, cx| {
+                state.post_status("Another action is already running.", StatusTone::Info, cx)
+            });
+            return;
+        }
+        // Cross-feature requests carry a prefilled core Action. The known
+        // interactive actions still require their dialog fields, so the request
+        // is acknowledged and refused visibly rather than silently dropped.
+        self.state.update(cx, |state, cx| {
+            state.post_status(
+                format!(
+                    "Action request '{}' needs its dialog; use the row context menu.",
+                    intent.description
+                ),
+                StatusTone::Info,
+                cx,
+            )
+        });
     }
 
     fn restore_focus(&mut self, window: &mut Window) {
@@ -629,6 +700,7 @@ impl ActionsController {
         let request_id = format!("act_{}", self.next_request);
         self.next_request = self.next_request.wrapping_add(1);
         self.phase = Phase::Running;
+        self.state.update(cx, |state, cx| state.set_action_running(true, cx));
         self.current = Some(RunningAction {
             request_id: request_id.clone(),
             intent: intent.clone(),
@@ -656,6 +728,7 @@ impl ActionsController {
         let Some(current) = self.current.take() else {
             return;
         };
+        self.state.update(cx, |state, cx| state.set_action_running(false, cx));
         self.cancel_note = None;
         let live_epoch = self.state.read_with(cx, |state, _| state.repo_epoch());
         if live_epoch != current.prepared.target.repo_epoch {
@@ -895,7 +968,25 @@ impl ActionsController {
     #[cfg(test)]
     fn prepare_for_test(&self, target: &ContextTarget, cx: &App) -> Result<std::sync::Arc<PreparedAction>, treering_core::types::AppError> {
         let s = self.state.read(cx);
-        self.engine.prepare(s.requested_path(), &s.graph_query().options, target, displayed_ref(s, target), Default::default())
+        match (s.session(), s.repo_session().cloned(), s.core_graph()) {
+            (Some(session), Some(repo), Some(core_graph)) => self.engine.prepare_retained(
+                &session,
+                &repo,
+                core_graph,
+                s.requested_path().to_path_buf(),
+                s.requested_path().display().to_string(),
+                target,
+                displayed_ref(s, target),
+                Default::default(),
+            ),
+            _ => self.engine.prepare(
+                s.requested_path(),
+                &s.graph_query().options,
+                target,
+                displayed_ref(s, target),
+                Default::default(),
+            ),
+        }
     }
 
     #[cfg(test)]

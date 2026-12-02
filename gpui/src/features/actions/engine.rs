@@ -26,7 +26,7 @@ use treering_core::types::{
     RefreshProjectTreeRequest, RunActionRequest,
 };
 
-use crate::app_state::ContextTarget;
+use crate::app_state::{ContextTarget, CoreSession, RepoSession};
 
 /// One user-visible target of a local action. References are raw ref names so
 /// extraction never depends on a display label or a split at the first slash.
@@ -129,6 +129,7 @@ pub(super) struct ActionEngine {
     data_root: PathBuf,
     sequence: AtomicU64,
     background: gpui::BackgroundExecutor,
+    shared: Option<Arc<CoreSession>>,
     #[cfg(test)]
     hooks: TestHooks,
 }
@@ -172,7 +173,7 @@ impl PreparedAction {
     /// target. This is a comparison against the retained snapshot, never a new
     /// repository read.
     pub(super) fn verify_intent(&self, intent: &LocalAction) -> Result<(), AppError> {
-        let commit = self.target.commit_oid.as_str();
+        let commit = self.target.commit_oid().unwrap_or_default();
         let raw = self.target.raw_ref.as_deref();
         let raw_matches = |expected: &[u8]| raw == Some(expected) && raw.is_some();
         let commit_matches = |expected: &str| raw.is_none() && expected == commit;
@@ -232,9 +233,87 @@ impl ActionEngine {
             data_root: environment.data_root,
             sequence: AtomicU64::new(0),
             background,
+            shared: None,
             #[cfg(test)]
             hooks: TestHooks::default(),
         }
+    }
+
+    /// Production engine over the window's one core session. It never creates
+    /// or shuts down a private `Service`.
+    pub(super) fn for_session(
+        session: Arc<CoreSession>,
+        background: gpui::BackgroundExecutor,
+    ) -> Self {
+        let mut engine = Self::new(
+            ActionEnvironment {
+                user_env: UserEnv::from_process(&[]),
+                data_root: std::env::temp_dir(),
+            },
+            background,
+        );
+        engine.shared = Some(session);
+        engine
+    }
+
+    /// Prepare authority from the graph the window already retains. Target
+    /// identity and ref ids come only from that immutable captured page; no
+    /// live refs are read and no service is constructed.
+    pub(super) fn prepare_retained(
+        &self,
+        session: &Arc<CoreSession>,
+        repo: &RepoSession,
+        graph: Arc<GraphResult>,
+        root: std::path::PathBuf,
+        display_path: String,
+        target: &ContextTarget,
+        displayed: Option<NativeRef>,
+        cancel: CancelToken,
+    ) -> Result<Arc<PreparedAction>, AppError> {
+        if cancel.is_cancelled() {
+            return Err(AppError::new("", ErrorCode::Cancelled, "动作已取消", false));
+        }
+        let Some(query_id) = repo.query_id.as_deref() else {
+            return Err(stale());
+        };
+        let Some(commit_oid) = target.commit_oid() else {
+            return Err(stale());
+        };
+        let target_ref_id = match (target.raw_ref.as_deref(), displayed) {
+            (Some(raw), Some(badge))
+                if badge.raw_name == raw
+                    && badge.commit_oid.as_deref() == Some(commit_oid) =>
+            {
+                Some(
+                    session
+                        .service()
+                        .action_preview_ref_id(&repo.repo_id, query_id, &badge)
+                        .map_err(|_| stale())?,
+                )
+            }
+            (None, None)
+                if graph
+                    .commits
+                    .iter()
+                    .any(|commit| commit.hash == commit_oid) =>
+            {
+                None
+            }
+            _ => return Err(stale()),
+        };
+        Ok(Arc::new(PreparedAction {
+            service: session.service().clone(),
+            cleanup: None,
+            background: self.background.clone(),
+            root,
+            display_path,
+            repo_id: repo.repo_id.clone(),
+            query_id: query_id.to_string(),
+            head: graph.head.clone(),
+            graph,
+            target: target.clone(),
+            target_ref_id,
+        }))
     }
 
     /// Discover through the browser's fixed Git locations/exclusions, open the
@@ -307,11 +386,11 @@ impl ActionEngine {
         })?;
         let target_ref_id = match (target.raw_ref.as_deref(), displayed) {
             (Some(raw), Some(badge)) if badge.raw_name == raw
-                && badge.commit_oid.as_deref() == Some(target.commit_oid.as_str()) => {
+                && badge.commit_oid.as_deref() == target.commit_oid() => {
                 Some(service.action_preview_ref_id(&repo_id, &graph.query_id, &badge)
                     .map_err(|_| stale())?)
             }
-            (None, None) if graph.commits.iter().any(|commit| commit.hash == target.commit_oid) => None,
+            (None, None) if target.commit_oid().is_some_and(|oid| graph.commits.iter().any(|commit| commit.hash == oid)) => None,
             _ => return Err(stale()),
         };
         if cancel.is_cancelled() {

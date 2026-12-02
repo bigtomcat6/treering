@@ -5,7 +5,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use gpui::{AnyView, App, Context, Entity, IntoElement, Render, Window, deferred, div, prelude::*, px, rgb};
+use gpui::{AnyView, App, Context, Entity, IntoElement, Render, SharedString, Window, deferred, div, prelude::*, px, rgb};
 
 use crate::app_state::AppState;
 use crate::data::RepoGraph;
@@ -13,6 +13,7 @@ use crate::graph::{FOOTER_HEIGHT, GraphView, HEADER_HEIGHT, ROW_HEIGHT};
 use crate::jobs::Jobs;
 use crate::mounts::Mounts;
 use crate::perf_trace;
+use crate::session::{self, CoreSession};
 
 pub const WINDOW_TITLE: &str = "TreeRing";
 pub const WINDOW_WIDTH: f32 = 1280.0;
@@ -24,6 +25,7 @@ pub const WINDOW_MIN_HEIGHT: f32 = 560.0;
 pub const TOOLBAR_HEIGHT: f32 = 36.0;
 const SIDEBAR_WIDTH: f32 = 240.0;
 const DETAIL_WIDTH: f32 = 320.0;
+const STATUS_HEIGHT: f32 = 22.0;
 
 const APP_BG: u32 = 0x17191c;
 const TEXT: u32 = 0xe5e7eb;
@@ -43,7 +45,25 @@ impl WindowView {
     /// constructor is for feature-level tests; production startup uses
     /// [`WindowView::new_launch`], which owns project-list autoload.
     pub fn new(path: PathBuf, jobs: Jobs, window: &mut Window, cx: &mut App) -> Self {
-        let state = cx.new(|cx| AppState::new_window(path, false, jobs.clone(), cx));
+        let (state, session_error) = match session::install(CoreSession::open) {
+            Ok(session) => {
+                session.install_user_env();
+                session.install_askpass();
+                let state = cx.new(|cx| {
+                    AppState::new_launch_with_session(None, session, jobs.clone(), cx)
+                });
+                state.update(cx, |state, cx| {
+                    state.open_repo(path, cx);
+                });
+                (state, None)
+            }
+            Err(error) => (cx.new(|cx| AppState::new_window(path, false, jobs.clone(), cx)), Some(error)),
+        };
+        if let Some(error) = session_error {
+            state.update(cx, |state, cx| {
+                state.report_startup_error(error.message().to_string(), cx)
+            });
+        }
         Self::assemble(state, jobs, window, cx)
     }
 
@@ -56,7 +76,38 @@ impl WindowView {
         window: &mut Window,
         cx: &mut App,
     ) -> Self {
-        let state = cx.new(|cx| AppState::new_launch(startup, jobs.clone(), cx));
+        let (state, session_error) = match session::install(CoreSession::open) {
+            Ok(session) => {
+                session.install_user_env();
+                session.install_askpass();
+                let state = cx.new(|cx| {
+                    AppState::new_launch_with_session(startup, session, jobs.clone(), cx)
+                });
+                (state, None)
+            }
+            Err(error) => (cx.new(|cx| AppState::new_launch(startup, jobs.clone(), cx)), Some(error)),
+        };
+        if let Some(error) = session_error {
+            state.update(cx, |state, cx| {
+                state.report_startup_error(error.message().to_string(), cx)
+            });
+        }
+        Self::assemble(state, jobs, window, cx)
+    }
+
+    /// Production launch with an explicitly owned session. Tests use this to
+    /// keep the one service and its writer lock inside a temporary data
+    /// directory.
+    pub fn new_launch_with_session(
+        startup: Option<PathBuf>,
+        session: std::sync::Arc<CoreSession>,
+        jobs: Jobs,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self {
+        let state = cx.new(|cx| {
+            AppState::new_launch_with_session(startup, session, jobs.clone(), cx)
+        });
         Self::assemble(state, jobs, window, cx)
     }
 
@@ -121,7 +172,10 @@ impl Render for WindowView {
         } else {
             0.0
         };
-        let available = (f32::from(window.viewport_size().height) - toolbar_height).max(0.0);
+        let status = self.state.read_with(cx, |state, _| state.status().cloned());
+        let status_height = if status.is_some() { STATUS_HEIGHT } else { 0.0 };
+        let available = (f32::from(window.viewport_size().height) - toolbar_height - status_height)
+            .max(0.0);
         self.graph
             .update(cx, |graph, _| graph.set_available_height(available));
 
@@ -172,6 +226,29 @@ impl Render for WindowView {
             );
         }
         root = root.child(content);
+
+        if let Some(status) = status {
+            let colour = match status.tone {
+                crate::app_state::StatusTone::Info => rgb(0x9ca3af),
+                crate::app_state::StatusTone::Success => rgb(0x6ee7b7),
+                crate::app_state::StatusTone::Error => rgb(0xfca5a5),
+            };
+            root = root.child(
+                div()
+                    .id("treering-status-line")
+                    .debug_selector(|| "treering-status-line".to_string())
+                    .h(px(STATUS_HEIGHT))
+                    .w_full()
+                    .flex_shrink_0()
+                    .px_3()
+                    .flex()
+                    .items_center()
+                    .bg(rgb(0x1e2126))
+                    .text_color(colour)
+                    .text_xs()
+                    .child(SharedString::from(status.text)),
+            );
+        }
 
         if let Some(overlay) = &self.overlay {
             root = root.child(

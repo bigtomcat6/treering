@@ -5,6 +5,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::sync::Arc;
 use std::path::{Path, PathBuf};
 
 use treering_core::exec::CancelToken;
@@ -12,10 +13,13 @@ use treering_core::git::{
     Budget, DiscoveryEnv, NativeRef, RootSelection, Runner, discover_git, discover_repo, graph_roots,
     read_graph_log, read_graph_refs,
 };
-use treering_core::types::{GraphOptions, Preferences};
+use treering_core::types::{GraphOptions, GraphResult, Preferences, RefType};
 use treering_graph::{Commit, Layout, SegmentPart};
 
-pub const DEFAULT_COMMIT_LIMIT: usize = 100_000;
+/// Legacy path-read page size. Production graph reads use the paging
+/// preferences through the shared core session; this keeps the fixture-only
+/// path loader free of the old one-shot 100k read.
+pub const DEFAULT_COMMIT_LIMIT: usize = 2_000;
 const MAX_LAYOUT_SEGMENTS: usize = 1_000_000;
 
 /// One read-only graph request.
@@ -127,47 +131,200 @@ impl GraphLayout {
             .append(&commits)
             .map_err(|error| format!("invalid graph history: {error:?}"))?;
 
-        let mut projected = Vec::with_capacity(rows.len());
-        let mut lanes = 0usize;
-        for row in rows {
-            lanes = lanes.max(row.node_column + 1);
-            let node_color = row
-                .segments
-                .iter()
-                .find(|segment| segment.part != SegmentPart::Through)
-                .map_or(0, |segment| segment.color_index);
-            let mut seen = HashSet::with_capacity(row.segments.len());
-            let mut segments = Vec::with_capacity(row.segments.len());
-            for segment in row.segments {
-                lanes = lanes
-                    .max(segment.start_column + 1)
-                    .max(segment.end_column + 1);
-                let key = (
-                    segment.part as u8,
-                    segment.start_column,
-                    segment.end_column,
-                    segment.color_index,
-                );
-                if seen.insert(key) {
-                    segments.push(GraphSegment {
-                        part: segment.part,
-                        start_column: segment.start_column,
-                        end_column: segment.end_column,
-                        color_index: segment.color_index,
-                    });
-                }
-            }
-            projected.push(GraphRow {
-                node_column: row.node_column,
-                node_color,
-                segments,
+        let (rows, lanes) = project_layout_rows(rows);
+        Ok(Self { rows, lanes })
+    }
+}
+
+/// One graph page read through the shared core session. The view is the paint
+/// projection, `result` is the immutable captured core page (including the
+/// retained query identity) and `native_refs` are the exact raw ref identities
+/// captured with that query.
+#[derive(Clone, Debug)]
+pub struct LoadedGraph {
+    pub view: RepoGraph,
+    pub result: Arc<GraphResult>,
+    pub native_refs: Vec<NativeRef>,
+}
+
+fn label_kind(kind: RefType) -> RefKind {
+    match kind {
+        RefType::Head => RefKind::Branch,
+        RefType::Remote => RefKind::Remote,
+        RefType::Tag => RefKind::Tag,
+    }
+}
+
+fn kind_key(kind: RefType) -> u8 {
+    match kind {
+        RefType::Head => 0,
+        RefType::Remote => 1,
+        RefType::Tag => 2,
+    }
+}
+
+fn commit_rows_from_result(
+    result: &GraphResult,
+    native_refs: &[NativeRef],
+) -> Result<Vec<CommitRow>, String> {
+    let native_by_name = native_refs
+        .iter()
+        .map(|reference| ((reference.name.clone(), kind_key(reference.kind)), reference))
+        .collect::<HashMap<_, _>>();
+    let mut rows = Vec::with_capacity(result.commits.len());
+    for commit in &result.commits {
+        let mut refs = Vec::with_capacity(commit.labels.len() + 1);
+        if result.head.oid.as_deref() == Some(commit.hash.as_str()) {
+            refs.push(RefLabel {
+                name: "HEAD".into(),
+                kind: RefKind::Head,
+                raw_name: None,
             });
         }
-        Ok(Self {
-            rows: projected,
-            lanes,
-        })
+        for label in &commit.labels {
+            let raw_name = native_by_name
+                .get(&(label.name.clone(), kind_key(label.kind)))
+                .map(|native| native.raw_name.clone());
+            refs.push(RefLabel {
+                name: label.name.clone(),
+                kind: label_kind(label.kind),
+                raw_name,
+            });
+        }
+        rows.push(CommitRow {
+            hash: commit.hash.clone(),
+            parents: commit.parents.clone(),
+            subject: commit.message.clone(),
+            author: commit.author.clone(),
+            date: commit.date,
+            refs,
+        });
     }
+    Ok(rows)
+}
+
+/// Project one core graph page into the fixed-row paint model. The complete raw
+/// ref catalog is retained for context targeting and exact action identity.
+pub fn repo_graph_from_result(
+    result: &GraphResult,
+    native_refs: &[NativeRef],
+    path_label: &str,
+    first_parent: bool,
+) -> Result<RepoGraph, String> {
+    let commits = commit_rows_from_result(result, native_refs)?;
+    let layout = GraphLayout::from_commits(
+        commits
+            .iter()
+            .map(|commit| (commit.hash.clone(), commit.parents.clone())),
+        first_parent,
+    )?;
+    let repo_label = Path::new(path_label)
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_else(|| path_label.to_string());
+    Ok(RepoGraph {
+        repo_label,
+        path: path_label.to_string(),
+        head: result.head.oid.clone(),
+        commits,
+        layout,
+        more_commits_available: result.more_commits_available,
+        refs: native_refs.to_vec(),
+    })
+}
+
+/// Continue the retained paging layout only when the full rerun is an exact
+/// extension of the displayed prefix. `None` means the prefix mismatched and the
+/// caller must atomically rebuild the snapshot (and invalidate mismatched
+/// targets) from `page` instead.
+pub fn append_graph_page(
+    graph: &RepoGraph,
+    page: &GraphResult,
+    native_refs: &[NativeRef],
+    first_parent: bool,
+) -> Result<Option<RepoGraph>, String> {
+    let rows = commit_rows_from_result(page, native_refs)?;
+    if rows.len() < graph.commits.len() {
+        return Ok(None);
+    }
+    for (old, new) in graph.commits.iter().zip(rows.iter()) {
+        if old.hash != new.hash || old.parents != new.parents {
+            return Ok(None);
+        }
+    }
+    let prefix = graph
+        .commits
+        .iter()
+        .map(|commit| Commit {
+            id: commit.hash.clone(),
+            parents: commit.parents.clone(),
+        })
+        .collect::<Vec<_>>();
+    let suffix = rows[graph.commits.len()..]
+        .iter()
+        .map(|commit| Commit {
+            id: commit.hash.clone(),
+            parents: commit.parents.clone(),
+        })
+        .collect::<Vec<_>>();
+    let (mut layout, synthetic) = Layout::new(first_parent, None);
+    debug_assert!(synthetic.is_none(), "the commit-only view has no synthetic row");
+    layout
+        .append(&prefix)
+        .map_err(|error| format!("invalid retained graph prefix: {error:?}"))?;
+    let appended = layout
+        .append(&suffix)
+        .map_err(|error| format!("invalid graph continuation: {error:?}"))?;
+    let mut next = graph.clone();
+    let (new_rows, lanes) = project_layout_rows(appended);
+    next.layout.rows.extend(new_rows);
+    next.layout.lanes = next.layout.lanes.max(lanes);
+    next.commits = rows;
+    next.more_commits_available = page.more_commits_available;
+    next.refs = native_refs.to_vec();
+    Ok(Some(next))
+}
+
+pub(crate) fn project_layout_rows(
+    rows: Vec<treering_graph::Row<String>>,
+) -> (Vec<GraphRow>, usize) {
+    let mut projected = Vec::with_capacity(rows.len());
+    let mut lanes = 0usize;
+    for row in rows {
+        lanes = lanes.max(row.node_column + 1);
+        let node_color = row
+            .segments
+            .iter()
+            .find(|segment| segment.part != SegmentPart::Through)
+            .map_or(0, |segment| segment.color_index);
+        let mut seen = HashSet::with_capacity(row.segments.len());
+        let mut segments = Vec::with_capacity(row.segments.len());
+        for segment in row.segments {
+            lanes = lanes
+                .max(segment.start_column + 1)
+                .max(segment.end_column + 1);
+            let key = (
+                segment.part as u8,
+                segment.start_column,
+                segment.end_column,
+                segment.color_index,
+            );
+            if seen.insert(key) {
+                segments.push(GraphSegment {
+                    part: segment.part,
+                    start_column: segment.start_column,
+                    end_column: segment.end_column,
+                    color_index: segment.color_index,
+                });
+            }
+        }
+        projected.push(GraphRow {
+            node_column: row.node_column,
+            node_color,
+            segments,
+        });
+    }
+    (projected, lanes)
 }
 
 fn check_load_cancelled(cancel: &CancelToken) -> Result<(), String> {
