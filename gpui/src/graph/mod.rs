@@ -5,19 +5,17 @@ mod render;
 
 use std::sync::Arc;
 
-use treering_core::exec::CancelToken;
 use gpui::{
-    Context, Entity, FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent, Point, Pixels, Render,
-    ScrollDelta, ScrollWheelEvent, Window, div, prelude::*, px, rgb,
+    Context, Entity, FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent, Pixels, Point, Render,
+    ScrollDelta, ScrollWheelEvent, Window, div, prelude::*, rgb,
 };
+use treering_core::exec::CancelToken;
 
 use crate::app_state::AppState;
 use crate::data::{DEFAULT_COMMIT_LIMIT, GraphQuery, RepoGraph, load_query_cancellable};
 use crate::jobs::{JobError, JobSlot};
 use crate::perf_trace;
-use render::{
-    centered_body, footer_view, header_view, render_ready,
-};
+use render::{centered_body, footer_view, header_view, render_ready};
 
 pub const ROW_HEIGHT: f32 = 24.0;
 /// The graph list height with no occupied toolbar. Window layout may shrink it
@@ -26,7 +24,7 @@ pub const LIST_HEIGHT: f32 = 680.0;
 pub const HEADER_HEIGHT: f32 = 52.0;
 pub const FOOTER_HEIGHT: f32 = 28.0;
 pub const OVERSCAN: f64 = 4.0;
-/// Hard cap on row elements materialised in one frame.
+/// Row budget before accounting for viewports that need more visible rows.
 pub const ROW_CAP: usize = 64;
 /// Hard cap on painted graph paths in one frame.
 pub const EDGE_CAP: usize = 1024;
@@ -38,7 +36,7 @@ pub(crate) const ROW_STEP: f32 = 16.0;
 pub(crate) const NODE_SIZE: f32 = 7.0;
 
 /// Fixed-row viewport span: `[first, last)` in display order, clamped to the
-/// total and padded by `OVERSCAN` rows on both sides.
+/// total and padded by up to `OVERSCAN` rows on both sides.
 pub(crate) fn visible_row_span(offset: f32, list_height: f32, total: usize) -> (usize, usize) {
     if total == 0 {
         return (0, 0);
@@ -48,10 +46,9 @@ pub(crate) fn visible_row_span(offset: f32, list_height: f32, total: usize) -> (
     let last_visible = ((offset + list_height.max(0.0)) / ROW_HEIGHT).ceil() as usize;
     let overscan = OVERSCAN as usize;
     let first = first_visible.saturating_sub(overscan).min(total);
-    let last = last_visible
-        .saturating_add(overscan)
-        .min(total)
-        .max(first);
+    // The normal budget may trim overscan, but never a row in the viewport.
+    let budget_end = (first + ROW_CAP).max(last_visible);
+    let last = last_visible.saturating_add(overscan).min(total).min(budget_end).max(first);
     (first, last)
 }
 
@@ -71,8 +68,9 @@ pub(crate) const LANE_COLOURS: [u32; 8] = [
     0x6cb6ff, 0xff8fab, 0x74d99f, 0xe6b450, 0xb48cff, 0xff7a5c, 0x45d6e0, 0xd0d45f,
 ];
 
-type GraphLoader =
-    Arc<dyn Fn(&std::path::Path, &GraphQuery, CancelToken) -> Result<RepoGraph, String> + Send + Sync>;
+type GraphLoader = Arc<
+    dyn Fn(&std::path::Path, &GraphQuery, CancelToken) -> Result<RepoGraph, String> + Send + Sync,
+>;
 
 #[derive(Clone, Debug)]
 pub struct RenderReport {
@@ -109,6 +107,7 @@ enum LoadState {
     Loading { path: String },
     Ready(Arc<RepoGraph>),
     Failed { path: String, error: String },
+    Empty { message: String, is_error: bool },
 }
 
 pub struct GraphView {
@@ -160,13 +159,21 @@ impl GraphView {
     ) -> Self {
         let focus = cx.focus_handle();
         focus.focus(window);
+        let has_repo = state.read_with(cx, |state, _| state.has_repo());
         let path = state.read_with(cx, |state, _| state.requested_path().display().to_string());
         let revision = state.read_with(cx, |state, _| state.graph_revision());
         let selection_epoch = state.read_with(cx, |state, _| state.selection_epoch());
         let display_epoch = state.read_with(cx, |state, _| state.display_epoch());
         let mut view = Self {
             app: state.clone(),
-            state: LoadState::Loading { path },
+            state: if has_repo {
+                LoadState::Loading { path }
+            } else {
+                LoadState::Empty {
+                    message: "Select a repository in the sidebar".to_string(),
+                    is_error: false,
+                }
+            },
             focus,
             offset: 0.0,
             selected: 0,
@@ -185,7 +192,10 @@ impl GraphView {
         view._state_observer = Some(cx.observe(&state, |view, state, cx| {
             view.sync_from_state(state, cx);
         }));
-        if let Some(graph) = state.read_with(cx, |state, _| state.graph()) {
+        if !has_repo {
+            // Keep the empty-selection state; opening a repository will start a
+            // load through `sync_from_state`.
+        } else if let Some(graph) = state.read_with(cx, |state, _| state.graph()) {
             view.adopt_snapshot(graph, cx);
         } else {
             view.start_load(revision, cx);
@@ -203,7 +213,9 @@ impl GraphView {
                 state.requested_path().display().to_string(),
             )
         });
-        self.state = LoadState::Loading { path: label.clone() };
+        self.state = LoadState::Loading {
+            path: label.clone(),
+        };
         let loader = self.loader.clone();
         let state = self.app.clone();
         let jobs = self.app.read_with(cx, |state, _| state.jobs());
@@ -231,9 +243,11 @@ impl GraphView {
                     }
                     Ok(Err(error)) => view.fail_load(label.clone(), error, cx),
                     Err(JobError::Spawn(error)) => view.fail_load(label.clone(), error, cx),
-                    Err(JobError::Disconnected) => {
-                        view.fail_load(label.clone(), "background graph worker disconnected".into(), cx)
-                    }
+                    Err(JobError::Disconnected) => view.fail_load(
+                        label.clone(),
+                        "background graph worker disconnected".into(),
+                        cx,
+                    ),
                     Err(JobError::Shutdown) => {}
                 }
             },
@@ -246,13 +260,15 @@ impl GraphView {
     }
 
     fn sync_from_state(&mut self, state: Entity<AppState>, cx: &mut Context<Self>) {
-        let (revision, selection_epoch, display_epoch, snapshot) =
-            state.read_with(cx, |state, _| {
+        let (revision, selection_epoch, display_epoch, snapshot, has_repo, startup_error) = state
+            .read_with(cx, |state, _| {
                 (
                     state.graph_revision(),
                     state.selection_epoch(),
                     state.display_epoch(),
                     state.graph(),
+                    state.has_repo(),
+                    state.startup_error().map(str::to_string),
                 )
             });
         let mut changed = false;
@@ -260,7 +276,28 @@ impl GraphView {
             self.display_epoch = display_epoch;
             changed = true;
         }
-        if revision != self.graph_revision {
+        if !has_repo {
+            if !matches!(self.state, LoadState::Empty { .. }) {
+                let message = startup_error
+                    .as_ref()
+                    .map(|m| m.clone())
+                    .unwrap_or_else(|| "Select a repository in the sidebar".to_string());
+                let is_error = startup_error.is_some();
+                self.state = LoadState::Empty { message, is_error };
+                self.load.invalidate();
+                changed = true;
+            } else if let LoadState::Empty { message, is_error } = &mut self.state {
+                let new_msg = startup_error
+                    .as_ref()
+                    .map(|m| m.clone())
+                    .unwrap_or_else(|| "Select a repository in the sidebar".to_string());
+                if message != &new_msg || *is_error != startup_error.is_some() {
+                    *message = new_msg;
+                    *is_error = startup_error.is_some();
+                    changed = true;
+                }
+            }
+        } else if revision != self.graph_revision {
             self.graph_revision = revision;
             self.load.invalidate();
             if let Some(graph) = snapshot {
@@ -275,11 +312,8 @@ impl GraphView {
                 changed = true;
             }
         }
-
         if selection_epoch != self.selection_epoch {
             self.selection_epoch = selection_epoch;
-            // Resolve the externally changed OID at most once per update, never
-            // during Render or by traversing all commits there.
             let index = {
                 let oid = state.read_with(cx, |state, _| state.selected_oid().map(str::to_string));
                 match (&self.state, oid) {
@@ -297,7 +331,6 @@ impl GraphView {
                 }
             }
         }
-
         if changed {
             cx.notify();
         }
@@ -305,7 +338,9 @@ impl GraphView {
 
     fn adopt_snapshot(&mut self, graph: Arc<RepoGraph>, cx: &mut Context<Self>) {
         let was_ready = matches!(self.state, LoadState::Ready(_));
-        let oid = self.app.read_with(cx, |state, _| state.selected_oid().map(str::to_string));
+        let oid = self
+            .app
+            .read_with(cx, |state, _| state.selected_oid().map(str::to_string));
         self.selected = oid
             .as_deref()
             .and_then(|oid| graph.commits.iter().position(|commit| commit.hash == oid))
@@ -347,8 +382,33 @@ impl GraphView {
         }
     }
 
+    /// Called by WindowView on every render to adjust the available graph height
+    /// to the current window viewport. No notify is needed because the parent
+    /// element will re-render and this view's render will observe the new value.
+    pub fn set_available_height(&mut self, available: f32) {
+        let list = available - HEADER_HEIGHT - FOOTER_HEIGHT;
+        if list > ROW_HEIGHT && (list - self.list_height).abs() > 0.5 {
+            self.list_height = list;
+            self.offset = self.offset.clamp(0.0, self.max_offset());
+        }
+    }
+
     pub fn graph_revision(&self) -> u64 {
         self.graph_revision
+    }
+
+    /// The empty-selection explanation, if no repository is selected.
+    pub fn empty_message(&self) -> Option<(&str, bool)> {
+        match &self.state {
+            LoadState::Empty { message, is_error } => Some((message, *is_error)),
+            _ => None,
+        }
+    }
+
+    /// Current graph list height in pixels, derived from the window viewport
+    /// by [`WindowView`](crate::view::WindowView).
+    pub fn list_height(&self) -> f32 {
+        self.list_height
     }
 
     fn max_offset(&self) -> f32 {
@@ -376,9 +436,9 @@ impl GraphView {
             return;
         }
         let index = index.min(total - 1);
-        let accepted = self.app.update(cx, |state, cx| {
-            state.select_row(drawn_revision, index, cx)
-        });
+        let accepted = self
+            .app
+            .update(cx, |state, cx| state.select_row(drawn_revision, index, cx));
         if !accepted {
             return;
         }
@@ -513,6 +573,12 @@ impl Render for GraphView {
         }
 
         let display = self.app.read_with(cx, |state, _| state.display());
+        // A viewport resize can grow the list while the offset was at the old
+        // end. Clamp before painting so the frame cannot start beyond the last
+        // row and render an empty page.
+        if matches!(self.state, LoadState::Ready(_)) {
+            self.offset = self.offset.clamp(0.0, self.max_offset());
+        }
         let (header, footer, body, report) = match &self.state {
             LoadState::Loading { path } => {
                 let body = centered_body(format!("Loading {path}…"), DIM, self.list_height)
@@ -545,6 +611,24 @@ impl Render for GraphView {
                 };
                 (
                     header_view("Load failed", path, false),
+                    footer_view("", ""),
+                    body,
+                    report,
+                )
+            }
+            LoadState::Empty { message, is_error } => {
+                let colour = if *is_error { ERROR } else { DIM };
+                let body = centered_body(message.clone(), colour, self.list_height)
+                    .debug_selector(|| "treering-empty-state".to_string())
+                    .into_any_element();
+                let report = RenderReport {
+                    frame: self.frame_count,
+                    offset: self.offset,
+                    selected: self.selected,
+                    ..RenderReport::default()
+                };
+                (
+                    header_view("No repository selected", "", false),
                     footer_view("", ""),
                     body,
                     report,
@@ -609,7 +693,7 @@ impl Render for GraphView {
             )
             .on_scroll_wheel(cx.listener(Self::on_scroll_wheel))
             .w_full()
-            .h(px(HEADER_HEIGHT + self.list_height + FOOTER_HEIGHT))
+            .size_full()
             .flex()
             .flex_col()
             .bg(rgb(APP_BG))
@@ -625,29 +709,39 @@ mod tests {
     use super::*;
     use crate::data::{CommitRow, GraphLayout, RefLabel, read_repo};
     use crate::jobs::Jobs;
-    use treering_core::git::DiscoveryEnv;
     use gpui::TestAppContext;
     use std::fs;
     use std::path::PathBuf;
     use std::sync::{Mutex, mpsc};
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+    use treering_core::git::DiscoveryEnv;
 
     #[test]
     fn lane_palette_is_distinct_and_contrasts_with_the_list_background() {
         fn luminance(colour: u32) -> f64 {
             let channel = |shift: u32| {
                 let value = ((colour >> shift) & 0xff) as f64 / 255.0;
-                if value <= 0.04045 { value / 12.92 } else { ((value + 0.055) / 1.055).powf(2.4) }
+                if value <= 0.04045 {
+                    value / 12.92
+                } else {
+                    ((value + 0.055) / 1.055).powf(2.4)
+                }
             };
             0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
         }
         let background = luminance(LIST_BG);
         let mut seen = std::collections::HashSet::new();
         for colour in LANE_COLOURS {
-            assert!(seen.insert(colour), "lane colours must remain distinct: {colour:#x}");
+            assert!(
+                seen.insert(colour),
+                "lane colours must remain distinct: {colour:#x}"
+            );
             let foreground = luminance(colour);
             let ratio = (foreground + 0.05) / (background + 0.05);
-            assert!(ratio >= 7.0, "lane colour {colour:#x} has contrast {ratio:.2}");
+            assert!(
+                ratio >= 7.0,
+                "lane colour {colour:#x} has contrast {ratio:.2}"
+            );
         }
         assert_eq!(seen.len(), 8);
     }
@@ -666,7 +760,10 @@ mod tests {
         assert_eq!(first, 96);
         assert_eq!(last, 114);
 
-        assert_eq!(visible_row_span(999_999.0, LIST_HEIGHT, 1_000), (1_000, 1_000));
+        assert_eq!(
+            visible_row_span(999_999.0, LIST_HEIGHT, 1_000),
+            (1_000, 1_000)
+        );
         assert_eq!(visible_row_span(0.0, LIST_HEIGHT, 0), (0, 0));
     }
 
@@ -737,7 +834,7 @@ mod tests {
         corner.push(segment(Outgoing, 0, 32)); // Only the stroke width reaches the viewport.
         graph.layout.rows[9].segments = vec![
             segment(Through, MAX_VISIBLE_LANES, MAX_VISIBLE_LANES), // Entirely right.
-            segment(Through, 0, 0),                                // Fully visible.
+            segment(Through, 0, 0),                                 // Fully visible.
         ];
 
         let state = cx.new(|cx| AppState::new("wide".into(), Jobs::default(), cx));
@@ -819,13 +916,7 @@ mod tests {
         let state = cx.new(|cx| AppState::new("fixture-repo".into(), jobs.clone(), cx));
         let loader: GraphLoader = Arc::new(|_, _, _| Err("fixture load failed".into()));
         let (view, cx) = cx.add_window_view(|window, cx| {
-            GraphView::for_state_with_loader(
-                state.clone(),
-                LIST_HEIGHT,
-                window,
-                cx,
-                loader.clone(),
-            )
+            GraphView::for_state_with_loader(state.clone(), LIST_HEIGHT, window, cx, loader.clone())
         });
         pump_until(cx, |cx| {
             view.read_with(cx, |view, _| view.load_error().is_some())
@@ -843,13 +934,7 @@ mod tests {
         let jobs = Jobs::default();
         let state = cx.new(|cx| AppState::new("repo-a".into(), jobs.clone(), cx));
         let (view, cx) = cx.add_window_view(|window, cx| {
-            GraphView::for_state_with_loader(
-                state.clone(),
-                LIST_HEIGHT,
-                window,
-                cx,
-                loader.clone(),
-            )
+            GraphView::for_state_with_loader(state.clone(), LIST_HEIGHT, window, cx, loader.clone())
         });
 
         let a = requests
@@ -863,10 +948,16 @@ mod tests {
             .recv_timeout(Duration::from_secs(2))
             .expect("load B must replace A");
         assert_eq!(b.path, "repo-b");
-        assert!(a.cancel.is_cancelled(), "replacement must signal the old worker");
+        assert!(
+            a.cancel.is_cancelled(),
+            "replacement must signal the old worker"
+        );
 
         b.reply
-            .send(Ok(fixture_graph("repo-b", &[("b" , "b-first"), ("b2", "b-second")])))
+            .send(Ok(fixture_graph(
+                "repo-b",
+                &[("b", "b-first"), ("b2", "b-second")],
+            )))
             .unwrap();
         pump_until(cx, |cx| {
             state.read_with(cx, |state, _| {
@@ -887,7 +978,10 @@ mod tests {
             .send(Ok(fixture_graph("repo-a", &[("a", "stale")])))
             .unwrap();
         drain_workers(cx, &jobs);
-        assert!(jobs.is_finished(), "stale success worker must have terminated");
+        assert!(
+            jobs.is_finished(),
+            "stale success worker must have terminated"
+        );
         assert_eq!(
             state.read_with(cx, |state, _| {
                 state
@@ -912,13 +1006,7 @@ mod tests {
         let jobs = Jobs::default();
         let state = cx.new(|cx| AppState::new("repo-a".into(), jobs.clone(), cx));
         let (view, cx) = cx.add_window_view(|window, cx| {
-            GraphView::for_state_with_loader(
-                state.clone(),
-                LIST_HEIGHT,
-                window,
-                cx,
-                loader.clone(),
-            )
+            GraphView::for_state_with_loader(state.clone(), LIST_HEIGHT, window, cx, loader.clone())
         });
 
         let first = requests
@@ -956,7 +1044,10 @@ mod tests {
         pump_until(cx, |cx| {
             state.read_with(cx, |state, _| {
                 state.graph().is_some_and(|graph| {
-                    graph.commits.first().is_some_and(|commit| commit.hash == "b")
+                    graph
+                        .commits
+                        .first()
+                        .is_some_and(|commit| commit.hash == "b")
                 })
             })
         });
@@ -974,13 +1065,7 @@ mod tests {
         let jobs = Jobs::default();
         let state = cx.new(|cx| AppState::new("repo-a".into(), jobs.clone(), cx));
         let (view, cx) = cx.add_window_view(|window, cx| {
-            GraphView::for_state_with_loader(
-                state.clone(),
-                LIST_HEIGHT,
-                window,
-                cx,
-                loader.clone(),
-            )
+            GraphView::for_state_with_loader(state.clone(), LIST_HEIGHT, window, cx, loader.clone())
         });
 
         let first = requests
@@ -1013,7 +1098,10 @@ mod tests {
         pump_until(cx, |cx| {
             state.read_with(cx, |state, _| {
                 state.graph().is_some_and(|graph| {
-                    graph.commits.first().is_some_and(|commit| commit.hash == "b")
+                    graph
+                        .commits
+                        .first()
+                        .is_some_and(|commit| commit.hash == "b")
                 })
             })
         });
@@ -1050,13 +1138,7 @@ mod tests {
         let jobs = Jobs::default();
         let state = cx.new(|cx| AppState::new("repo-a".into(), jobs.clone(), cx));
         let (view, cx) = cx.add_window_view(|window, cx| {
-            GraphView::for_state_with_loader(
-                state.clone(),
-                LIST_HEIGHT,
-                window,
-                cx,
-                loader.clone(),
-            )
+            GraphView::for_state_with_loader(state.clone(), LIST_HEIGHT, window, cx, loader.clone())
         });
 
         let a = requests
@@ -1084,7 +1166,10 @@ mod tests {
         // then drain/deliver so the assertion covers the real stale attempt.
         a.reply.send(Err("stale load failed".into())).unwrap();
         drain_workers(cx, &jobs);
-        assert!(jobs.is_finished(), "stale failure worker must have terminated");
+        assert!(
+            jobs.is_finished(),
+            "stale failure worker must have terminated"
+        );
         assert_eq!(
             view.read_with(cx, |view, _| view.load_error().map(str::to_string)),
             None
@@ -1092,6 +1177,70 @@ mod tests {
         assert_eq!(
             state.read_with(cx, |state, _| state.selected_oid().map(str::to_string)),
             Some("n1".to_string())
+        );
+    }
+
+    #[gpui::test]
+    fn end_at_a_grown_list_height_keeps_the_last_row_visible(cx: &mut TestAppContext) {
+        // 200 rows at 24px = 4800px. A short list starts near the old end;
+        // growing it moves the maximum offset up, so a stale offset would start
+        // beyond the last row and render an empty page.
+        let total = 200usize;
+        let hashes = (0..total).map(|index| format!("{index:040x}")).collect::<Vec<_>>();
+        let rows = hashes
+            .iter()
+            .map(|hash| (hash.as_str(), "commit"))
+            .collect::<Vec<_>>();
+        let graph = fixture_graph("height", &rows);
+        let state = cx.new(|cx| AppState::new("height".into(), Jobs::default(), cx));
+        state.update(cx, |state, cx| {
+            state.publish_graph(state.graph_revision(), Arc::new(graph), cx);
+        });
+        let short_height = ROW_HEIGHT * 10.0;
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            GraphView::for_state(state.clone(), short_height, window, cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(view.read_with(cx, |view, _| view.total_rows()), total);
+
+        cx.simulate_keystrokes("end");
+        cx.run_until_parked();
+        assert_eq!(view.read_with(cx, |view, _| view.selected()), total - 1);
+        let short_offset = view.read_with(cx, |view, _| view.offset());
+        assert!(
+            (short_offset - (total as f32 * ROW_HEIGHT - short_height)).abs() < 0.5,
+            "End must scroll the last row to the bottom: {short_offset}"
+        );
+
+        // Increase the available height while the offset is at the old end.
+        // 40 rows stays under the painter's ROW_CAP, so the selected row must
+        // be inside the painted span.
+        let tall_height = ROW_HEIGHT * 40.0;
+        view.update(cx, |view, _| {
+            view.set_available_height(tall_height + HEADER_HEIGHT + FOOTER_HEIGHT)
+        });
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        let list_height = view.read_with(cx, |view, _| view.list_height());
+        let report = view.read_with(cx, |view, _| view.last_render().clone());
+        assert!(
+            report.offset <= total as f32 * ROW_HEIGHT - list_height + 0.5,
+            "the offset must be clamped to the new maximum: {}",
+            report.offset
+        );
+        assert!(
+            report.total_rows > 0 && report.rows > 0,
+            "the grown list must still paint rows after End"
+        );
+        assert_eq!(
+            report.selected,
+            total - 1,
+            "clamping must not change the selected row"
+        );
+        assert!(
+            report.selected >= report.first && report.selected < report.last,
+            "the selected last row must remain inside the painted span: selected={} first={} last={} offset={} rows={}",
+            report.selected, report.first, report.last, report.offset, report.rows
         );
     }
 
@@ -1106,7 +1255,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "treering-close-{}-{}",
             std::process::id(),
-            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
         ));
         fs::create_dir(&dir).unwrap();
         let fixture = Fixture(dir);
@@ -1129,10 +1281,14 @@ mod tests {
             let read = {
                 let dir = fixture.0.clone();
                 move |cancel| {
-                    let excluded = ["/usr/bin/git", "/opt/homebrew/bin/git", "/usr/local/bin/git"]
-                        .into_iter()
-                        .filter_map(|path| fs::canonicalize(path).ok())
-                        .collect();
+                    let excluded = [
+                        "/usr/bin/git",
+                        "/opt/homebrew/bin/git",
+                        "/usr/local/bin/git",
+                    ]
+                    .into_iter()
+                    .filter_map(|path| fs::canonicalize(path).ok())
+                    .collect();
                     let env = DiscoveryEnv {
                         path: Some(dir.clone().into_os_string()),
                         excluded,
@@ -1164,7 +1320,11 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         };
 
-        let token = observed.lock().unwrap().clone().expect("loader token recorded");
+        let token = observed
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("loader token recorded");
         assert!(
             !jobs.is_finished(),
             "the Git worker must still be registered before close"
@@ -1177,7 +1337,10 @@ mod tests {
             before_close.elapsed() < Duration::from_millis(500),
             "close blocked on Git"
         );
-        assert!(token.is_cancelled(), "window release must signal cancellation");
+        assert!(
+            token.is_cancelled(),
+            "window release must signal cancellation"
+        );
         // The worker, not the later join, must stop the Git group. Joining would
         // otherwise mask a worker that only exits when the fixture sleeps out.
         let worker_deadline = before_close + Duration::from_secs(2);

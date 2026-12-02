@@ -8,11 +8,14 @@ fn cancelled(cancel:Option<&ReadCancellation>)->bool { cancel.is_some_and(ReadCa
 /// A local, cloneable cancellation token for one read operation. It never
 /// cancels the shared Runner or any other child process.
 #[derive(Clone,Default)]
-pub struct ReadCancellation { cancelled:Arc<AtomicBool> }
+pub struct ReadCancellation(CancelToken);
 impl ReadCancellation {
     pub fn new()->Self { Self::default() }
-    pub fn cancel(&self) { self.cancelled.store(true,Ordering::SeqCst); }
-    pub fn is_cancelled(&self)->bool { self.cancelled.load(Ordering::SeqCst) }
+    pub fn cancel(&self) { self.0.cancel(); }
+    pub fn is_cancelled(&self)->bool { self.0.is_cancelled() }
+}
+impl From<CancelToken> for ReadCancellation {
+    fn from(cancel: CancelToken) -> Self { Self(cancel) }
 }
 pub struct Budget { deadline:Instant }
 impl Budget {

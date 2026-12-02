@@ -9,6 +9,10 @@ mod app_state {
     pub use treering::app_state::*;
 }
 
+mod data {
+    pub use treering::data::*;
+}
+
 mod jobs {
     pub use treering::jobs::*;
 }

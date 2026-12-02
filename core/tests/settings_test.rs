@@ -2,6 +2,7 @@ mod common;
 use common::{TestRepo, TestService};
 use treering_core::{
     git::{DiscoveryEnv, Runner},
+    service::Service,
     types::*,
 };
 use serde_json::{json, Value};
@@ -18,11 +19,11 @@ fn bind(dir: &std::path::Path) -> TestService {
     s
 }
 
-fn get(s: &TestService) -> SettingsResult {
+fn get(s: &Service) -> SettingsResult {
     s.get_settings(GetSettingsRequest { request_id: "g".into() }).unwrap()
 }
 
-fn update(s: &TestService, patch: PreferencesPatch) -> Result<SettingsResult, AppError> {
+fn update(s: &Service, patch: PreferencesPatch) -> Result<SettingsResult, AppError> {
     s.update_settings(UpdateSettingsRequest { request_id: "u".into(), changes: patch })
 }
 
@@ -48,6 +49,22 @@ fn not_bound_is_not_configured() {
     }).unwrap_err();
     assert_eq!(update.code, ErrorCode::NotConfigured);
     assert_eq!(s.data_dir().unwrap_err().code, ErrorCode::NotConfigured);
+}
+
+#[test]
+fn browse_preferences_are_readable_but_cannot_be_saved() {
+    let temp = TestRepo::empty();
+    let writer = bind(&temp.root);
+    update(&writer, patch_timeline(Some(CommitOrder::Topo), None, None)).unwrap();
+    let path = temp.root.join("preferences-v1.json");
+    let before = std::fs::read(&path).unwrap();
+    let browse = Service::new(Runner::new(), env());
+    browse.bind_data_dir_read_only(temp.root.clone()).unwrap();
+    assert_eq!(get(&browse).preferences.timeline.commit_order, CommitOrder::Topo);
+    let result = update(&browse, patch_timeline(Some(CommitOrder::Date), None, None));
+    assert_eq!(std::fs::read(&path).unwrap(), before, "browsing must not change preferences");
+    assert_eq!(result.unwrap_err().code, ErrorCode::PermissionDenied);
+    assert_eq!(get(&browse).preferences.timeline.commit_order, CommitOrder::Topo);
 }
 
 #[test]

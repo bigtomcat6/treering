@@ -74,10 +74,18 @@ cargo test --workspace --locked
 for the host are not the ones under test. The fixture Git must be **2.47** or
 newer. Run the headless suite with `DISPLAY` and `WAYLAND_DISPLAY` unset.
 
-Run the desktop app against a repository:
+Run the desktop app:
 
 ```sh
-cargo run -p treering --locked -- /path/to/repository
+cargo run -p treering --locked
+```
+
+Without an argument, TreeRing loads the saved project folders and shows them in
+the sidebar. A path argument registers that folder as a project, scans it and
+opens the repository only when the folder itself is the repository root:
+
+```sh
+cargo run -p treering --locked -- /path/to/folder-or-repository
 ```
 
 ## Identifiers and data locations

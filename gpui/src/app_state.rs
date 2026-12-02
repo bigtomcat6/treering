@@ -50,6 +50,10 @@ pub struct ContextTarget {
 /// this entity; no panel holds another panel's entity.
 pub struct AppState {
     path: PathBuf,
+    has_repo: bool,
+    startup_path: Option<PathBuf>,
+    startup_error: Option<String>,
+    auto_load_projects: bool,
     repo_epoch: u64,
     selected_oid: Option<String>,
     selection_epoch: u64,
@@ -64,9 +68,43 @@ pub struct AppState {
 impl EventEmitter<ContextTarget> for AppState {}
 
 impl AppState {
+    /// Open a window around a repository that is already known.
     pub fn new(path: PathBuf, jobs: Jobs, _cx: &mut Context<Self>) -> Self {
+        Self::with_startup(path, true, None, true, jobs)
+    }
+
+    /// Window construction with an explicit project-autoload policy. Production
+    /// windows load the saved list; graph/feature test windows do not open the
+    /// user's application-data directory.
+    pub(crate) fn new_window(
+        path: PathBuf,
+        auto_load_projects: bool,
+        jobs: Jobs,
+        _cx: &mut Context<Self>,
+    ) -> Self {
+        Self::with_startup(path, true, None, auto_load_projects, jobs)
+    }
+
+    /// Open a window before a repository is selected. `startup` is an optional
+    /// command-line project folder for the sidebar to register; the graph stays
+    /// in its empty-selection state until a repository is opened.
+    pub fn new_launch(startup: Option<PathBuf>, jobs: Jobs, _cx: &mut Context<Self>) -> Self {
+        Self::with_startup(PathBuf::new(), false, startup, true, jobs)
+    }
+
+    fn with_startup(
+        path: PathBuf,
+        has_repo: bool,
+        startup_path: Option<PathBuf>,
+        auto_load_projects: bool,
+        jobs: Jobs,
+    ) -> Self {
         Self {
             path,
+            has_repo,
+            startup_path,
+            startup_error: None,
+            auto_load_projects,
             repo_epoch: 1,
             selected_oid: None,
             selection_epoch: 0,
@@ -81,6 +119,32 @@ impl AppState {
 
     pub fn requested_path(&self) -> &Path {
         &self.path
+    }
+
+    pub fn has_repo(&self) -> bool {
+        self.has_repo
+    }
+
+    /// Production windows load the saved project list as soon as they mount.
+    /// Narrow feature and graph tests construct the state without that owner.
+    pub fn should_auto_load_projects(&self) -> bool {
+        self.auto_load_projects
+    }
+
+    /// The optional command-line project folder. The sidebar consumes it once.
+    pub fn startup_path(&self) -> Option<&Path> {
+        self.startup_path.as_deref()
+    }
+
+    /// Why the command-line project folder could not be registered. The graph
+    /// area shows this while no repository is selected.
+    pub fn startup_error(&self) -> Option<&str> {
+        self.startup_error.as_deref()
+    }
+
+    pub fn report_startup_error(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
+        self.startup_error = Some(message.into());
+        cx.notify();
     }
 
     pub fn jobs(&self) -> Jobs {
@@ -122,10 +186,12 @@ impl AppState {
     /// Switch repositories. This clears the graph and selection (reporting the
     /// new empty identity); an unchanged path is a no-op.
     pub fn open_repo(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        if path == self.path {
+        if self.has_repo && path == self.path {
             return;
         }
         self.path = path;
+        self.has_repo = true;
+        self.startup_error = None;
         self.repo_epoch = self.repo_epoch.wrapping_add(1);
         self.graph_revision = self.graph_revision.wrapping_add(1);
         self.graph = None;
@@ -136,6 +202,9 @@ impl AppState {
     /// Reload the current request. The previous snapshot is invalidated, but the
     /// selected OID is retained until publication resolves it in the new graph.
     pub fn refresh_graph(&mut self, cx: &mut Context<Self>) {
+        if !self.has_repo {
+            return;
+        }
         self.graph_revision = self.graph_revision.wrapping_add(1);
         self.graph = None;
         cx.notify();
@@ -144,7 +213,7 @@ impl AppState {
     /// Replace the request and reload. Like a refresh, the previous OID is kept
     /// until publication.
     pub fn set_graph_query(&mut self, query: GraphQuery, cx: &mut Context<Self>) {
-        if query == self.graph_query {
+        if !self.has_repo || query == self.graph_query {
             return;
         }
         self.graph_query = query;
