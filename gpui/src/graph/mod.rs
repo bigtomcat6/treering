@@ -1,5 +1,33 @@
 //! The commit graph view. It owns scrolling, focus, loading/error presentation
 //! and bounded painting, and reads/writes selection only through `AppState`.
+//!
+//! T6-owned integration point (pending lands): do not call AppState methods that
+//! do not exist yet. When T6 lands, `GraphView` entrypoints claim/release
+//! around the real worker as follows:
+//!   * `start_load(revision)` first reads AppState revision and calls
+//!     `AppState::begin_graph_load(revision)` in the same read; a `None` return
+//!     means there is no retained load for this view to own and `start_load`
+//     must not start a worker itself. A `Some(count)` return claims the load:
+//!     use that count as the `LoadGraphRequest::Load` count (a refresh retains
+//!     the requested count instead of recomputing `preferences.paging.initial_count`).
+//!   * On a current terminal success, publish through the retained AppState
+//!     methods (`publish_session_graph`/`publish_graph`); T6 settles one deferred
+//!     notification afterward. The view observer adopts the new graph `Arc` even
+//!     at the same revision (`Arc::ptr_eq` branch below) so matching-prefix
+//!     appends preserve offset/selection without a revision bump.
+//!   * On a current failure, call `AppState::fail_graph_load(revision, reason,
+//!     cx)`; if it returns true the visible page stays and the failure is shown
+//!     as the retry row; if false, fall back to `LoadState::Failed`. The view
+//!     must never clear its rows before calling it.
+//!   * Release is handled by invalidating/dropping the `JobSlot`; no additional
+//!     claim-release call is taken unless the final T6 contract specifies one.
+//!   * `finish_action(repo_epoch, refresh_needed, cx)` is owned by AppState/actions
+//!     and is never called from `graph/**`; when it triggers a refresh revision,
+//!     the existing same-repository retention path below handles it.
+//!   * `emit_row_context(revision, RowTarget, raw_ref, position)` and exact
+//!     retained synthetic-target membership in `select_target` remain pending
+//!     shared followups; until they land, stash/uncommitted rows emit no commit
+//!     identity and a stash row selects its stable underlying commit OID.
 
 mod render;
 pub mod rows;
@@ -345,6 +373,10 @@ impl GraphView {
                     state.repo_epoch(),
                 )
             });
+        // Claim point for the pending T6 hook: once
+        // `AppState::begin_graph_load(revision) -> Option<usize>` lands, this
+        // read returns the retained requested count (refresh) or `None` when
+        // no worker should start. Today the view owns the count itself.
         self.state = LoadState::Loading {
             path: label.clone(),
         };
@@ -458,6 +490,13 @@ impl GraphView {
     }
 
     fn fail_load(&mut self, path: String, error: String, cx: &mut Context<Self>) {
+        // Failure-release point for the pending T6 hook: once
+        // `AppState::fail_graph_load(revision, reason, cx) -> bool` lands, a
+        // current failure calls it first. `true` means the visible page and its
+        // rows stay, so this view must not replace them with
+        // `LoadState::Failed`; `false` keeps today's whole-view failure. Until
+        // the hook exists there is no retained-page failure source, so the
+        // whole-view path is the only truthful presentation.
         self.state = LoadState::Failed { path, error };
         cx.notify();
     }
