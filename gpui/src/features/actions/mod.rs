@@ -6,7 +6,12 @@ mod controller;
 mod copy;
 mod engine;
 mod menu;
-mod text_field;
+
+// The shared text field moved to `crate::widgets::TextInput`. It keeps its old
+// actions-local name so every actions call site continues to compile unchanged.
+mod text_field {
+    pub(super) use crate::widgets::TextInput as TextField;
+}
 
 #[cfg(test)]
 #[allow(dead_code)]
