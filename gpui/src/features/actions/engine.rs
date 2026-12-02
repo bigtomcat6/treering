@@ -275,10 +275,17 @@ impl ActionEngine {
         let Some(commit_oid) = target.commit_oid() else {
             return Err(stale());
         };
+        // The displayed badge must be the exact captured native ref. The only
+        // bridge to its raw ref id is the narrow repo/query-scoped accessor on
+        // the retained snapshot; display strings never authorize a target.
+        let captured = session
+            .retained_native_refs(&repo.repo_id, query_id)
+            .map_err(|_| stale())?;
         let target_ref_id = match (target.raw_ref.as_deref(), displayed) {
             (Some(raw), Some(badge))
                 if badge.raw_name == raw
-                    && badge.commit_oid.as_deref() == Some(commit_oid) =>
+                    && badge.commit_oid.as_deref() == Some(commit_oid)
+                    && captured.contains(&badge) =>
             {
                 Some(
                     session
