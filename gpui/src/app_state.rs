@@ -996,7 +996,9 @@ impl AppState {
         true
     }
 
-    pub(crate) fn action_target_is_current(&self, intent: &ActionIntent) -> bool {
+    /// Whether the exact repo epoch, graph revision and target commit still
+    /// match the displayed snapshot. This only reads state and never notifies.
+    pub fn action_target_is_current(&self, intent: &ActionIntent) -> bool {
         self.repo_epoch == intent.repo_epoch && self.graph_revision == intent.graph_revision
             && self.core_graph.as_ref().is_some_and(|graph| {
                 intent.target.commit_oid().is_some_and(|oid| graph.commits.iter().any(|c| c.hash == oid))
