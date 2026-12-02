@@ -11,6 +11,13 @@ impl CancelToken {
     pub fn is_cancelled(&self) -> bool { self.0.load(std::sync::atomic::Ordering::SeqCst) }
 }
 
+pub(crate) fn check_read_cancel(cancel:Option<&CancelToken>)->Result<(),crate::types::AppError> {
+    if cancel.is_some_and(CancelToken::is_cancelled) {
+        return Err(crate::session::error(crate::types::ErrorCode::Cancelled,"读取已取消"));
+    }
+    Ok(())
+}
+
 /// Limits one action process. `local()` matches the SP1 defaults.
 #[derive(Clone, Copy)]
 pub struct OpPolicy { pub timeout: std::time::Duration, pub stdout_cap: usize, pub stderr_cap: usize }

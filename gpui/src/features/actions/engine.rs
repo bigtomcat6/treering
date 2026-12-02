@@ -168,6 +168,38 @@ fn stale() -> AppError {
 }
 
 impl PreparedAction {
+    /// Translate only the local actions the existing owner can present and
+    /// confirm. Remote extensions of otherwise local actions are not supported.
+    pub(super) fn localize(&self, action: Action) -> Result<LocalAction, AppError> {
+        let raw = |id: &str| {
+            if self.target_ref_id.as_deref() != Some(id) { return Err(stale()); }
+            self.target.raw_ref.clone().ok_or_else(stale)
+        };
+        let target = |target: ActionTarget| match target {
+            ActionTarget::Ref { ref_id } => Ok(LocalTarget::Ref(raw(&ref_id)?)),
+            ActionTarget::Commit { oid } => Ok(LocalTarget::Commit(oid)),
+        };
+        let local = match action {
+            Action::CheckoutBranch { ref_id, pull_afterwards: None } => LocalAction::CheckoutBranch { raw_ref: raw(&ref_id)? },
+            Action::CheckoutRemoteBranch { ref_id, branch_name } => LocalAction::CheckoutRemoteBranch { raw_ref: raw(&ref_id)?, branch_name },
+            Action::CreateBranch { name, target_oid, checkout, .. } => LocalAction::CreateBranch { name, target_oid, checkout, force: false },
+            Action::RenameBranch { ref_id, new_name } => LocalAction::RenameBranch { raw_ref: raw(&ref_id)?, new_name },
+            Action::DeleteBranch { ref_id, delete_on_remotes, .. } if delete_on_remotes.is_empty() => LocalAction::DeleteBranch { raw_ref: raw(&ref_id)?, force: false },
+            Action::Merge { target: end, no_fast_forward, squash, no_commit } => LocalAction::Merge { target: target(end)?, no_fast_forward, squash, no_commit },
+            Action::Rebase { target: end, ignore_date } => LocalAction::Rebase { target: target(end)?, ignore_date },
+            Action::CheckoutCommit { oid } => LocalAction::CheckoutCommit { oid },
+            Action::CherryPick { oid, parent_index, record_origin, no_commit } => LocalAction::CherryPick { oid, parent_index, record_origin, no_commit },
+            Action::Revert { oid, parent_index } => LocalAction::Revert { oid, parent_index },
+            Action::ResetBranch { oid, mode } => LocalAction::ResetBranch { oid, mode },
+            Action::AddTag { name, target_oid, tag_type, message, push_to_remote: None, skip_remote_check: false, .. } => LocalAction::AddTag { name, target_oid, tag_type, message, force: false },
+            Action::DeleteTag { ref_id, delete_on_remote: None } => LocalAction::DeleteTag { raw_ref: raw(&ref_id)? },
+            _ => return Err(AppError::new("", ErrorCode::InvalidRequest, "This action is not supported by the actions panel.", false)),
+        };
+        // A prefill provides values, never trust or force consent.
+        self.verify_intent(&local)?;
+        Ok(local)
+    }
+
     /// The exact target shown by the confirmation must still be the intent's
     /// target. This is a comparison against the retained snapshot, never a new
     /// repository read.

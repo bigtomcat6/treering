@@ -773,21 +773,15 @@ impl FindBar {
 
     fn select_branch(&mut self, raw: Option<Vec<u8>>, cx: &mut Context<Self>) {
         self.branch_menu_open = false;
-        self.branch_filter = raw;
         let query = self
             .app
             .read_with(cx, |state, _| {
                 let mut query = state.graph_query().clone();
-                query.branches = self.branch_filter.as_ref().map(|raw| vec![raw.clone()]);
+                query.branches = raw.as_ref().map(|raw| vec![raw.clone()]);
                 query
             });
-        let changed = self
-            .app
-            .read_with(cx, |state, _| state.graph_query() != &query);
-        if changed {
-            self.app.update(cx, |state, cx| {
-                state.set_graph_query(query, cx);
-            });
+        if self.app.update(cx, |state, cx| state.set_graph_query(query, cx)) {
+            self.branch_filter = raw;
         }
         self.sync(cx);
         cx.notify();

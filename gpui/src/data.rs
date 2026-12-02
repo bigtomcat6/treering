@@ -155,21 +155,14 @@ fn label_kind(kind: RefType) -> RefKind {
     }
 }
 
-fn kind_key(kind: RefType) -> u8 {
-    match kind {
-        RefType::Head => 0,
-        RefType::Remote => 1,
-        RefType::Tag => 2,
-    }
-}
-
 fn commit_rows_from_result(
     result: &GraphResult,
     native_refs: &[NativeRef],
 ) -> Result<Vec<CommitRow>, String> {
-    let native_by_name = native_refs
+    let native_by_id = result.refs
         .iter()
-        .map(|reference| ((reference.name.clone(), kind_key(reference.kind)), reference))
+        .zip(native_refs)
+        .map(|(reference, native)| (reference.ref_id.as_str(), native))
         .collect::<HashMap<_, _>>();
     let mut rows = Vec::with_capacity(result.commits.len());
     for commit in &result.commits {
@@ -182,8 +175,8 @@ fn commit_rows_from_result(
             });
         }
         for label in &commit.labels {
-            let raw_name = native_by_name
-                .get(&(label.name.clone(), kind_key(label.kind)))
+            let raw_name = native_by_id
+                .get(label.ref_id.as_str())
                 .map(|native| native.raw_name.clone());
             refs.push(RefLabel {
                 name: label.name.clone(),

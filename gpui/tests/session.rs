@@ -146,6 +146,239 @@ fn settle_graph(state: &gpui::Entity<AppState>, cx: &mut VisualTestContext) {
     }
 }
 
+fn settle_t5_graph(window: &gpui::Entity<WindowView>, state: &gpui::Entity<AppState>, cx: &mut VisualTestContext) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !state.read_with(cx, |state, _| state.graph().is_some()) {
+        let graph = window.read_with(cx, |v, _| v.graph());
+        graph.read_with(cx, |g, _| assert!(g.load_error().is_none(), "graph error: {:?}", g.load_error()));
+        assert!(Instant::now() < deadline, "no graph: {:?}", state.read_with(cx, |s, _| (s.has_repo(), s.startup_error().map(str::to_owned), s.status().cloned())));
+        cx.executor().advance_clock(Duration::from_millis(20));
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[gpui::test]
+fn t5_live_find_selects_exact_refs_and_rebinds_on_reload(cx: &mut TestAppContext) {
+    let _lock = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let temp = TempDir::new("exact-refs");
+    let repo = temp.0.join("repo");
+    init_repo(&repo, &temp.0, 3);
+    let parent = git(&repo, &temp.0, &["rev-parse", "HEAD^" ]);
+    let root = git(&repo, &temp.0, &["rev-parse", "HEAD^^" ]);
+    let tip = git(&repo, &temp.0, &["rev-parse", "HEAD"]);
+    git(&repo, &temp.0, &["branch", "feature/topic", &parent]);
+    git(&repo, &temp.0, &["branch", "topic", &tip]);
+    git(&repo, &temp.0, &["update-ref", "refs/remotes/origin/feature/topic", &root]);
+    git(&repo, &temp.0, &["tag", "feature/topic", &tip]);
+    let session = CoreSession::open_in(temp.0.join("data")).unwrap();
+    let jobs = Jobs::default();
+    let (window, cx) = cx.add_window_view(|window, cx| {
+        WindowView::new_launch_with_session(Some(repo.clone()), session.clone(), jobs.clone(), window, cx)
+    });
+    let state = window.read_with(cx, |view, _| view.state());
+    settle_t5_graph(&window, &state, cx);
+    let click = |cx: &mut VisualTestContext, selector| {
+        let bounds = cx.debug_bounds(selector).unwrap_or_else(|| panic!("missing {selector}"));
+        cx.simulate_click(bounds.center(), Modifiers::none());
+        cx.run_until_parked();
+    };
+    for (selector, oid) in [
+        ("find-branch-option-refs/heads/feature/topic", &parent),
+        ("find-branch-option-refs/remotes/origin/feature/topic", &root),
+        ("find-branch-option-refs/tags/feature/topic", &tip),
+    ] {
+        click(cx, "find-branch-toggle");
+        click(cx, selector);
+        settle_t5_graph(&window, &state, cx);
+        let selected = state.read_with(cx, |s, _| {
+            let graph = s.core_graph().unwrap();
+            assert_eq!(&graph.commits[0].hash, oid);
+            let treering_core::types::EffectiveSelection::Branches { ref_ids, .. } = &graph.selection else { panic!("not filtered") };
+            assert_eq!(ref_ids.len(), 1);
+            assert_eq!(&graph.refs.iter().find(|r| r.ref_id == ref_ids[0]).unwrap().r#type,
+                &s.native_refs().iter().find(|r| r.raw_name == selector.trim_start_matches("find-branch-option-").as_bytes()).unwrap().kind);
+            (graph.query_id.clone(), ref_ids[0].clone())
+        });
+        state.update(cx, |s, cx| s.refresh_graph(cx));
+        settle_t5_graph(&window, &state, cx);
+        state.read_with(cx, |s, _| {
+            let graph = s.core_graph().unwrap();
+            assert_ne!(graph.query_id, selected.0);
+            assert_eq!(&graph.commits[0].hash, oid);
+            let treering_core::types::EffectiveSelection::Branches { ref_ids, .. } = &graph.selection else { panic!("not filtered") };
+            assert_ne!(ref_ids, &[selected.1]);
+        });
+    }
+    jobs.join_after_exit();
+    session.shutdown();
+}
+
+#[gpui::test]
+fn t5_action_intents_reach_existing_dialog_without_implicit_consent(cx: &mut TestAppContext) {
+    use treering::app_state::{ActionIntent, RowTarget};
+    use treering_core::types::{Action, ResetMode};
+    let _lock = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let temp = TempDir::new("intents");
+    let repo = temp.0.join("repo");
+    init_repo(&repo, &temp.0, 2);
+    let session = CoreSession::open_in(temp.0.join("data")).unwrap();
+    session.install_user_env();
+    let jobs = Jobs::default();
+    let (window, cx) = cx.add_window_view(|window, cx| {
+        WindowView::new_launch_with_session(Some(repo.clone()), session.clone(), jobs.clone(), window, cx)
+    });
+    let state = window.read_with(cx, |view, _| view.state());
+    settle_t5_graph(&window, &state, cx);
+    let request = |state: &AppState, needs_dialog, action| ActionIntent {
+        repo_epoch: state.repo_epoch(), graph_revision: state.graph_revision(),
+        target: RowTarget::Commit { oid: state.core_graph().unwrap().commits[1].hash.clone() },
+        description: "Fixture intent".into(), needs_dialog, action,
+    };
+    let parent = git(&repo, &temp.0, &["rev-parse", "HEAD^"]);
+    let head = git(&repo, &temp.0, &["rev-parse", "HEAD"]);
+    let mut stale = state.read_with(cx, |s, _| request(s, true, Action::CheckoutCommit { oid: parent.clone() }));
+    stale.graph_revision += 1;
+    assert!(!state.update(cx, |s, cx| s.request_action(stale, cx)));
+    let unsupported = state.read_with(cx, |s, _| request(s, false, Action::DropCommit { oid: parent.clone() }));
+    state.update(cx, |s, cx| s.request_action(unsupported, cx));
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !jobs.is_finished() {
+        assert!(Instant::now() < deadline);
+        cx.executor().advance_clock(Duration::from_millis(20));
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    cx.executor().advance_clock(Duration::from_millis(20));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("treering-action-dialog").is_none());
+    let click = |cx: &mut VisualTestContext, selector| {
+        let bounds = cx.debug_bounds(selector).unwrap_or_else(|| panic!("missing {selector}"));
+        cx.simulate_click(bounds.center(), Modifiers::none());
+        cx.run_until_parked();
+    };
+    for (needs_dialog, action) in [
+        (false, Action::ResetBranch { oid: parent.clone(), mode: ResetMode::Hard }),
+        (true, Action::CreateBranch { name: "prefilled".into(), target_oid: parent.clone(), checkout: false, force: false }),
+    ] {
+        let intent = state.read_with(cx, |s, _| request(s, needs_dialog, action));
+        assert!(state.update(cx, |s, cx| s.request_action(intent, cx)));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while cx.debug_bounds("treering-action-dialog").is_none() {
+            assert!(Instant::now() < deadline, "the actions owner did not show the required dialog");
+            cx.executor().advance_clock(Duration::from_millis(20));
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(git(&repo, &temp.0, &["rev-parse", "HEAD"]), head);
+        assert_eq!(git(&repo, &temp.0, &["branch", "--list", "prefilled"]), "");
+        click(cx, "treering-action-submit");
+        assert!(!state.read_with(cx, |s, _| s.action_running()), "submit without trust must never start Git");
+        if !needs_dialog {
+            click(cx, "treering-action-cancel");
+        } else {
+            click(cx, "treering-action-trust");
+            click(cx, "treering-action-submit");
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while state.read_with(cx, |s, _| s.action_running()) {
+                assert!(Instant::now() < deadline, "confirmed prefilled action did not finish");
+                cx.executor().advance_clock(Duration::from_millis(20));
+                cx.run_until_parked();
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(git(&repo, &temp.0, &["rev-parse", "refs/heads/prefilled"]), parent);
+        }
+    }
+    jobs.join_after_exit();
+    session.shutdown();
+}
+
+#[gpui::test]
+fn t5_reclick_displayed_repo_supersedes_switch_before_admission(cx: &mut TestAppContext) {
+    use treering_core::service::project_tree_test_support::{active_snapshot, before_open};
+    let _lock = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let temp = TempDir::new("latest-open");
+    let a = temp.0.join("a");
+    let b = temp.0.join("b");
+    init_repo(&a, &temp.0, 1);
+    init_repo(&b, &temp.0, 1);
+    let session = CoreSession::open_in(temp.0.join("data")).unwrap();
+    let (_, b_leaf) = open_registered(&session, &b).unwrap();
+    let (a_id, a_leaf) = open_registered(&session, &a).unwrap();
+    let service = session.service();
+    let list = service.list_projects(&service.begin_project_operation().unwrap(), None).unwrap();
+    let selector = |root: &Path, leaf: &str| -> (&'static str, &'static str) {
+        let project = list.list.projects.iter().find(|p| p.display_path == root.display().to_string()).unwrap();
+        (Box::leak(format!("treering-project-tree-project-{}", project.project_id).into_boxed_str()),
+         Box::leak(format!("treering-project-tree-repo-{}-{leaf}", project.project_id).into_boxed_str()))
+    };
+    let (a_project, a_row) = selector(&a, &a_leaf);
+    let (b_project, b_row) = selector(&b, &b_leaf);
+    let jobs = Jobs::default();
+    let (window, cx) = cx.add_window_view(|window, cx| {
+        WindowView::new_launch_with_session(None, session.clone(), jobs.clone(), window, cx)
+    });
+    let state = window.read_with(cx, |v, _| v.state());
+    state.update(cx, |s, cx| s.open_session_repo(a.clone(), a_id.clone(), None, cx));
+    let click = |cx: &mut VisualTestContext, selector| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while cx.debug_bounds(selector).is_none() {
+            assert!(Instant::now() < deadline, "missing {selector}");
+            cx.executor().advance_clock(Duration::from_millis(20));
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let bounds = cx.debug_bounds(selector).unwrap();
+        cx.simulate_click(bounds.center(), Modifiers::none());
+        cx.run_until_parked();
+    };
+    click(cx, a_project);
+    click(cx, b_project);
+    settle_t5_graph(&window, &state, cx);
+    let revision = state.read_with(cx, |s, _| s.graph_revision());
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    before_open(service, move || { entered_tx.send(()).unwrap(); let _ = release_rx.recv_timeout(Duration::from_secs(5)); });
+    click(cx, b_row);
+    entered_rx.recv_timeout(Duration::from_secs(3)).expect("B open worker reached the pre-lease gate");
+    click(cx, a_row);
+    release_tx.send(()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !jobs.is_finished() {
+        assert!(Instant::now() < deadline, "open or refresh did not finish");
+        cx.executor().advance_clock(Duration::from_millis(20));
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    cx.executor().advance_clock(Duration::from_millis(20));
+    cx.run_until_parked();
+    assert_eq!(active_snapshot(service).unwrap().1.as_deref(), Some(a_id.as_str()));
+    assert_eq!(state.read_with(cx, |s, _| s.requested_path().to_path_buf()), a);
+    assert!(state.read_with(cx, |s, _| s.graph_revision()) > revision);
+    jobs.join_after_exit();
+    session.shutdown();
+}
+
+#[gpui::test]
+fn t5_read_only_action_request_is_refused_before_dispatch(cx: &mut TestAppContext) {
+    use treering::app_state::{ActionIntent, RowTarget};
+    let _lock = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let temp = TempDir::new("read-only-action");
+    let data = temp.0.join("data");
+    let writer = CoreSession::open_in(data.clone()).unwrap();
+    let reader = CoreSession::open_in(data).unwrap();
+    let state = cx.new(|cx| AppState::new_launch_with_session(None, reader.clone(), Jobs::default(), cx));
+    assert!(!state.update(cx, |s, cx| s.request_action(ActionIntent {
+        repo_epoch: s.repo_epoch(), graph_revision: s.graph_revision(),
+        action: treering_core::types::Action::CheckoutCommit { oid: "0".repeat(40) },
+        target: RowTarget::Commit { oid: "0".repeat(40) },
+        description: "Read-only checkout".into(), needs_dialog: true,
+    }, cx)));
+    assert!(state.read_with(cx, |s, _| s.status().unwrap().text.contains("another instance")));
+    reader.shutdown();
+    writer.shutdown();
+}
+
 #[test]
 fn session_opens_and_closes_a_fresh_data_directory() {
     let _lock = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());

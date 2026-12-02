@@ -89,6 +89,9 @@ fn resolve_selection(refs:&GraphRefs,selection:&PendingSelection,options:&GraphO
         PendingSelection::Head=>Ok((GraphFlags{kind:SelectionKind::Head,selected:vec![],globs:vec![],reflog},graph_roots(refs,RootSelection::Head,options),vec![])),
         PendingSelection::Branches {raw,names,globs}=>{
             let (selected,warnings)=resolve_branch_names(refs,raw,names);
+            if raw.iter().any(|reference| !selected.contains(reference)) {
+                return Err(error(ErrorCode::InvalidRef,"Selected reference no longer exists"));
+            }
             let roots=graph_roots(refs,RootSelection::Branches(&selected),options);
             Ok((GraphFlags{kind:SelectionKind::Branches,selected,globs:globs.clone(),reflog},roots,warnings))
         },
@@ -99,7 +102,7 @@ impl Service {
     /// Replace the active watcher after `set_repo` published `repo_id`. The
     /// session lock is only held for the short binding checks and the final
     /// install; stopping the old watcher joins its thread without it.
-    pub(super) fn restart_watcher(&self,repo_id:&str) {
+    pub fn restart_watcher(&self,repo_id:&str) {
         let repo=match self.lock().and_then(|s|s.repo_binding(repo_id)) {Ok(repo)=>repo,Err(_)=>return};
         let paths=WatchPaths {root:repo.root.clone(),git_dir:repo.git_dir.clone(),common_dir:repo.common_dir.clone()};
         let mut watcher=self.watcher.lock().unwrap_or_else(|p|p.into_inner());
@@ -161,33 +164,38 @@ impl Service {
         attach(result,&request_id)
     }
     pub fn load_graph(&self, request:LoadGraphRequest)->Result<GraphResult,AppError> {
-        self.load_graph_with(request,&self.runner,None)
+        self.load_graph_with(request,&self.runner,None,&[])
     }
     /// Cancellable graph read. The job token owns a dedicated read runner, so a
     /// superseded graph read can stop its own Git children without shutting down
     /// the shared runner or another window's read.
     pub fn load_graph_cancellable(&self, request:LoadGraphRequest, cancel:CancelToken)->Result<GraphResult,AppError> {
-        let reads=Runner::for_cancellable_read(cancel.clone());
-        let result=self.load_graph_with(request,&reads,Some(&cancel));
-        reads.shutdown();
-        result
+        self.load_graph_for_retained_refs(request,&[],cancel)
     }
-    fn load_graph_with(&self, request:LoadGraphRequest, reads:&Runner, cancel:Option<&CancelToken>)->Result<GraphResult,AppError> {
+    /// Desktop reloads carry exact ref bytes captured from their prior page.
+    /// Rebind against the active catalog at admission, not a guessed short name.
+    pub fn load_graph_for_retained_refs(&self, request:LoadGraphRequest, retained_raw:&[Vec<u8>], cancel:CancelToken)->Result<GraphResult,AppError> {
+        let reads=Runner::for_cancellable_read(cancel.clone());
+        // The read joins its children. Keep the caller token usable for
+        // projection and layout work in the same job after this call returns.
+        self.load_graph_with(request,&reads,Some(&cancel),retained_raw)
+    }
+    fn load_graph_with(&self, request:LoadGraphRequest, reads:&Runner, cancel:Option<&CancelToken>, retained_raw:&[Vec<u8>])->Result<GraphResult,AppError> {
         let request_id=request.request_id().to_owned();
         let result=(|| {
-            let (lease,git,work)={let mut s=self.lock()?;let git=Self::git(&s)?;let (lease,work)=s.begin_graph(&request)?;(lease,git,work)};
+            let (lease,git,work)={let mut s=self.lock()?;let git=Self::git(&s)?;let (lease,work)=s.begin_graph_read(&request,cancel,retained_raw)?;(lease,git,work)};
             let budget=Budget::with_duration(Duration::from_secs(60));
             let mut metadata_revoked=false;
             let candidate:Result<GraphCandidate,AppError>=(|| {
                 let (repo,refs,roots,flags,options,mut warnings)=match work {
                     GraphWork::Load {repo,selection,options}=>{
-                        self.revalidate_with(reads, &git,&repo,lease.epoch,&budget,&mut metadata_revoked)?;
+                        self.revalidate_with(reads, &git,&repo,lease.epoch,&budget,&mut metadata_revoked,cancel)?;
                         let refs=read_graph_refs(reads,&git,&repo,&budget)?;
                         let (flags,roots,warnings)=resolve_selection(&refs,&selection,&options)?;
                         (repo,refs,roots,flags,options,warnings)
                     },
                     GraphWork::More {repo,refs,roots,flags,options}=>{
-                        self.revalidate_with(reads, &git,&repo,lease.epoch,&budget,&mut metadata_revoked)?;
+                        self.revalidate_with(reads, &git,&repo,lease.epoch,&budget,&mut metadata_revoked,cancel)?;
                         (repo,refs,roots,flags,options,Vec::new())
                     },
                 };
@@ -203,9 +211,8 @@ impl Service {
                 }
                 Ok(GraphCandidate{refs,roots,flags,page,uncommitted,warnings})
             })();
-            let cancelled=cancel.is_some_and(CancelToken::is_cancelled);
             let mut s=self.lock()?;
-            if cancelled {
+            if cancel.is_some_and(CancelToken::is_cancelled) {
                 let _=s.finish_graph(lease,Err(error(ErrorCode::Cancelled,"读取已取消")));
                 return Err(error(ErrorCode::Cancelled,"读取已取消"));
             }
@@ -230,11 +237,11 @@ impl Service {
         let request_id=request.request_id.clone();
         let mut bound_repo:Option<Repo>=None;
         let result=(|| {
-            let (lease,git,repo,work,use_mailmap)={let mut s=self.lock()?;let git=Self::git(&s)?;let (lease,repo,work,use_mailmap)=s.begin_change_details(&request)?;(lease,git,repo,work,use_mailmap)};
+            let (lease,git,repo,work,use_mailmap)={let mut s=self.lock()?;let git=Self::git(&s)?;let (lease,repo,work,use_mailmap)=s.begin_change_details_read(&request,cancel)?;(lease,git,repo,work,use_mailmap)};
             bound_repo=Some(repo.clone());
             let budget=Budget::rpc();let mut metadata_revoked=false;
             let candidate:Result<ChangeCandidate,AppError>=(|| {
-                self.revalidate_with(reads, &git,&repo,lease.epoch,&budget,&mut metadata_revoked)?;
+                self.revalidate_with(reads, &git,&repo,lease.epoch,&budget,&mut metadata_revoked,cancel)?;
                 match work {
                     ChangeWork::Commit {oid}=>{
                         let (data,extra)=read_details_with_extra(reads,&git,&repo,&oid,&budget)?;
@@ -322,9 +329,8 @@ impl Service {
                     },
                 }
             })();
-            let cancelled=cancel.is_some_and(CancelToken::is_cancelled);
             let mut s=self.lock()?;
-            if cancelled {
+            if cancel.is_some_and(CancelToken::is_cancelled) {
                 let _=s.finish_change_details(lease,Err(error(ErrorCode::Cancelled,"读取已取消")));
                 return Err(error(ErrorCode::Cancelled,"读取已取消"));
             }

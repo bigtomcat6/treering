@@ -357,19 +357,6 @@ impl CoreSession {
         Ok(result)
     }
 
-    /// Open one registered repository root through the project store. The
-    /// caller already resolved the project and repository identifiers from a
-    /// validated scan; this never selects a path on its own.
-    pub fn open_project(
-        &self,
-        project_id: &str,
-        repository_id: &str,
-    ) -> Result<treering_core::types::OpenProjectResult, AppError> {
-        let lease = self.service.begin_open(project_id, repository_id)?;
-        self.service
-            .open_project_cancellable(&lease, treering_core::exec::CancelToken::new())
-    }
-
     /// Read one graph page through the session's existing query authority.
     /// Returns the core result (the full accumulated page) for the caller.
     pub fn load_graph(
@@ -464,6 +451,8 @@ pub struct RepoSession {
 /// is still required.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ActionIntent {
+    pub repo_epoch: u64,
+    pub graph_revision: u64,
     pub action: treering_core::types::Action,
     pub target: crate::app_state::RowTarget,
     pub description: String,

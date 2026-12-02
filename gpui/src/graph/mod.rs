@@ -210,7 +210,7 @@ impl GraphView {
     fn start_load(&mut self, revision: u64, cx: &mut Context<Self>) {
         self.load.invalidate();
         self.load_generation = self.load_generation.wrapping_add(1);
-        let (path, query, label, session, repo, request, preferences, repo_epoch) =
+        let (path, query, label, session, repo, request, raw_refs, preferences, repo_epoch) =
             self.app.read_with(cx, |state, _| {
                 (
                     state.requested_path().to_path_buf(),
@@ -219,6 +219,7 @@ impl GraphView {
                     state.session(),
                     state.repo_session().cloned(),
                     state.graph_request().clone(),
+                    state.requested_raw_refs().to_vec(),
                     state.preferences(),
                     state.repo_epoch(),
                 )
@@ -237,15 +238,19 @@ impl GraphView {
                 &jobs,
                 cx,
                 move |cancel| {
-                    let result = session.load_graph(
+                    let mut selection = request.selection.to_core();
+                    if !raw_refs.is_empty() && let treering_core::types::GraphSelection::Branches { ref_ids, .. } = &mut selection {
+                        ref_ids.clear(); // the worker rebinds exact retained bytes against the current catalog
+                    }
+                    let result = session.service().load_graph_for_retained_refs(
                         LoadGraphRequest::Load {
                             request_id: "graph-load".into(),
                             repo_id: repo_id.clone(),
-                            selection: request.selection.to_core(),
+                            selection,
                             options: request.options,
                             count,
                         },
-                        cancel,
+                        &raw_refs, cancel,
                     )?;
                     let refs = session.retained_native_refs(&repo_id, &result.query_id)?;
                     let view = repo_graph_from_result(&result, &refs, &path_label, first_parent)

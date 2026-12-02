@@ -45,7 +45,8 @@ detail entry and is never a production panel.
 ## Core session
 
 `session::CoreSession` is the one application-wide owner of the core `Service`.
-`main` installs it once; windows receive a clone. It binds the application data
+The launch `JobSlot` builds it on a worker, then the window installs it and
+mounts its panels on the foreground. It binds the application data
 directory `io.github.bigtomcat6.treering` and takes the writer lock before binding
 any store.
 
@@ -73,15 +74,19 @@ reapplied.
 ### Repository and graph reads
 
 Opening a repository goes through the project registry:
-`CoreSession::open_project(project_id, repository_id)` returns the core
-`repo_id`. `AppState` retains `RepoSession { repo_id, query_id, generation }`.
+The project tree's worker uses its actual slot token to admit and validate an
+open. Only a delivered candidate may bind the core repo and publish its
+`repo_id` to `AppState` in the same foreground turn. Cancelling, closing the
+window or failing a replacement cannot leave an unpublished binding. Watcher
+setup runs on a separate worker and checks the published repo id.
+`AppState` retains `RepoSession { repo_id, query_id, generation }`.
 `GraphView` reads through `CoreSession::load_graph` with a `Load` request whose
 `count` is `preferences.paging.initial_count`. The session-backed graph request
 always disables stash and uncommitted nodes in this wave.
 
 Each published page retains the exact core `GraphResult` and native ref
 identities. A `More` request reruns the frozen query and is delivered as a full
-accumulated page; the window compares the ordered commit IDs and parent lists
+accumulated page; the worker compares the ordered commit IDs and parent lists
 against the retained prefix. A matching page appends its new rows with the
 streaming layout builder. A mismatch atomically rebuilds the retained layout,
 advances the graph revision and invalidates every target captured against the
@@ -99,7 +104,8 @@ display (including signature state) but never reopens the repository.
 
 Cancellable graph, details and diff variants receive the `JobSlot` token and
 run on a job-owned read runner. Cancelling one job closes only that runner's
-children; the shared runner and other jobs keep running. Old non-cancellable
+children; the shared runner and other jobs keep running. Graph and details
+admission check that token before claiming state. Old non-cancellable
 entrypoints remain for core callers.
 
 ## AppState contract
@@ -125,8 +131,9 @@ Read through getters. Mutate only through:
 - `set_graph_query(query, cx)` and `set_graph_request(GraphRequest, cx)` — replace
   the request, invalidate the snapshot and advance the graph revision.
   `GraphRequest { selection: All | Head | Branches { ref_ids, names, globs },
-  options }` is the v2 request; `set_graph_query` remains the wire-compatible
-  raw-branch form.
+  options }` is the v2 request; `set_graph_query` resolves exact raw refs from
+  the retained catalog. Exact selections rebind across query changes; a missing
+  ref is an error, not a short-name fallback.
 - `selection()` returns a `RowTarget`
   (`Commit { oid } | Stash { stash_id } | Uncommitted`);
   `select_row(graph_revision, row, cx)` and
@@ -146,9 +153,10 @@ Read through getters. Mutate only through:
 - `set_graph_display(display, cx)` and `update_preferences(patch, cx)` — display
   toggles repaint without a core read; read-affecting preference changes
   invalidate and reload the graph. Both emit `PreferencesChanged`.
-- `request_action(ActionIntent, cx)` — emit the prefilled core `Action`, target
-  description and dialog requirement. Only the actions panel may execute it;
-  read-only storage refuses it visibly. The actions panel sets `action_running`.
+- `request_action(ActionIntent, cx)` — emit the prefilled core `Action`, stamped
+  row target, target description and dialog requirement. Only the actions panel
+  may execute supported local writes, after its existing trust/force checks.
+  A false `needs_dialog` is not consent. Read-only storage refuses it visibly.
 - `open_panel(PanelKind::{Preferences, RepositorySettings, About}, cx)` — emits
   the typed open-panel request.
 - `post_status(text, tone, cx)` — publish one line to the window status footer.

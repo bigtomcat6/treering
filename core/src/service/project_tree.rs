@@ -111,6 +111,8 @@ pub(crate) struct TreeService {
     pub(crate) read_only: std::sync::atomic::AtomicBool,
     #[cfg(debug_assertions)]
     pub(crate) test_budget: Mutex<Option<Duration>>,
+    #[cfg(feature = "test-support")]
+    pub(crate) before_open: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 pub(crate) struct DepthChangePlan {
@@ -123,6 +125,8 @@ impl TreeService {
     pub(crate) fn new() -> Self {
         Self {
             paths: Mutex::new(None),
+            #[cfg(feature = "test-support")]
+            before_open: Mutex::new(None),
             init: Mutex::new(InitState::Unbound),
             inner: Mutex::new(TreeInner { store: None, cache: None, last_drop: None }),
             scans: Arc::new(Mutex::new(ScanSlots::default())),
@@ -1841,6 +1845,11 @@ pub mod test_support {
 
     pub fn set_scan_budget(service: &Service, duration: Option<Duration>) {
         *service.tree.test_budget.lock().unwrap_or_else(|p| p.into_inner()) = duration;
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn before_open(service: &Service, hook: impl FnOnce() + Send + 'static) {
+        *service.tree.before_open.lock().unwrap() = Some(Box::new(hook));
     }
 
     pub fn scan_owner(lease: &TreeScanLease) -> u64 {

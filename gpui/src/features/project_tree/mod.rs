@@ -338,7 +338,8 @@ trait ProjectTreeBackend: Send + Sync {
         &self,
         _project_id: &str,
         _repository_id: &str,
-    ) -> Result<Option<treering_core::types::OpenProjectResult>, AppError> {
+        _cancel: CancelToken,
+    ) -> Result<Option<(Arc<Service>, treering_core::service::PreparedProjectOpen)>, AppError> {
         Ok(None)
     }
     /// Whether the store is being browsed without the writer lease.
@@ -626,20 +627,16 @@ impl ProjectTreeBackend for CoreBackend {
         &self,
         project_id: &str,
         repository_id: &str,
-    ) -> Result<Option<treering_core::types::OpenProjectResult>, AppError> {
+        cancel: CancelToken,
+    ) -> Result<Option<(Arc<Service>, treering_core::service::PreparedProjectOpen)>, AppError> {
         self.ensure_initialized()?;
         // A fixture backend may have bound the store without discovering Git
         // yet. This is a read-only probe and is retried only when missing.
-        if self.service.current_git().is_none() {
-            // A production session already bootstrapped. The fixture backend
-            // may not have; retry discovery once before reporting no Git.
+        if self.session.is_none() && !cancel.is_cancelled() && self.service.current_git().is_none() {
             let _ = self.service.bootstrap();
         }
-        let lease = self.service.begin_open(project_id, repository_id)?;
-        Ok(Some(
-            self.service
-                .open_project_cancellable(&lease, CancelToken::new())?,
-        ))
+        let prepared = self.service.prepare_project_open(project_id, repository_id, cancel)?;
+        Ok(Some((self.service.clone(), prepared)))
     }
 
     fn begin_picker(self: Arc<Self>) -> Result<Box<dyn PickLease>, AppError> {
@@ -852,6 +849,7 @@ pub(super) struct ProjectTreePanel {
     pick_override: Option<PathBuf>,
     init_slot: JobSlot,
     open_slot: JobSlot,
+    watch_slot: JobSlot,
     refresh_slot: JobSlot,
     tree_slot: JobSlot,
     action_slot: JobSlot,
@@ -949,6 +947,7 @@ impl ProjectTreePanel {
             pick_override: None,
             init_slot: JobSlot::default(),
             open_slot: JobSlot::default(),
+            watch_slot: JobSlot::default(),
             refresh_slot: JobSlot::default(),
             tree_slot: JobSlot::default(),
             action_slot: JobSlot::default(),
@@ -2239,6 +2238,8 @@ impl ProjectTreePanel {
             .app
             .read_with(cx, |state, _| state.requested_path() == path);
         if same {
+            self.open_slot.invalidate();
+            self.pending_open_repository = None;
             self.app
                 .update(cx, |state, cx| state.refresh_graph(cx));
             if !self.read_only {
@@ -2263,15 +2264,34 @@ impl ProjectTreePanel {
         self.open_slot.start(
             &jobs,
             cx,
-            move |_| backend.open_project(&project, &repository),
+            move |cancel| backend.open_project(&project, &repository, cancel),
             move |panel, result, cx| {
                 panel.pending_open_repository = None;
                 match result {
-                    Ok(Ok(Some(opened))) => {
-                        let repo_id = opened.repo.repo_id.clone();
+                    Ok(Ok(Some((service, candidate)))) => {
+                        if candidate.root() != path {
+                            panel.set_notice("The registered repository path changed. Refresh the project tree and try again.", Tone::Error, cx);
+                            return;
+                        }
+                        if panel.app.read_with(cx, |state, _| state.action_running()) {
+                            panel.set_notice("Wait for the current action before switching repositories.", Tone::Info, cx);
+                            return;
+                        }
+                        let opened = match service.publish_project_open(candidate) {
+                            Ok(opened) => opened,
+                            Err(error) => {
+                                panel.set_notice(format!("Could not open the repository: {}", error.message), Tone::Error, cx);
+                                return;
+                            }
+                        };
+                        let repo_id = opened.repo.repo_id;
                         panel.app.update(cx, |state, cx| {
-                            state.open_session_repo(path.clone(), repo_id, None, cx);
+                            state.open_session_repo(path.clone(), repo_id.clone(), None, cx);
                         });
+                        let jobs = panel.app.read_with(cx, |state, _| state.jobs());
+                        panel.watch_slot.start(&jobs, cx, move |cancel| {
+                            if !cancel.is_cancelled() { service.restart_watcher(&repo_id); }
+                        }, |_, _, _| {});
                         if !panel.read_only {
                             panel.notice = None;
                         }

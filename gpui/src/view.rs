@@ -10,7 +10,7 @@ use gpui::{AnyView, App, Context, Entity, IntoElement, Render, SharedString, Win
 use crate::app_state::AppState;
 use crate::data::RepoGraph;
 use crate::graph::{FOOTER_HEIGHT, GraphView, HEADER_HEIGHT, ROW_HEIGHT};
-use crate::jobs::Jobs;
+use crate::jobs::{JobSlot, Jobs};
 use crate::mounts::Mounts;
 use crate::perf_trace;
 use crate::session::{self, CoreSession};
@@ -38,6 +38,8 @@ pub struct WindowView {
     detail: Option<AnyView>,
     toolbar: Option<AnyView>,
     overlay: Option<AnyView>,
+    startup_slot: JobSlot,
+    mount_pending: bool,
 }
 
 impl WindowView {
@@ -74,25 +76,43 @@ impl WindowView {
         startup: Option<PathBuf>,
         jobs: Jobs,
         window: &mut Window,
-        cx: &mut App,
+        cx: &mut Context<Self>,
     ) -> Self {
-        let (state, session_error) = match session::install(CoreSession::open) {
-            Ok(session) => {
-                session.install_user_env();
-                session.install_askpass();
-                let state = cx.new(|cx| {
-                    AppState::new_launch_with_session(startup, session, jobs.clone(), cx)
-                });
-                (state, None)
-            }
-            Err(error) => (cx.new(|cx| AppState::new_launch(startup, jobs.clone(), cx)), Some(error)),
-        };
-        if let Some(error) = session_error {
-            state.update(cx, |state, cx| {
-                state.mark_session_unavailable(error.message().to_string(), cx)
-            });
+        if let Some(session) = session::installed() {
+            return Self::new_launch_with_session(startup, session, jobs, window, cx);
         }
-        Self::assemble(state, jobs, window, cx)
+        Self::launch_on_worker(startup, jobs, window, cx, || {
+            let session = CoreSession::open()?;
+            session.install_user_env();
+            session.install_askpass();
+            Ok(session)
+        })
+    }
+
+    fn launch_on_worker(
+        startup: Option<PathBuf>, jobs: Jobs, window: &mut Window, cx: &mut Context<Self>,
+        load: impl FnOnce() -> Result<Arc<CoreSession>, session::SessionError> + Send + 'static,
+    ) -> Self {
+        let state = cx.new(|cx| AppState::new_launch(None, jobs.clone(), cx));
+        let mut view = Self::compose(state, jobs.clone(), None, window, cx);
+        let state_jobs = jobs.clone();
+        view.startup_slot.start(&jobs, cx, move |_| load(), move |view, result, cx| {
+            let result = match result {
+                Ok(Ok(session)) => session::install(|| Ok(session)).map_err(|error| error.message().to_string()),
+                Ok(Err(error)) => Err(error.message().to_string()),
+                Err(error) => Err(format!("Unable to start TreeRing: {error:?}")),
+            };
+            view.state.update(cx, |state, cx| {
+                match result {
+                    Ok(session) => *state = AppState::new_launch_with_session(startup, session, state_jobs, cx),
+                    Err(error) => state.mark_session_unavailable(error, cx),
+                }
+                cx.notify();
+            });
+            view.mount_pending = true;
+            cx.notify();
+        });
+        view
     }
 
     /// Production launch with an explicitly owned session. Tests use this to
@@ -132,6 +152,11 @@ impl WindowView {
 
     fn assemble(state: Entity<AppState>, jobs: Jobs, window: &mut Window, cx: &mut App) -> Self {
         let mounts = Mounts::build(state.clone(), window, cx);
+        Self::compose(state, jobs, Some(mounts), window, cx)
+    }
+
+    fn compose(state: Entity<AppState>, jobs: Jobs, mounts: Option<Mounts>, window: &mut Window, cx: &mut App) -> Self {
+        let mounts = mounts.unwrap_or(Mounts { sidebar: None, detail: None, toolbar: None, overlay: None });
         let viewport_height = f32::from(window.viewport_size().height);
         let toolbar_height = if mounts.toolbar.is_some() {
             TOOLBAR_HEIGHT
@@ -149,6 +174,8 @@ impl WindowView {
             detail: mounts.detail,
             toolbar: mounts.toolbar,
             overlay: mounts.overlay,
+            startup_slot: JobSlot::default(),
+            mount_pending: false,
         }
     }
 
@@ -167,6 +194,13 @@ impl WindowView {
 
 impl Render for WindowView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if std::mem::take(&mut self.mount_pending) {
+            let mounts = Mounts::build(self.state.clone(), window, cx);
+            self.sidebar = mounts.sidebar;
+            self.detail = mounts.detail;
+            self.toolbar = mounts.toolbar;
+            self.overlay = mounts.overlay;
+        }
         let toolbar_height = if self.toolbar.is_some() {
             TOOLBAR_HEIGHT
         } else {

@@ -187,6 +187,7 @@ pub struct AppState {
     graph_revision: u64,
     graph_query: GraphQuery,
     graph_request: GraphRequest,
+    requested_raw_refs: Vec<Vec<u8>>,
     display: GraphDisplay,
     display_epoch: u64,
     jobs: Jobs,
@@ -312,6 +313,7 @@ impl AppState {
             graph_revision: 1,
             graph_query,
             graph_request,
+            requested_raw_refs: Vec::new(),
             display,
             display_epoch: 0,
             jobs,
@@ -422,6 +424,10 @@ impl AppState {
         &self.graph_request
     }
 
+    pub(crate) fn requested_raw_refs(&self) -> &[Vec<u8>] {
+        &self.requested_raw_refs
+    }
+
     pub fn selected_oid(&self) -> Option<&str> {
         self.selected_oid.as_deref()
     }
@@ -513,6 +519,7 @@ impl AppState {
         self.graph_revision = self.graph_revision.wrapping_add(1);
         self.graph_query.branches = None;
         self.graph_request.selection = GraphSelectionRequest::All;
+        self.requested_raw_refs.clear();
         self.graph = None;
         self.core_graph = None;
         self.native_refs.clear();
@@ -540,6 +547,7 @@ impl AppState {
         self.graph_revision = self.graph_revision.wrapping_add(1);
         self.graph_query.branches = None;
         self.graph_request.selection = GraphSelectionRequest::All;
+        self.requested_raw_refs.clear();
         self.graph = None;
         self.core_graph = None;
         self.native_refs.clear();
@@ -579,10 +587,22 @@ impl AppState {
 
     /// Replace the request and reload. Like a refresh, the previous target is
     /// kept until publication.
-    pub fn set_graph_query(&mut self, query: GraphQuery, cx: &mut Context<Self>) {
-        if !self.has_repo || query == self.graph_query {
-            return;
+    pub fn set_graph_query(&mut self, query: GraphQuery, cx: &mut Context<Self>) -> bool {
+        if !self.has_repo {
+            return false;
         }
+        if query == self.graph_query { return true; }
+        let raw = query.branches.clone().unwrap_or_default();
+        let selection = if self.repo_session.is_some() && query.branches.is_some() {
+            let ids = self.core_graph.as_ref().and_then(|graph| exact_ref_ids(graph, &self.native_refs, &raw));
+            let Some(ref_ids) = ids.filter(|ids| !ids.is_empty()) else {
+                self.post_status("The selected reference is no longer in this graph.", StatusTone::Error, cx);
+                return false;
+            };
+            GraphSelectionRequest::Branches { ref_ids, names: vec![], globs: vec![] }
+        } else {
+            GraphSelectionRequest::All
+        };
         let mut options = query.options.clone();
         if self.session.is_some() {
             force_session_graph_limits(&mut options);
@@ -591,11 +611,10 @@ impl AppState {
             options: options.clone(),
             branches: query.branches.clone(),
         };
-        self.graph_request = GraphRequest {
-            selection: selection_from_query(&query),
-            options,
-        };
+        self.graph_request = GraphRequest { selection, options };
+        self.requested_raw_refs = raw;
         self.invalidate_request(cx);
+        true
     }
 
     /// Replace the v2 request and reload.
@@ -607,6 +626,20 @@ impl AppState {
         if self.session.is_some() {
             force_session_graph_limits(&mut request.options);
         }
+        let mut raw = Vec::new();
+        if let GraphSelectionRequest::Branches { ref_ids, .. } = &request.selection {
+            for id in ref_ids {
+                let retained = self.core_graph.as_ref().and_then(|graph| {
+                    graph.refs.iter().zip(&self.native_refs).find(|(reference, _)| &reference.ref_id == id)
+                });
+                let Some((_, reference)) = retained else {
+                    self.post_status("The selected reference is no longer in this graph.", StatusTone::Error, cx);
+                    return;
+                };
+                raw.push(reference.raw_name.clone());
+            }
+        }
+        self.requested_raw_refs = raw;
         self.graph_query = GraphQuery {
             options: request.options.clone(),
             branches: None,
@@ -708,6 +741,15 @@ impl AppState {
         if graph_revision != self.graph_revision {
             return false;
         }
+        if !self.requested_raw_refs.is_empty()
+            && let GraphSelectionRequest::Branches { ref_ids, .. } = &mut self.graph_request.selection
+        {
+            let Some(ids) = exact_ref_ids(&loaded.result, &loaded.native_refs, &self.requested_raw_refs) else {
+                self.post_status("The loaded graph does not contain the requested references.", StatusTone::Error, cx);
+                return false;
+            };
+            *ref_ids = ids;
+        }
         if let Some(repo) = self.repo_session.as_mut() {
             repo.query_id = Some(loaded.result.query_id.clone());
         }
@@ -736,6 +778,8 @@ impl AppState {
         let revision = self.graph_revision;
         let generation = repo.generation;
         let repo_id = repo.repo_id.clone();
+        let Some(current) = self.graph.clone() else { return false; };
+        let first_parent = self.graph_request.options.first_parent;
         self.loading_more = true;
         cx.notify();
         self.more_slot.start(
@@ -748,9 +792,15 @@ impl AppState {
                     query_id: query_id.clone(),
                     count,
                 };
-                let result = session.load_graph(request, cancel)?;
-                let refs = session.retained_native_refs(&repo_id, &result.query_id)?;
-                Ok::<_, treering_core::types::AppError>((result, refs))
+                let result = session.load_graph(request, cancel.clone()).map_err(|e| e.message)?;
+                if cancel.is_cancelled() { return Err("Graph paging cancelled".to_string()); }
+                let refs = session.retained_native_refs(&repo_id, &result.query_id).map_err(|e| e.message)?;
+                let (view, replaced) = match append_graph_page(&current, &result, &refs, first_parent)? {
+                    Some(appended) => (appended, false),
+                    None => (repo_graph_from_result(&result, &refs, &current.path, first_parent)?, true),
+                };
+                if cancel.is_cancelled() { return Err("Graph paging cancelled".to_string()); }
+                Ok((LoadedGraph { view, result: Arc::new(result), native_refs: refs }, replaced))
             },
             move |state, result, cx| state.apply_more(revision, generation, result, cx),
         );
@@ -761,7 +811,7 @@ impl AppState {
         &mut self,
         revision: u64,
         generation: u64,
-        result: Result<Result<(GraphResult, Vec<NativeRef>), treering_core::types::AppError>, crate::jobs::JobError>,
+        result: Result<Result<(LoadedGraph, bool), String>, crate::jobs::JobError>,
         cx: &mut Context<Self>,
     ) {
         if revision != self.graph_revision
@@ -770,10 +820,10 @@ impl AppState {
             return;
         }
         self.loading_more = false;
-        let (result, refs) = match result {
+        let (loaded, replaced) = match result {
             Ok(Ok(value)) => value,
             Ok(Err(error)) => {
-                self.post_status(format!("Unable to load more commits: {}", error.message), StatusTone::Error, cx);
+                self.post_status(format!("Unable to load more commits: {error}"), StatusTone::Error, cx);
                 return;
             }
             Err(error) => {
@@ -781,39 +831,11 @@ impl AppState {
                 return;
             }
         };
-        let Some(current) = self.graph.clone() else {
-            return;
-        };
-        let first_parent = self.graph_request.options.first_parent;
-        match append_graph_page(&current, &result, &refs, first_parent) {
-            Ok(Some(appended)) => {
-                self.more_available = result.more_commits_available;
-                self.limit_reached = result.limit_reached;
-                self.native_refs = refs;
-                self.core_graph = Some(Arc::new(result));
-                self.publish_graph(revision, Arc::new(appended), cx);
-            }
-            Ok(None) => {
-                // The frozen rerun no longer extends the displayed prefix. Rebuild
-                // the whole page atomically and advance the revision so every
-                // target captured against the mismatched rows is rejected.
-                let rebuilt = repo_graph_from_result(&result, &refs, &self.path.display().to_string(), first_parent)
-                    .map_err(|error| self.post_status(format!("Unable to rebuild graph: {error}"), StatusTone::Error, cx));
-                let Ok(rebuilt) = rebuilt else {
-                    return;
-                };
-                self.graph_revision = self.graph_revision.wrapping_add(1);
-                self.more_available = result.more_commits_available;
-                self.limit_reached = result.limit_reached;
-                self.native_refs = refs;
-                self.core_graph = Some(Arc::new(result));
-                let live = self.graph_revision;
-                self.publish_graph(live, Arc::new(rebuilt), cx);
-            }
-            Err(error) => {
-                self.post_status(format!("Unable to append graph page: {error}"), StatusTone::Error, cx);
-            }
+        if replaced {
+            // Invalidate every target captured against a changed prefix.
+            self.graph_revision = self.graph_revision.wrapping_add(1);
         }
+        self.publish_session_graph(self.graph_revision, loaded, cx);
     }
 
     fn resolve_selection(&mut self, graph: &RepoGraph) {
@@ -966,8 +988,19 @@ impl AppState {
             self.post_status("Another action is already running.", StatusTone::Info, cx);
             return false;
         }
+        if !self.action_target_is_current(&intent) {
+            self.post_status("The action target is no longer in the displayed graph.", StatusTone::Error, cx);
+            return false;
+        }
         cx.emit(AppEvent::ActionRequested(intent));
         true
+    }
+
+    pub(crate) fn action_target_is_current(&self, intent: &ActionIntent) -> bool {
+        self.repo_epoch == intent.repo_epoch && self.graph_revision == intent.graph_revision
+            && self.core_graph.as_ref().is_some_and(|graph| {
+                intent.target.commit_oid().is_some_and(|oid| graph.commits.iter().any(|c| c.hash == oid))
+            })
     }
 
     pub fn set_action_running(&mut self, running: bool, cx: &mut Context<Self>) {
@@ -1082,24 +1115,12 @@ fn force_session_graph_limits(options: &mut GraphOptions) {
     options.show_untracked = false;
 }
 
-fn selection_from_query(query: &GraphQuery) -> GraphSelectionRequest {
-    match &query.branches {
-        None => GraphSelectionRequest::All,
-        Some(branches) => GraphSelectionRequest::Branches {
-            ref_ids: Vec::new(),
-            names: branches
-                .iter()
-                .map(|raw| {
-                    String::from_utf8_lossy(raw)
-                        .rsplit('/')
-                        .next()
-                        .unwrap_or_default()
-                        .to_string()
-                })
-                .collect(),
-            globs: Vec::new(),
-        },
-    }
+fn exact_ref_ids(graph: &GraphResult, native: &[NativeRef], raw: &[Vec<u8>]) -> Option<Vec<String>> {
+    // Core projects GraphResult::refs from this same retained native catalog, in order.
+    raw.iter().map(|raw| {
+        graph.refs.iter().zip(native).find(|(_, reference)| &reference.raw_name == raw)
+            .map(|(reference, _)| reference.ref_id.clone())
+    }).collect()
 }
 
 #[cfg(test)]

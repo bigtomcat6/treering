@@ -81,6 +81,10 @@ impl Session {
     }
     #[allow(private_interfaces)] // the plan fixes this Session interface; GraphWork stays crate-private
     pub fn begin_graph(&mut self,req:&LoadGraphRequest)->Result<(GraphLease,GraphWork),AppError> {
+        self.begin_graph_read(req,None,&[])
+    }
+    pub(crate) fn begin_graph_read(&mut self,req:&LoadGraphRequest,cancel:Option<&crate::exec::CancelToken>,retained_raw:&[Vec<u8>])->Result<(GraphLease,GraphWork),AppError> {
+        crate::exec::check_read_cancel(cancel)?;
         self.live()?;
         id(req.request_id(),64)?;
         let repo=self.repo_binding(req.repo_id())?;
@@ -93,10 +97,14 @@ impl Session {
                     GraphSelection::Head=>PendingSelection::Head,
                     GraphSelection::Branches {ref_ids,names,globs} => {
                         for value in names.iter().chain(globs.iter()) {validate_token(value)?;}
-                        if ref_ids.is_empty()&&names.is_empty()&&globs.is_empty() {return Err(error(ErrorCode::InvalidRequest,"Branch selection must not be empty"));}
+                        if ref_ids.is_empty()&&retained_raw.is_empty()&&names.is_empty()&&globs.is_empty() {return Err(error(ErrorCode::InvalidRequest,"Branch selection must not be empty"));}
                         let mut raw=Vec::new();let mut seen=HashSet::new();
-                        if !ref_ids.is_empty() {
+                        if !ref_ids.is_empty()||!retained_raw.is_empty() {
                             let q=self.graph.query.as_ref().ok_or_else(||error(ErrorCode::InvalidRef,"No current graph reference catalog"))?;
+                            for raw_name in retained_raw {
+                                if !q.ref_ids.contains_key(raw_name) {return Err(error(ErrorCode::InvalidRef,"Selected reference is no longer in this catalog"));}
+                                if seen.insert(raw_name.clone()) {raw.push(raw_name.clone());}
+                            }
                             for ref_id in ref_ids {
                                 id(ref_id,128)?;
                                 let (raw_name,_)=q.ref_ids.iter().find(|(_,value)|*value==ref_id).ok_or_else(||error(ErrorCode::InvalidRef,"Reference identifier is not in this catalog"))?;
@@ -108,6 +116,7 @@ impl Session {
                 };
                 let generation=next(self.graph.generation)?;
                 let lease=GraphLease{epoch:self.epoch,generation,requested_count:*count};
+                crate::exec::check_read_cancel(cancel)?;
                 self.graph.generation=generation;
                 self.graph.change=None;self.graph.change_pending=None;self.graph.change_pending_target=None;self.graph.change_pending_query=None;
                 self.graph.pending=Some(lease.clone());self.graph.pending_more=false;self.graph.pending_options=Some(options.clone());
@@ -123,13 +132,19 @@ impl Session {
                 let refs=q.refs.clone();let roots=q.roots.clone();let flags=q.flags.clone();let options=q.options.clone();
                 let generation=next(self.graph.generation)?;
                 let lease=GraphLease{epoch:self.epoch,generation,requested_count};
+                crate::exec::check_read_cancel(cancel)?;
                 self.graph.generation=generation;
                 self.graph.pending=Some(lease.clone());self.graph.pending_more=true;self.graph.pending_options=Some(options.clone());
                 Ok((lease,GraphWork::More {repo,refs,roots,flags,options}))
             },
         }
     }
+    #[cfg(test)]
     pub(crate) fn begin_change_details(&mut self,req:&ChangeDetailsRequest)->Result<(ChangeLease,Repo,ChangeWork,bool),AppError> {
+        self.begin_change_details_read(req,None)
+    }
+    pub(crate) fn begin_change_details_read(&mut self,req:&ChangeDetailsRequest,cancel:Option<&crate::exec::CancelToken>)->Result<(ChangeLease,Repo,ChangeWork,bool),AppError> {
+        crate::exec::check_read_cancel(cancel)?;
         self.live()?;id(&req.request_id,64)?;
         let repo=self.repo_binding(&req.repo_id)?;
         id(&req.query_id,128)?;
@@ -140,6 +155,7 @@ impl Session {
         let generation=self.graph.generation;
         let change_generation=next(self.graph.change_generation)?;
         let lease=ChangeLease{epoch:self.epoch,generation,change_generation};
+        crate::exec::check_read_cancel(cancel)?;
         self.graph.change_generation=change_generation;
         self.graph.change=None;self.graph.change_pending=Some(lease.clone());
         self.graph.change_pending_target=Some(req.target.clone());self.graph.change_pending_query=Some(req.query_id.clone());
