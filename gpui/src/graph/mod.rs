@@ -33,14 +33,27 @@ pub const EDGE_CAP: usize = 1024;
 /// The graph gutter shows at most this many lanes; later lanes are clipped.
 pub const MAX_VISIBLE_LANES: usize = 14;
 
-pub(crate) const GRID: treering_graph::GraphGrid = treering_graph::GraphGrid {
-    x: 16.0,
-    y: ROW_HEIGHT as f64,
-    offset_x: 12.0,
-    offset_y: (ROW_HEIGHT / 2.0) as f64,
-};
+pub(crate) const GRID_OFFSET_X: f32 = 12.0;
 pub(crate) const ROW_STEP: f32 = 16.0;
 pub(crate) const NODE_SIZE: f32 = 7.0;
+
+/// Fixed-row viewport span: `[first, last)` in display order, clamped to the
+/// total and padded by `OVERSCAN` rows on both sides.
+pub(crate) fn visible_row_span(offset: f32, list_height: f32, total: usize) -> (usize, usize) {
+    if total == 0 {
+        return (0, 0);
+    }
+    let offset = offset.max(0.0);
+    let first_visible = (offset / ROW_HEIGHT).floor() as usize;
+    let last_visible = ((offset + list_height.max(0.0)) / ROW_HEIGHT).ceil() as usize;
+    let overscan = OVERSCAN as usize;
+    let first = first_visible.saturating_sub(overscan).min(total);
+    let last = last_visible
+        .saturating_add(overscan)
+        .min(total)
+        .max(first);
+    (first, last)
+}
 
 pub(crate) const APP_BG: u32 = 0x17191c;
 pub(crate) const PANEL_BG: u32 = 0x1e2126;
@@ -557,7 +570,7 @@ impl Render for GraphView {
                     "{} · {} commits · {} lanes{}",
                     graph.repo_label,
                     graph.commits.len(),
-                    graph.lanes,
+                    graph.layout.lanes,
                     more
                 );
                 let selected_short = graph
@@ -610,10 +623,9 @@ impl Render for GraphView {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::data::{CommitRow, RefLabel, read_repo};
+    use crate::data::{CommitRow, GraphLayout, RefLabel, read_repo};
     use crate::jobs::Jobs;
     use treering_core::git::DiscoveryEnv;
-    use treering_graph::{LayoutCommit, build_graph_layout};
     use gpui::TestAppContext;
     use std::fs;
     use std::path::PathBuf;
@@ -640,23 +652,43 @@ mod tests {
         assert_eq!(seen.len(), 8);
     }
 
+    #[test]
+    fn viewport_span_is_bounded_and_overscans_both_edges() {
+        let (first, last) = visible_row_span(0.0, LIST_HEIGHT, 1_000);
+        assert_eq!(first, 0);
+        assert_eq!(
+            last,
+            (LIST_HEIGHT / ROW_HEIGHT).ceil() as usize + OVERSCAN as usize
+        );
+
+        let offset = ROW_HEIGHT * 100.0;
+        let (first, last) = visible_row_span(offset, ROW_HEIGHT * 10.0, 1_000);
+        assert_eq!(first, 96);
+        assert_eq!(last, 114);
+
+        assert_eq!(visible_row_span(999_999.0, LIST_HEIGHT, 1_000), (1_000, 1_000));
+        assert_eq!(visible_row_span(0.0, LIST_HEIGHT, 0), (0, 0));
+    }
+
     fn fixture_graph(label: &str, rows: &[(&str, &str)]) -> RepoGraph {
         let commits: Vec<(String, String)> = rows
             .iter()
             .map(|(oid, subject)| ((*oid).to_string(), (*subject).to_string()))
             .collect();
-        let layout_commits: Vec<LayoutCommit> = commits
+        let layout_inputs: Vec<(String, Vec<String>)> = commits
             .iter()
             .enumerate()
-            .map(|(index, (hash, _))| LayoutCommit {
-                hash: hash.clone(),
-                parent_hashes: commits
-                    .get(index + 1)
-                    .map(|(parent, _)| vec![parent.clone()])
-                    .unwrap_or_default(),
+            .map(|(index, (hash, _))| {
+                (
+                    hash.clone(),
+                    commits
+                        .get(index + 1)
+                        .map(|(parent, _)| vec![parent.clone()])
+                        .unwrap_or_default(),
+                )
             })
             .collect();
-        let layout = build_graph_layout(&layout_commits, commits.first().map(|(hash, _)| hash.as_str()));
+        let layout = GraphLayout::from_commits(layout_inputs, false).unwrap();
         RepoGraph {
             repo_label: label.to_string(),
             path: label.to_string(),
@@ -673,7 +705,6 @@ mod tests {
                 })
                 .collect(),
             layout,
-            lanes: 1,
             more_commits_available: false,
             refs: Vec::new(),
         }

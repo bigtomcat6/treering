@@ -256,22 +256,25 @@ impl AppState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::data::{CommitRow, GraphQuery, RefLabel};
+    use crate::data::{CommitRow, GraphLayout, GraphQuery, RefLabel};
     use crate::jobs::Jobs;
-    use treering_graph::{LayoutCommit, build_graph_layout};
     use gpui::{AppContext as _, Entity, TestAppContext};
 
     fn graph(label: &str, rows: &[&str]) -> RepoGraph {
         let hashes: Vec<String> = rows.iter().map(|row| (*row).to_string()).collect();
-        let layout_commits: Vec<LayoutCommit> = hashes
-            .iter()
-            .enumerate()
-            .map(|(index, hash)| LayoutCommit {
-                hash: hash.clone(),
-                parent_hashes: hashes.get(index + 1).cloned().into_iter().collect(),
-            })
-            .collect();
-        let layout = build_graph_layout(&layout_commits, hashes.first().map(String::as_str));
+        let layout = GraphLayout::from_commits(
+            hashes
+                .iter()
+                .enumerate()
+                .map(|(index, hash)| {
+                    (
+                        hash.clone(),
+                        hashes.get(index + 1).cloned().into_iter().collect(),
+                    )
+                }),
+            false,
+        )
+        .unwrap();
         RepoGraph {
             repo_label: label.to_string(),
             path: label.to_string(),
@@ -289,7 +292,6 @@ mod tests {
                 })
                 .collect(),
             layout,
-            lanes: 1,
             more_commits_available: false,
             refs: Vec::new(),
         }

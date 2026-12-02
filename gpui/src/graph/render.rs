@@ -1,22 +1,49 @@
-//! Graph painting and row markup. Every range comes from budgeted layout
-//! queries; nothing here walks all commits or all graph segments.
+//! Graph painting and row markup. Every range comes from a budgeted viewport
+//! window; nothing here walks all commits or all graph segments.
 
-use treering_graph::{
-    BranchStyle, LayoutBranch, Span, branch_paths, graph_window, visible_rows,
-};
+use treering_graph::SegmentPart;
 use gpui::{
-    ClickEvent, ContentMask, Context, Div, Hsla, MouseButton, MouseDownEvent, PathBuilder, Point,
+    ClickEvent, ContentMask, Context, Div, Hsla, MouseButton, MouseDownEvent, PathBuilder,
     SharedString, canvas, div, point, prelude::*, px, quad, rgb, size,
 };
 
 use super::{
-    ACCENT, DIM, EDGE_CAP, FOOTER_HEIGHT, GRID, HEADER_HEIGHT, LANE_COLOURS, LIST_BG,
-    MAX_VISIBLE_LANES, NODE_SIZE, OVERSCAN, PANEL_BG, ROW_CAP, ROW_HEIGHT, ROW_STEP, RenderReport,
+    ACCENT, DIM, EDGE_CAP, FOOTER_HEIGHT, GRID_OFFSET_X, HEADER_HEIGHT, LANE_COLOURS, LIST_BG,
+    MAX_VISIBLE_LANES, NODE_SIZE, PANEL_BG, ROW_CAP, ROW_HEIGHT, ROW_STEP, RenderReport,
     SELECTED_BG,
 };
 use crate::app_state::GraphDisplay;
-use crate::data::{RefKind, RepoGraph};
+use crate::data::{GraphSegment, RefKind, RepoGraph};
 use crate::view::WINDOW_TITLE;
+
+/// Straight GPUI line for one coalesced segment, in list-local pixels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ProjectedSegment {
+    pub start: (f32, f32),
+    pub end: (f32, f32),
+}
+
+/// Incoming is top-to-centre, Through is top-to-bottom and Outgoing is
+/// centre-to-bottom. Only Outgoing can bend; all three paint as one line.
+pub(crate) fn project_segment(
+    segment: &GraphSegment,
+    row: usize,
+    offset: f32,
+) -> ProjectedSegment {
+    let x = |column: usize| GRID_OFFSET_X + column as f32 * ROW_STEP;
+    let top = row as f32 * ROW_HEIGHT - offset;
+    let centre = top + ROW_HEIGHT / 2.0;
+    let bottom = top + ROW_HEIGHT;
+    let (start_y, end_y) = match segment.part {
+        SegmentPart::Incoming => (top, centre),
+        SegmentPart::Through => (top, bottom),
+        SegmentPart::Outgoing => (centre, bottom),
+    };
+    ProjectedSegment {
+        start: (x(segment.start_column), start_y),
+        end: (x(segment.end_column), end_y),
+    }
+}
 
 pub(super) fn header_view(subtitle: &str, path: &str, ready: bool) -> Div {
     div()
@@ -108,42 +135,30 @@ pub(super) fn render_ready(
     cx: &mut Context<super::GraphView>,
 ) -> (gpui::AnyElement, RenderReport) {
     let total = graph.commits.len();
-    let span = visible_rows(
-        offset as f64,
-        list_height as f64,
-        total,
-        ROW_HEIGHT as f64,
-        None,
-        OVERSCAN,
-    );
-    let first = span.first.min(total);
-    let last = span.last.min(total).min(first + ROW_CAP);
-    let visible_lanes = graph.lanes.clamp(1, MAX_VISIBLE_LANES);
-    let gutter = graph_width(graph.lanes);
+    let (first, last) = super::visible_row_span(offset, list_height, total);
+    let first = first.min(total);
+    let last = last.min(total).min(first + ROW_CAP);
+    let visible_lanes = graph.layout.lanes.clamp(1, MAX_VISIBLE_LANES);
+    let gutter = graph_width(graph.layout.lanes);
 
-    let project =
-        move |row: usize| row as f64 * ROW_HEIGHT as f64 - offset as f64 + GRID.offset_y;
-    let visible_branches: Vec<LayoutBranch> = graph_window(
-        &graph.layout,
-        Span::new(first, last),
-        Span::new(0, visible_lanes),
-    );
-    let mut paths: Vec<(String, Hsla)> = Vec::new();
-    'branches: for branch in &visible_branches {
-        for path in branch_paths(branch, GRID, BranchStyle::Rounded, Some(&project)) {
-            if paths.len() >= EDGE_CAP {
-                break 'branches;
+    let mut paths: Vec<(ProjectedSegment, Hsla)> = Vec::new();
+    'rows: for row in first..last {
+        if let Some(graph_row) = graph.layout.rows.get(row) {
+            for segment in &graph_row.segments {
+                if paths.len() >= EDGE_CAP {
+                    break 'rows;
+                }
+                paths.push((project_segment(segment, row, offset), lane_colour(segment.color_index)));
             }
-            paths.push((path.d, lane_colour(branch.colour)));
         }
     }
     let mut nodes: Vec<(f32, f32, Hsla)> = Vec::new();
     for row in first..last {
-        if let Some(vertex) = graph.layout.vertices.get(row) {
-            if vertex.x < visible_lanes {
-                let x = vertex.x as f32 * ROW_STEP + GRID.offset_x as f32;
+        if let Some(graph_row) = graph.layout.rows.get(row) {
+            if graph_row.node_column < visible_lanes {
+                let x = graph_row.node_column as f32 * ROW_STEP + GRID_OFFSET_X;
                 let y = row as f32 * ROW_HEIGHT - offset + ROW_HEIGHT / 2.0;
-                nodes.push((x, y, lane_colour(vertex.colour)));
+                nodes.push((x, y, lane_colour(graph_row.node_color)));
             }
         }
     }
@@ -300,8 +315,17 @@ pub(super) fn render_ready(
             // overdraw the subject/refs columns.
             let mask = ContentMask { bounds };
             window.with_content_mask(Some(mask), |window| {
-                for (d, colour) in &paths {
-                    if let Some(path) = parse_svg_path(d, bounds.origin) {
+                for (segment, colour) in &paths {
+                    let mut path = PathBuilder::stroke(px(2.0));
+                    path.move_to(point(
+                        bounds.origin.x + px(segment.start.0),
+                        bounds.origin.y + px(segment.start.1),
+                    ));
+                    path.line_to(point(
+                        bounds.origin.x + px(segment.end.0),
+                        bounds.origin.y + px(segment.end.1),
+                    ));
+                    if let Ok(path) = path.build() {
                         window.paint_path(path, *colour);
                     }
                 }
@@ -400,141 +424,82 @@ fn ref_badge(
         .child(SharedString::from(text.to_string()))
 }
 
-fn parse_svg_path(d: &str, origin: Point<gpui::Pixels>) -> Option<gpui::Path<gpui::Pixels>> {
-    let bytes = d.as_bytes();
-    let mut builder = PathBuilder::stroke(px(2.0));
-    let mut index = 0usize;
-    let mut command = 0u8;
-    while index < bytes.len() {
-        while index < bytes.len()
-            && (bytes[index] == b' ' || bytes[index] == b',' || bytes[index] == b'\n')
-        {
-            index += 1;
-        }
-        if index >= bytes.len() {
-            break;
-        }
-        if bytes[index].is_ascii_alphabetic() {
-            command = bytes[index];
-            index += 1;
-        }
-        let pairs = match command {
-            b'M' | b'L' => 1,
-            b'C' => 3,
-            _ => return None,
-        };
-        let mut values = [0f32; 6];
-        for value in values.iter_mut().take(pairs * 2) {
-            *value = read_number(bytes, &mut index)?;
-        }
-        let at = |slot: usize| {
-            point(
-                origin.x + px(values[slot * 2]),
-                origin.y + px(values[slot * 2 + 1]),
-            )
-        };
-        match command {
-            b'M' => builder.move_to(at(0)),
-            b'L' => builder.line_to(at(0)),
-            b'C' => builder.cubic_bezier_to(at(2), at(0), at(1)),
-            _ => return None,
-        }
-    }
-    builder.build().ok()
-}
-
-fn read_number(bytes: &[u8], index: &mut usize) -> Option<f32> {
-    while *index < bytes.len()
-        && (bytes[*index] == b' '
-            || bytes[*index] == b','
-            || bytes[*index] == b'\n'
-            || bytes[*index] == b'\t')
-    {
-        *index += 1;
-    }
-    let start = *index;
-    if *index < bytes.len() && (bytes[*index] == b'-' || bytes[*index] == b'+') {
-        *index += 1;
-    }
-    while *index < bytes.len()
-        && (bytes[*index].is_ascii_digit() || bytes[*index] == b'.')
-    {
-        *index += 1;
-    }
-    if start == *index {
-        return None;
-    }
-    std::str::from_utf8(&bytes[start..*index]).ok()?.parse().ok()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use treering_graph::{
-        LayoutCommit, LayoutPoint, LayoutSegment, build_graph_layout,
-    };
+
+    fn segment(part: SegmentPart, start_column: usize, end_column: usize) -> GraphSegment {
+        GraphSegment {
+            part,
+            start_column,
+            end_column,
+            color_index: 0,
+        }
+    }
 
     #[test]
-    fn generated_rounded_paths_parse_for_paint() {
-        let path = parse_svg_path(
-            "M0,0L0,12.0C0,19.2 16.0,4.8 16.0,12.0",
-            point(px(10.0), px(20.0)),
+    fn straight_segments_project_incoming_through_and_outgoing() {
+        let incoming = project_segment(&segment(SegmentPart::Incoming, 2, 2), 3, 10.0);
+        assert_eq!(
+            incoming,
+            ProjectedSegment {
+                start: (GRID_OFFSET_X + 32.0, 62.0),
+                end: (GRID_OFFSET_X + 32.0, 74.0),
+            }
         );
-        assert!(path.is_some());
-        assert!(
-            parse_svg_path("nope", point(px(0.0), px(0.0))).is_none(),
-            "unknown commands must be rejected instead of painting garbage"
+
+        let through = project_segment(&segment(SegmentPart::Through, 1, 1), 2, 4.0);
+        assert_eq!(
+            through,
+            ProjectedSegment {
+                start: (GRID_OFFSET_X + 16.0, 44.0),
+                end: (GRID_OFFSET_X + 16.0, 68.0),
+            }
+        );
+
+        let outgoing = project_segment(&segment(SegmentPart::Outgoing, 0, 3), 1, 0.0);
+        assert_eq!(
+            outgoing,
+            ProjectedSegment {
+                start: (GRID_OFFSET_X, 36.0),
+                end: (GRID_OFFSET_X + 48.0, 48.0),
+            }
         );
     }
 
     #[test]
     fn crossing_step_can_exceed_gutter_so_paint_is_clipped() {
-        let branch = LayoutBranch {
-            colour: 0,
-            segments: vec![LayoutSegment::Step {
-                p1: LayoutPoint { x: 1, y: 0 },
-                p2: LayoutPoint { x: 30, y: 10 },
-                locked_first: false,
-                committed: true,
-            }],
-        };
-        let paths = branch_paths(&branch, GRID, BranchStyle::Rounded, None);
-        assert_eq!(paths.len(), 1);
+        let path = project_segment(&segment(SegmentPart::Outgoing, 1, 30), 0, 0.0);
+        assert!(path.end.0 > graph_width(MAX_VISIBLE_LANES));
         assert!(
-            paths[0].d.contains("492"),
-            "far-lane path should reach x=30*16+12: {}",
-            paths[0].d
-        );
-        assert!(
-            graph_width(MAX_VISIBLE_LANES) < 492.0,
+            graph_width(MAX_VISIBLE_LANES) < GRID_OFFSET_X + 30.0 * ROW_STEP,
             "the gutter mask is required for legs ending outside the visible lanes"
         );
     }
 
     #[test]
     fn linear_history_still_has_visible_edges() {
-        let commits: Vec<LayoutCommit> = (0..20)
-            .map(|row| LayoutCommit {
-                hash: format!("c{row}"),
-                parent_hashes: if row + 1 < 20 {
-                    vec![format!("c{}", row + 1)]
-                } else {
-                    Vec::new()
-                },
-            })
-            .collect();
-        let layout = build_graph_layout(&commits, Some("c0"));
-        let branches = graph_window(
-            &layout,
-            Span::new(0, commits.len()),
-            Span::new(0, layout.lanes.max(1)),
-        );
-        assert!(!branches.is_empty(), "linear history must expose a lane");
-        let paths = branch_paths(&branches[0], GRID, BranchStyle::Rounded, None);
+        let layout = crate::data::GraphLayout::from_commits(
+            (0..20).map(|row| {
+                (
+                    format!("c{row}"),
+                    if row + 1 < 20 {
+                        vec![format!("c{}", row + 1)]
+                    } else {
+                        Vec::new()
+                    },
+                )
+            }),
+            false,
+        )
+        .unwrap();
         assert!(
-            paths.iter().any(|path| path.d.contains('L')),
-            "linear history must paint a vertical edge, got {:?}",
-            paths.iter().map(|path| &path.d).collect::<Vec<_>>()
+            layout
+                .rows
+                .iter()
+                .flat_map(|row| &row.segments)
+                .any(|segment| segment.part == SegmentPart::Outgoing),
+            "linear history must paint a vertical edge"
         );
     }
 

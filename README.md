@@ -10,8 +10,9 @@ platform release acceptance are not part of this repository yet.
 
 ## What is here
 
-- **Commit graph** — virtualized rows, stable lane generation, ref badges and
-  keyboard navigation over arbitrarily long histories.
+- **Commit graph** — GPUI-owned fixed-row virtualization and painting over
+  streaming lane geometry, with ref badges and keyboard navigation for
+  arbitrarily long histories.
 - **Commit details** — changed-file lists, bounded patches and review state.
 - **Find** — commit search, parent/child jumps, branch/remote/tag filters and
   persisted display options in an isolated store.
@@ -35,9 +36,11 @@ One root Cargo workspace owns all crates and one `Cargo.lock`:
 | --- | --- | --- |
 | `core/` | `treering-core` | Git discovery, reads, writes, preferences and services; also builds the `treering-askpass` helper |
 | `gpui/` | `treering` | GPUI desktop binary and library |
-| `gpui/layout/` | `treering-graph` | Pure graph layout, rows and virtual-row geometry |
+| `gpui/layout/` | `treering-graph` | Pure streaming graph layout geometry (no UI or virtualization) |
 
-There are no nested workspaces or nested lockfiles.
+There are no nested workspaces or nested lockfiles. Fixed-row windowing,
+clipping, paint budgets and viewport scrolling live in `gpui/src/graph`; the
+layout crate only turns caller-ordered commits into rows and line segments.
 
 ## Requirements
 

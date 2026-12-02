@@ -71,11 +71,10 @@ impl Mounts {
 #[cfg(test)]
 mod tests {
     use crate::app_state::ContextTarget;
-    use crate::data::{CommitRow, RefKind, RefLabel, RepoGraph};
+    use crate::data::{CommitRow, GraphLayout, RefKind, RefLabel, RepoGraph};
     use crate::jobs::Jobs;
     use crate::view::WindowView;
     use treering_core::types::RefType;
-    use treering_graph::{LayoutCommit, build_graph_layout};
     use gpui::{Modifiers, MouseButton, TestAppContext, point, px};
     use std::sync::mpsc;
     use std::time::Duration;
@@ -85,17 +84,14 @@ mod tests {
     const RAW_BRANCH: &[u8] = b"refs/heads/main";
 
     fn fixture_graph() -> RepoGraph {
-        let layout_commits = vec![
-            LayoutCommit {
-                hash: FIRST.to_string(),
-                parent_hashes: vec![SECOND.to_string()],
-            },
-            LayoutCommit {
-                hash: SECOND.to_string(),
-                parent_hashes: Vec::new(),
-            },
-        ];
-        let layout = build_graph_layout(&layout_commits, Some(FIRST));
+        let layout = GraphLayout::from_commits(
+            [
+                (FIRST.to_string(), vec![SECOND.to_string()]),
+                (SECOND.to_string(), Vec::new()),
+            ],
+            false,
+        )
+        .unwrap();
         let refs = vec![
             RefLabel {
                 name: "HEAD".to_string(),
@@ -131,7 +127,6 @@ mod tests {
                 },
             ],
             layout,
-            lanes: 1,
             more_commits_available: false,
             refs: vec![treering_core::git::NativeRef {
                 raw_name: RAW_BRANCH.to_vec(),
