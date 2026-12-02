@@ -22,8 +22,15 @@ use crate::data::{
     GraphQuery, LoadedGraph, RepoGraph, append_graph_page, format_date_only,
     repo_graph_from_result,
 };
-use crate::jobs::{JobSlot, Jobs};
+use crate::jobs::{JobError, JobSlot, Jobs};
 pub use crate::session::{CoreSession, RepoSession, StorageMode};
+
+/// The quiet period that coalesces repository-watch notices into one refresh.
+const REFRESH_DEBOUNCE: Duration = Duration::from_millis(300);
+/// The core graph loader accepts at most this many rows in one request.
+const CORE_GRAPH_MAX: usize = 100_000;
+/// Prefix of the retained-page refresh failure shown in the status footer.
+pub const REFRESH_FAILURE_PREFIX: &str = "Repository changed; refresh failed: ";
 
 /// One lightweight commit-row display configuration. The formatter is a plain
 /// function, so switching it never touches core or starts a graph read.
@@ -201,6 +208,16 @@ pub struct AppState {
     limit_reached: bool,
     loading_more: bool,
     graph_stale: bool,
+    refresh_failure: Option<String>,
+    notice_revision: u64,
+    refresh_dirty: bool,
+    refresh_debounce: u64,
+    refresh_in_flight: bool,
+    graph_load_claim: Option<u64>,
+    refresh_slot: JobSlot,
+    refresh_task: Option<Task<()>>,
+    #[cfg(debug_assertions)]
+    refresh_reads: u64,
     status: Option<StatusMessage>,
     status_epoch: u64,
     action_running: bool,
@@ -327,6 +344,16 @@ impl AppState {
             limit_reached: false,
             loading_more: false,
             graph_stale: false,
+            refresh_failure: None,
+            notice_revision: 0,
+            refresh_dirty: false,
+            refresh_debounce: 0,
+            refresh_in_flight: false,
+            graph_load_claim: None,
+            refresh_slot: JobSlot::default(),
+            refresh_task: None,
+            #[cfg(debug_assertions)]
+            refresh_reads: 0,
             status: None,
             status_epoch: 0,
             action_running: false,
@@ -491,12 +518,66 @@ impl AppState {
         self.action_running
     }
 
+    /// Whether the graph is stale because a core notice or an accepted write
+    /// invalidated it. While this is true the actions panel refuses new writes
+    /// and the status line points at Retry or the next automatic refresh.
     pub fn graph_stale(&self) -> bool {
         self.graph_stale
     }
 
+    /// The retained-page refresh error, if the last refresh failed. While this
+    /// is set the footer shows the exact message and a Retry action, and a
+    /// successful publication clears it.
+    pub fn refresh_failure(&self) -> Option<&str> {
+        self.refresh_failure.as_deref()
+    }
+
+    /// Whether a notice or an action-end request is still waiting to refresh.
+    /// This is the pending half of the policy; it is not a published result.
+    pub fn refresh_pending(&self) -> bool {
+        self.refresh_dirty
+    }
+
+    /// Test witness that exactly one read was claimed for coalesced notices.
+    #[cfg(debug_assertions)]
+    pub fn refresh_read_count(&self) -> u64 {
+        self.refresh_reads
+    }
+
     pub fn status(&self) -> Option<&StatusMessage> {
         self.status.as_ref()
+    }
+
+    /// Claim one graph page read for `graph_revision`. The first caller receives
+    /// the count the read must use; a second caller is refused until the read
+    /// publishes or fails. A more-page read is also active, so it blocks a
+    /// concurrent refresh.
+    ///
+    /// A page that is already displayed keeps its retained
+    /// `GraphResult::requested_count` (capped at the core maximum), so a refresh
+    /// preserves the loaded row count. A first read uses the preference.
+    pub fn begin_graph_load(&mut self, graph_revision: u64) -> Option<usize> {
+        if !self.has_repo || graph_revision != self.graph_revision || self.graph_read_active() {
+            return None;
+        }
+        self.graph_load_claim = Some(graph_revision);
+        Some(self.load_count())
+    }
+
+    fn load_count(&self) -> usize {
+        self.core_graph
+            .as_ref()
+            .map(|graph| graph.requested_count.clamp(1, CORE_GRAPH_MAX))
+            .unwrap_or_else(|| {
+                self.preferences
+                    .paging
+                    .initial_count
+                    .clamp(1, CORE_GRAPH_MAX)
+            })
+    }
+
+    fn graph_read_active(&self) -> bool {
+        self.refresh_in_flight || self.graph_load_claim.is_some() || self.loading_more
     }
 
     /// Switch to a repository opened through the project registry.
@@ -526,9 +607,9 @@ impl AppState {
         self.more_available = false;
         self.limit_reached = false;
         self.loading_more = false;
-        self.graph_stale = false;
         self.compare = None;
         self.more_slot.invalidate();
+        self.reset_refresh_policy();
         self.set_selected_target(None);
         cx.notify();
     }
@@ -554,11 +635,27 @@ impl AppState {
         self.more_available = false;
         self.limit_reached = false;
         self.loading_more = false;
-        self.graph_stale = false;
         self.compare = None;
         self.more_slot.invalidate();
+        self.reset_refresh_policy();
         self.set_selected_target(None);
         cx.notify();
+    }
+
+    /// Drop every refresh wait owned by the previous repository binding: the
+    /// debounce timer, a pending dirty flag, a claimed read and an in-flight
+    /// retained-page refresh. A delayed notice for that binding was already
+    /// rejected by the policy, so nothing from it may start a read here.
+    fn reset_refresh_policy(&mut self) {
+        self.graph_stale = false;
+        self.refresh_failure = None;
+        self.notice_revision = 0;
+        self.refresh_dirty = false;
+        self.refresh_debounce = 0;
+        self.refresh_in_flight = false;
+        self.graph_load_claim = None;
+        self.refresh_slot.invalidate();
+        self.refresh_task = None;
     }
 
     /// Reload the current request. The previous snapshot is invalidated, but the
@@ -575,14 +672,277 @@ impl AppState {
         self.limit_reached = false;
         self.loading_more = false;
         self.more_slot.invalidate();
+        self.refresh_failure = None;
+        self.graph_load_claim = None;
+        self.cancel_refresh_wait();
         cx.notify();
     }
 
-    /// Refresh now. The refresh policy is a placeholder in this wave; callers
-    /// that already know the graph is stale use this explicit command.
+    /// Cancel a debounce or retained-page read that an explicit request
+    /// replacement has made redundant. The new page load reads the same live
+    /// repository, so a notice that arrived before it needs no second read.
+    fn cancel_refresh_wait(&mut self) {
+        self.refresh_dirty = false;
+        self.refresh_debounce = 0;
+        self.refresh_task = None;
+        self.refresh_in_flight = false;
+        self.refresh_slot.invalidate();
+    }
+
+    /// Refresh now. A failed retained-page refresh keeps its visible page and
+    /// error until a retry succeeds; callers that already know the graph is
+    /// stale use this explicit command, which still defers while an action or
+    /// graph read owns the window.
     pub fn refresh_now(&mut self, cx: &mut Context<Self>) {
-        self.graph_stale = false;
-        self.refresh_graph(cx);
+        if !self.has_repo {
+            return;
+        }
+        if self.action_running || self.graph_read_active() {
+            self.refresh_dirty = true;
+            cx.notify();
+            return;
+        }
+        self.start_refresh(cx);
+    }
+
+    /// Start one retained-page refresh on a worker. The displayed page stays
+    /// visible while the read runs; the revision advances so an older in-flight
+    /// page cannot publish after it, and publication replaces the page
+    /// atomically. A failure only adds the footer message.
+    fn start_refresh(&mut self, cx: &mut Context<Self>) {
+        let (Some(session), Some(repo)) = (self.session.clone(), self.repo_session.clone()) else {
+            // Fixture/path-only state has no core read to start. Leave any
+            // previous failure visible and do not pretend the refresh ran.
+            self.refresh_dirty = false;
+            self.post_status(
+                format!("{REFRESH_FAILURE_PREFIX}no core session is available"),
+                StatusTone::Error,
+                cx,
+            );
+            return;
+        };
+        if self.action_running {
+            self.refresh_dirty = true;
+            cx.notify();
+            return;
+        }
+        if self.graph.is_none() || self.core_graph.is_none() {
+            // Nothing is visible to preserve, so this is an ordinary first
+            // read (preference count, graph-view loader) rather than a
+            // retained-page refresh.
+            self.refresh_dirty = false;
+            self.refresh_graph(cx);
+            return;
+        }
+        let revision = self.graph_revision.wrapping_add(1);
+        self.graph_revision = revision;
+        let count = self.load_count();
+        let request = self.graph_request.clone();
+        let raw_refs = self.requested_raw_refs.clone();
+        let first_parent = self.graph_request.options.first_parent;
+        let path_label = self.path.display().to_string();
+        let repo_id = repo.repo_id.clone();
+        let generation = repo.generation;
+        self.graph_stale = true;
+        self.refresh_dirty = false;
+        self.refresh_debounce = 0;
+        self.refresh_in_flight = true;
+        // A retry keeps the previous footer failure and stale flag visible
+        // until this read publishes; only success clears them.
+        #[cfg(debug_assertions)]
+        {
+            self.refresh_reads = self.refresh_reads.wrapping_add(1);
+        }
+        cx.notify();
+        self.refresh_slot.start(
+            &self.jobs,
+            cx,
+            move |cancel| {
+                let mut selection = request.selection.to_core();
+                if !raw_refs.is_empty()
+                    && let treering_core::types::GraphSelection::Branches { ref_ids, .. } =
+                        &mut selection
+                {
+                    ref_ids.clear();
+                }
+                let result = session
+                    .service()
+                    .load_graph_for_retained_refs(
+                        LoadGraphRequest::Load {
+                            request_id: "graph-refresh".into(),
+                            repo_id: repo_id.clone(),
+                            selection,
+                            options: request.options,
+                            count,
+                        },
+                        &raw_refs,
+                        cancel.clone(),
+                    )
+                    .map_err(|error| error.message)?;
+                if cancel.is_cancelled() {
+                    return Err("Graph refresh cancelled".to_string());
+                }
+                let refs = session
+                    .retained_native_refs(&repo_id, &result.query_id)
+                    .map_err(|error| error.message)?;
+                let view = repo_graph_from_result(&result, &refs, &path_label, first_parent)?;
+                Ok(LoadedGraph {
+                    view,
+                    result: Arc::new(result),
+                    native_refs: refs,
+                })
+            },
+            move |state, result, cx| state.apply_refresh(revision, generation, result, cx),
+        );
+    }
+
+    fn apply_refresh(
+        &mut self,
+        revision: u64,
+        generation: u64,
+        result: Result<Result<LoadedGraph, String>, JobError>,
+        cx: &mut Context<Self>,
+    ) {
+        if revision != self.graph_revision
+            || self.repo_session.as_ref().map(|repo| repo.generation) != Some(generation)
+            || !self.refresh_in_flight
+        {
+            return;
+        }
+        self.refresh_in_flight = false;
+        match result {
+            Ok(Ok(loaded)) => {
+                // Publish under a new revision so the graph view adopts the
+                // replacement page while the old page stayed visible during
+                // the read. A row click from that old frame is rejected.
+                let next = self.graph_revision.wrapping_add(1);
+                self.graph_revision = next;
+                if self.publish_session_graph(next, loaded, cx) {
+                    self.graph_stale = false;
+                    self.refresh_failure = None;
+                    cx.notify();
+                } else {
+                    self.graph_stale = true;
+                }
+            }
+            Ok(Err(reason)) => self.fail_refresh(reason, cx),
+            Err(JobError::Shutdown) => {
+                self.refresh_dirty = false;
+                return;
+            }
+            Err(error) => {
+                let reason = match error {
+                    JobError::Spawn(error) => error,
+                    JobError::Disconnected => "the background graph worker disconnected".into(),
+                    JobError::Shutdown => unreachable!(),
+                };
+                self.fail_refresh(reason, cx);
+            }
+        }
+        self.drain_pending_refresh(cx);
+    }
+
+    /// Start the one deferred refresh if nothing owns the window. A pending
+    /// debounce is left to fire on its own so five notices still coalesce, and
+    /// an unpublished initial page waits for its own read to land first.
+    fn drain_pending_refresh(&mut self, cx: &mut Context<Self>) {
+        if self.refresh_dirty
+            && !self.action_running
+            && !self.graph_read_active()
+            && self.refresh_debounce == 0
+            && self.repo_session.is_some()
+            && self.graph.is_some()
+        {
+            self.start_refresh(cx);
+        }
+    }
+
+    /// Retained-page refresh failure. The old page remains readable; the stale
+    /// flag, footer message and Retry action describe the next step, and a
+    /// pending newer notice stays pending for the retry.
+    fn fail_refresh(&mut self, reason: impl Into<String>, cx: &mut Context<Self>) {
+        self.refresh_in_flight = false;
+        let message = format!("{REFRESH_FAILURE_PREFIX}{}", reason.into());
+        self.refresh_failure = Some(message.clone());
+        self.graph_stale = true;
+        self.post_status(message, StatusTone::Error, cx);
+        cx.notify();
+    }
+
+    /// Retry action owned by the footer. A retry keeps the visible page and the
+    /// stale flag until a read succeeds; it never clears the failure before
+    /// publication.
+    pub fn retry_refresh(&mut self, cx: &mut Context<Self>) {
+        self.refresh_now(cx);
+    }
+
+    /// Whether the footer should paint the Retry button next to the failure.
+    pub fn can_retry_refresh(&self) -> bool {
+        self.refresh_failure.is_some() && self.has_repo
+    }
+
+    /// Graph page failure for the revision. A current failure is surfaced as a
+    /// retained-page failure; any other page failure keeps the historical
+    /// status-line error and leaves the visible page alone.
+    pub fn fail_graph_load(
+        &mut self,
+        graph_revision: u64,
+        reason: impl Into<String>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if graph_revision != self.graph_revision {
+            return false;
+        }
+        self.graph_load_claim = None;
+        if self.refresh_in_flight && self.core_graph.is_some() {
+            self.fail_refresh(reason, cx);
+        } else {
+            let message = format!("Unable to load the repository: {}", reason.into());
+            self.post_status(message, StatusTone::Error, cx);
+        }
+        // A notice that arrived while this read was in flight stays pending and
+        // starts now that the read has settled.
+        self.drain_pending_refresh(cx);
+        true
+    }
+
+    /// Action completion hook. This is the one owner of the post-action refresh
+    /// request: it releases the action flag and starts exactly one refresh when
+    /// the action asked for one, the repository is unchanged, and no read or
+    /// debounce is already pending. It returns whether a read is now running;
+    /// a coalesced request leaves `refresh_pending()` true.
+    pub fn finish_action(
+        &mut self,
+        repo_epoch: u64,
+        refresh_needed: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.set_action_running(false, cx);
+        if repo_epoch != self.repo_epoch {
+            return false;
+        }
+        if refresh_needed {
+            self.request_refresh_after_action(cx);
+        } else {
+            self.drain_pending_refresh(cx);
+        }
+        self.refresh_in_flight
+    }
+
+    /// Mark the graph dirty because an accepted write completed. The next refresh
+    /// is deferred until a running debounce or read settles; only one request is
+    /// ever pending.
+    fn request_refresh_after_action(&mut self, cx: &mut Context<Self>) {
+        if !self.has_repo {
+            return;
+        }
+        self.graph_stale = true;
+        if self.action_running || self.graph_read_active() || self.refresh_debounce != 0 {
+            self.refresh_dirty = true;
+            cx.notify();
+            return;
+        }
+        self.start_refresh(cx);
     }
 
     /// Replace the request and reload. Like a refresh, the previous target is
@@ -591,15 +951,28 @@ impl AppState {
         if !self.has_repo {
             return false;
         }
-        if query == self.graph_query { return true; }
+        if query == self.graph_query {
+            return true;
+        }
         let raw = query.branches.clone().unwrap_or_default();
         let selection = if self.repo_session.is_some() && query.branches.is_some() {
-            let ids = self.core_graph.as_ref().and_then(|graph| exact_ref_ids(graph, &self.native_refs, &raw));
+            let ids = self
+                .core_graph
+                .as_ref()
+                .and_then(|graph| exact_ref_ids(graph, &self.native_refs, &raw));
             let Some(ref_ids) = ids.filter(|ids| !ids.is_empty()) else {
-                self.post_status("The selected reference is no longer in this graph.", StatusTone::Error, cx);
+                self.post_status(
+                    "The selected reference is no longer in this graph.",
+                    StatusTone::Error,
+                    cx,
+                );
                 return false;
             };
-            GraphSelectionRequest::Branches { ref_ids, names: vec![], globs: vec![] }
+            GraphSelectionRequest::Branches {
+                ref_ids,
+                names: vec![],
+                globs: vec![],
+            }
         } else {
             GraphSelectionRequest::All
         };
@@ -630,10 +1003,18 @@ impl AppState {
         if let GraphSelectionRequest::Branches { ref_ids, .. } = &request.selection {
             for id in ref_ids {
                 let retained = self.core_graph.as_ref().and_then(|graph| {
-                    graph.refs.iter().zip(&self.native_refs).find(|(reference, _)| &reference.ref_id == id)
+                    graph
+                        .refs
+                        .iter()
+                        .zip(&self.native_refs)
+                        .find(|(reference, _)| &reference.ref_id == id)
                 });
                 let Some((_, reference)) = retained else {
-                    self.post_status("The selected reference is no longer in this graph.", StatusTone::Error, cx);
+                    self.post_status(
+                        "The selected reference is no longer in this graph.",
+                        StatusTone::Error,
+                        cx,
+                    );
                     return;
                 };
                 raw.push(reference.raw_name.clone());
@@ -657,6 +1038,9 @@ impl AppState {
         self.limit_reached = false;
         self.loading_more = false;
         self.more_slot.invalidate();
+        self.refresh_failure = None;
+        self.graph_load_claim = None;
+        self.cancel_refresh_wait();
         cx.notify();
     }
 
@@ -726,7 +1110,18 @@ impl AppState {
         self.more_available = graph.more_commits_available;
         self.graph = Some(graph);
         self.graph_stale = false;
+        self.refresh_failure = None;
+        self.graph_load_claim = None;
+        if self
+            .status
+            .as_ref()
+            .is_some_and(|status| status.text.starts_with(REFRESH_FAILURE_PREFIX))
+        {
+            self.status = None;
+            cx.emit(AppEvent::StatusChanged);
+        }
         cx.notify();
+        self.drain_pending_refresh(cx);
         true
     }
 
@@ -742,10 +1137,21 @@ impl AppState {
             return false;
         }
         if !self.requested_raw_refs.is_empty()
-            && let GraphSelectionRequest::Branches { ref_ids, .. } = &mut self.graph_request.selection
+            && let GraphSelectionRequest::Branches { ref_ids, .. } =
+                &mut self.graph_request.selection
         {
-            let Some(ids) = exact_ref_ids(&loaded.result, &loaded.native_refs, &self.requested_raw_refs) else {
-                self.post_status("The loaded graph does not contain the requested references.", StatusTone::Error, cx);
+            let Some(ids) = exact_ref_ids(
+                &loaded.result,
+                &loaded.native_refs,
+                &self.requested_raw_refs,
+            ) else {
+                let reason =
+                    "The loaded graph does not contain the requested references.".to_string();
+                if self.refresh_in_flight {
+                    self.fail_refresh(reason, cx);
+                } else {
+                    self.post_status(reason, StatusTone::Error, cx);
+                }
                 return false;
             };
             *ref_ids = ids;
@@ -764,6 +1170,11 @@ impl AppState {
     /// Load one more page through the session. Returns false when no more page
     /// can start (no session, no retained query, or already loading).
     pub fn request_more(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.graph_stale || self.graph_read_active() {
+            // A stale page cannot authorize new writes or paging; the refresh
+            // that clears the flag also restores the retained count.
+            return false;
+        }
         let (Some(session), Some(repo), Some(query_id), true) = (
             self.session.clone(),
             self.repo_session.clone(),
@@ -792,15 +1203,34 @@ impl AppState {
                     query_id: query_id.clone(),
                     count,
                 };
-                let result = session.load_graph(request, cancel.clone()).map_err(|e| e.message)?;
-                if cancel.is_cancelled() { return Err("Graph paging cancelled".to_string()); }
-                let refs = session.retained_native_refs(&repo_id, &result.query_id).map_err(|e| e.message)?;
-                let (view, replaced) = match append_graph_page(&current, &result, &refs, first_parent)? {
+                let result = session
+                    .load_graph(request, cancel.clone())
+                    .map_err(|e| e.message)?;
+                if cancel.is_cancelled() {
+                    return Err("Graph paging cancelled".to_string());
+                }
+                let refs = session
+                    .retained_native_refs(&repo_id, &result.query_id)
+                    .map_err(|e| e.message)?;
+                let (view, replaced) =
+                    match append_graph_page(&current, &result, &refs, first_parent)? {
                     Some(appended) => (appended, false),
-                    None => (repo_graph_from_result(&result, &refs, &current.path, first_parent)?, true),
+                        None => (
+                            repo_graph_from_result(&result, &refs, &current.path, first_parent)?,
+                            true,
+                        ),
                 };
-                if cancel.is_cancelled() { return Err("Graph paging cancelled".to_string()); }
-                Ok((LoadedGraph { view, result: Arc::new(result), native_refs: refs }, replaced))
+                if cancel.is_cancelled() {
+                    return Err("Graph paging cancelled".to_string());
+                }
+                Ok((
+                    LoadedGraph {
+                        view,
+                        result: Arc::new(result),
+                        native_refs: refs,
+                    },
+                    replaced,
+                ))
             },
             move |state, result, cx| state.apply_more(revision, generation, result, cx),
         );
@@ -823,19 +1253,33 @@ impl AppState {
         let (loaded, replaced) = match result {
             Ok(Ok(value)) => value,
             Ok(Err(error)) => {
-                self.post_status(format!("Unable to load more commits: {error}"), StatusTone::Error, cx);
+                self.post_status(
+                    format!("Unable to load more commits: {error}"),
+                    StatusTone::Error,
+                    cx,
+                );
+                self.drain_pending_refresh(cx);
                 return;
             }
             Err(error) => {
-                self.post_status(format!("Unable to load more commits: {error:?}"), StatusTone::Error, cx);
+                self.post_status(
+                    format!("Unable to load more commits: {error:?}"),
+                    StatusTone::Error,
+                    cx,
+                );
+                self.drain_pending_refresh(cx);
                 return;
             }
         };
-        if replaced {
+        let target_revision = if replaced {
             // Invalidate every target captured against a changed prefix.
             self.graph_revision = self.graph_revision.wrapping_add(1);
-        }
-        self.publish_session_graph(self.graph_revision, loaded, cx);
+            self.graph_revision
+        } else {
+            revision
+        };
+        self.publish_session_graph(target_revision, loaded, cx);
+        self.drain_pending_refresh(cx);
     }
 
     fn resolve_selection(&mut self, graph: &RepoGraph) {
@@ -984,12 +1428,30 @@ impl AppState {
             );
             return false;
         }
+        if self.graph_stale {
+            self.post_status(
+                format!(
+                    "{}Actions are disabled until the graph is refreshed.",
+                    self.refresh_failure
+                        .as_deref()
+                        .map(|message| format!("{message}. "))
+                        .unwrap_or_default()
+                ),
+                StatusTone::Info,
+                cx,
+            );
+            return false;
+        }
         if self.action_running {
             self.post_status("Another action is already running.", StatusTone::Info, cx);
             return false;
         }
         if !self.action_target_is_current(&intent) {
-            self.post_status("The action target is no longer in the displayed graph.", StatusTone::Error, cx);
+            self.post_status(
+                "The action target is no longer in the displayed graph.",
+                StatusTone::Error,
+                cx,
+            );
             return false;
         }
         cx.emit(AppEvent::ActionRequested(intent));
@@ -1012,6 +1474,12 @@ impl AppState {
         self.action_running = running;
         cx.emit(AppEvent::ActionRunningChanged(running));
         cx.notify();
+    }
+
+    /// Visible footer retry for a failed retained-page refresh. The graph view
+    /// owns the actual button; this command is what that click calls.
+    pub fn retry_refresh_action(&mut self, cx: &mut Context<Self>) {
+        self.retry_refresh(cx);
     }
 
     pub fn open_panel(&mut self, kind: PanelKind, cx: &mut Context<Self>) {
@@ -1093,19 +1561,83 @@ impl AppState {
         }
     }
 
-    fn on_core_notice(&mut self, notice: Notice, cx: &mut Context<Self>) {
+    /// Apply one core notice on the UI thread. A repository change is bound to
+    /// the exact `repo_id` and its monotonic watch revision: a delayed notice for
+    /// another binding, or one whose revision does not advance, is dropped
+    /// before it can mark the visible graph stale.
+    ///
+    /// `AppState` owns one notice policy: debounce, deferral, coalescing and the
+    /// one post-action refresh. This function is that policy's only entry.
+    pub(crate) fn on_core_notice(&mut self, notice: Notice, cx: &mut Context<Self>) {
         match notice {
-            Notice::RepoChanged(_) => {
+            Notice::RepoChanged { repo_id, revision } => {
+                if self.repo_session.as_ref().map(|repo| repo.repo_id.as_str())
+                    != Some(repo_id.as_str())
+                    || revision <= self.notice_revision
+                {
+                    return;
+                }
+                self.notice_revision = revision;
                 self.graph_stale = true;
                 cx.emit(AppEvent::RepoChanged {
                     generation: self.repo_session.as_ref().map_or(0, |repo| repo.generation),
                 });
+                self.schedule_notice_refresh(repo_id, cx);
             }
             Notice::PromptPending(generation) => {
                 cx.emit(AppEvent::PromptPending { generation });
             }
             Notice::AvatarsReady(_) => {}
         }
+    }
+
+    /// Test seam for deterministic notice delivery. Production notices enter
+    /// through the session receiver; this exercises the same policy entry point
+    /// without a watcher or wall-clock wait.
+    #[cfg(debug_assertions)]
+    pub fn deliver_notice_for_test(&mut self, notice: Notice, cx: &mut Context<Self>) {
+        self.on_core_notice(notice, cx);
+    }
+
+    /// Start the one 300 ms debounce for the current repository epoch. A second
+    /// notice inside the window replaces the timer, so five notices still start
+    /// one read. The token and repo epoch make a stale timer a no-op after a
+    /// switch.
+    fn schedule_notice_refresh(&mut self, repo_id: String, cx: &mut Context<Self>) {
+        if !self.has_repo || self.repo_session.is_none() {
+            return;
+        }
+        self.refresh_debounce = self.refresh_debounce.wrapping_add(1);
+        let token = self.refresh_debounce;
+        let repo_epoch = self.repo_epoch;
+        self.refresh_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(REFRESH_DEBOUNCE).await;
+            let _ = this.update(cx, |state, cx| {
+                if state.refresh_debounce != token || state.repo_epoch != repo_epoch {
+                    return;
+                }
+                state.refresh_debounce = 0;
+                if state.repo_session.as_ref().map(|repo| repo.repo_id.as_str())
+                    != Some(repo_id.as_str())
+                {
+                    // A switch already reset the policy, but the binding is
+                    // rechecked here so no late timer can read another repo.
+                    return;
+                }
+                if state.action_running
+                    || state.graph_read_active()
+                    || state.graph.is_none()
+                    || state.core_graph.is_none()
+                {
+                    // The pending dirty flag already covers this wait; the
+                    // action/graph completion drains it exactly once.
+                    state.refresh_dirty = true;
+                    cx.notify();
+                    return;
+                }
+                state.start_refresh(cx);
+            });
+        }));
     }
 }
 
@@ -1117,12 +1649,22 @@ fn force_session_graph_limits(options: &mut GraphOptions) {
     options.show_untracked = false;
 }
 
-fn exact_ref_ids(graph: &GraphResult, native: &[NativeRef], raw: &[Vec<u8>]) -> Option<Vec<String>> {
+fn exact_ref_ids(
+    graph: &GraphResult,
+    native: &[NativeRef],
+    raw: &[Vec<u8>],
+) -> Option<Vec<String>> {
     // Core projects GraphResult::refs from this same retained native catalog, in order.
-    raw.iter().map(|raw| {
-        graph.refs.iter().zip(native).find(|(_, reference)| &reference.raw_name == raw)
+    raw.iter()
+        .map(|raw| {
+            graph
+                .refs
+                .iter()
+                .zip(native)
+                .find(|(_, reference)| &reference.raw_name == raw)
             .map(|(reference, _)| reference.ref_id.clone())
-    }).collect()
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -1183,18 +1725,30 @@ mod tests {
             });
         };
         publish(cx, 1, graph("repo-a", &["a", "b"]));
-        assert_eq!(state.read_with(cx, |state, _| state.selected_oid().map(str::to_string)), Some("a".to_string()));
+        assert_eq!(
+            state.read_with(cx, |state, _| state.selected_oid().map(str::to_string)),
+            Some("a".to_string())
+        );
         let first_epoch = state.read_with(cx, |state, _| state.selection_epoch());
 
         state.update(cx, |state, cx| state.refresh_graph(cx));
         assert_eq!(state.read_with(cx, |state, _| state.graph_revision()), 2);
         assert!(state.read_with(cx, |state, _| state.graph().is_none()));
-        assert_eq!(state.read_with(cx, |state, _| state.selected_oid().map(str::to_string)), Some("a".to_string()));
+        assert_eq!(
+            state.read_with(cx, |state, _| state.selected_oid().map(str::to_string)),
+            Some("a".to_string())
+        );
 
         // `a` moved from row 0 to row 1; the OID survives the refresh.
         publish(cx, 2, graph("repo-a", &["b", "a"]));
-        assert_eq!(state.read_with(cx, |state, _| state.selected_oid().map(str::to_string)), Some("a".to_string()));
-        assert_eq!(state.read_with(cx, |state, _| state.selection_epoch()), first_epoch);
+        assert_eq!(
+            state.read_with(cx, |state, _| state.selected_oid().map(str::to_string)),
+            Some("a".to_string())
+        );
+        assert_eq!(
+            state.read_with(cx, |state, _| state.selection_epoch()),
+            first_epoch
+        );
 
         // A stale publication cannot replace the current snapshot.
         state.update(cx, |state, cx| state.refresh_graph(cx));
@@ -1228,10 +1782,19 @@ mod tests {
         let first_epoch = state.read_with(cx, |state, _| state.selection_epoch());
         assert!(!state.update(cx, |state, cx| state.select_row(1, 7, cx)));
         assert!(state.update(cx, |state, cx| state.select_row(1, 0, cx)));
-        assert_eq!(state.read_with(cx, |state, _| state.selection_epoch()), first_epoch);
+        assert_eq!(
+            state.read_with(cx, |state, _| state.selection_epoch()),
+            first_epoch
+        );
         assert!(state.update(cx, |state, cx| state.select_row(1, 1, cx)));
-        assert_eq!(state.read_with(cx, |state, _| state.selected_oid().map(str::to_string)), Some("b".to_string()));
-        assert_eq!(state.read_with(cx, |state, _| state.selection_epoch()), first_epoch + 1);
+        assert_eq!(
+            state.read_with(cx, |state, _| state.selected_oid().map(str::to_string)),
+            Some("b".to_string())
+        );
+        assert_eq!(
+            state.read_with(cx, |state, _| state.selection_epoch()),
+            first_epoch + 1
+        );
 
         state.update(cx, |state, cx| {
             let position = gpui::point(gpui::px(1.0), gpui::px(2.0));

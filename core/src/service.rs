@@ -582,7 +582,7 @@ mod tests {
         use std::sync::mpsc::channel;
         fn receive(rx:&std::sync::mpsc::Receiver<Notice>,seen:&mut u64,what:&str)->u64 {
             match rx.recv_timeout(std::time::Duration::from_secs(5)) {
-                Ok(Notice::RepoChanged(revision))=>{assert!(revision>*seen,"{what}: revision {revision} must exceed {seen}");*seen=revision;revision},
+                Ok(Notice::RepoChanged { revision, .. })=>{assert!(revision>*seen,"{what}: revision {revision} must exceed {seen}");*seen=revision;revision},
                 Ok(Notice::PromptPending(_))=>panic!("{what}: unexpected prompt notice"),
                 Ok(Notice::AvatarsReady(_))=>panic!("{what}: unexpected avatar notice"),
                 Err(error)=>panic!("{what}: no notification within 5 s: {error:?}"),
@@ -613,7 +613,7 @@ mod tests {
         receive(&rx,&mut seen,"B watcher before old cleanup");
         end.wait();worker.join().unwrap();
         assert_eq!(s.list_projects().unwrap().list.active_repo_id,Some(opened.repo.repo_id));
-        while let Ok(Notice::RepoChanged(revision))=rx.try_recv() {assert!(revision>seen,"drained revision must be monotonic");seen=revision;}
+        while let Ok(Notice::RepoChanged { revision, .. })=rx.try_recv() {assert!(revision>seen,"drained revision must be monotonic");seen=revision;}
         b.write(b"after-late-cleanup",b"changed\n");
         receive(&rx,&mut seen,"B watcher after old cleanup");
         s.shutdown();

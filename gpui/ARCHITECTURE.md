@@ -126,8 +126,27 @@ Read through getters. Mutate only through:
   a core repo id.
 - `refresh_graph(cx)` and `refresh_now(cx)` — invalidate the snapshot and advance
   the graph revision; the previous target is retained until publication.
-  `graph_stale()` is the placeholder notification flag for the later refresh
-  strategy.
+  `refresh_now` defers while an action or graph read owns the window.
+  `graph_stale()` reports that a notice or accepted write invalidated the page;
+  actions are refused until publication clears it.
+- Repository-change refresh is one `AppState` policy. A `RepoChanged` notice
+  carries the exact `repo_id` and monotonic watch revision; a notice for another
+  binding or with a non-increasing revision is dropped before it changes state.
+  The first newer notice starts a 300 ms debounce that coalesces duplicates
+  into one read. A running action, a claimed graph read or `request_more`
+  defers the refresh; the pending request drains exactly once when the read or
+  action settles. A failed refresh keeps the visible page, sets `graph_stale()`,
+  posts `Repository changed; refresh failed: <reason>` with a footer Retry, and
+  keeps the old `GraphResult::requested_count` (capped at 100000) for the retry.
+  A repository switch cancels the debounce and every pending read.
+- `begin_graph_load(graph_revision)` claims one page read for that revision and
+  returns the count it must use: the retained page's `requested_count` for a
+  refresh, otherwise `paging.initial_count`. `fail_graph_load(graph_revision,
+  reason, cx)` reports a failed current read. `publish_graph` and
+  `publish_session_graph` remain revision-gated and clear the stale flag.
+- `finish_action(repo_epoch, refresh_needed, cx)` is the one post-action owner:
+  it releases the action flag and starts or coalesces exactly one refresh. An
+  action end and a notice that arrived during the action never read twice.
 - `set_graph_query(query, cx)` and `set_graph_request(GraphRequest, cx)` — replace
   the request, invalidate the snapshot and advance the graph revision.
   `GraphRequest { selection: All | Head | Branches { ref_ids, names, globs },
