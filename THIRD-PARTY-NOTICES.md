@@ -19,10 +19,10 @@ sections below. No GPL- or AGPL-only dependency is present.
 - `BSD-3-Clause` — 9 license text(s), 11 crate(s)
 - `CC0-1.0` — 1 license text(s), 2 crate(s)
 - `ISC` — 24 license text(s), 24 crate(s)
-- `MIT` — 98 license text(s), 151 crate(s)
+- `MIT` — 98 license text(s), 152 crate(s)
 - `MPL-2.0` — 2 license text(s), 2 crate(s)
 - `Unicode-3.0` — 3 license text(s), 20 crate(s)
-- `Zlib` — 4 license text(s), 4 crate(s)
+- `Zlib` — 4 license text(s), 5 crate(s)
 
 ## 0BSD
 
@@ -9859,7 +9859,7 @@ Used by:
 - `serde_core 1.0.229` — https://github.com/serde-rs/serde
 - `serde_derive 1.0.229` — https://github.com/serde-rs/serde
 - `serde_derive_internals 0.30.0` — https://github.com/serde-rs/serde
-- `serde_json 1.0.145` — https://github.com/serde-rs/json
+- `serde_json 1.0.154` — https://github.com/serde-rs/json
 - `serde_json_lenient 0.2.4` — https://github.com/google/serde_json_lenient
 - `serde_repr 0.1.21` — https://github.com/dtolnay/serde-repr
 - `serde_urlencoded 0.7.1` — https://github.com/nox/serde_urlencoded
@@ -14153,6 +14153,7 @@ OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 Used by:
 
 - `endi 1.1.1` — https://github.com/zeenix/endi
+- `zmij 1.0.23` — https://github.com/dtolnay/zmij
 - `zvariant_utils 4.2.0` — https://github.com/z-galaxy/zbus/
 
 ```text
@@ -15852,6 +15853,7 @@ the following restrictions:
 Used by:
 
 - `foldhash 0.1.5` — https://github.com/orlp/foldhash
+- `foldhash 0.2.0` — https://github.com/orlp/foldhash
 
 ```text
 Copyright (c) 2024 Orson Peters
