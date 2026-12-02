@@ -281,15 +281,6 @@ impl FindBar {
             self.selection = 0..0;
             self.marked = None;
             self.last_refs.clear();
-            let query = self.app.read_with(cx, |state, _| state.graph_query().clone());
-            let query_changed = self
-                .app
-                .read_with(cx, |state, _| state.graph_query() != &query);
-            if query_changed {
-                self.app.update(cx, |state, cx| {
-                    state.set_graph_query(query, cx);
-                });
-            }
             changed = true;
         }
         let revision_changed = graph_revision != self.last_graph_revision;
