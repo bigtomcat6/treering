@@ -145,6 +145,7 @@ impl Modal {
             .first()
             .cloned()
             .or_else(|| self.primary.is_some().then(|| self.primary_focus.clone()))
+            .or_else(|| self.secondary.is_some().then(|| self.secondary_focus.clone()))
             .unwrap_or_else(|| self.container_focus.clone())
     }
 

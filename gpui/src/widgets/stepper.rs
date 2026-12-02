@@ -68,6 +68,13 @@ impl Stepper {
                     }
                     cx.notify();
                 }
+                if parsed != clamped {
+                    let input = input.clone();
+                    let text = clamped.to_string();
+                    cx.defer(move |cx| {
+                        input.update(cx, |field, cx| field.set_value(text, cx));
+                    });
+                }
             }
         }));
         this
@@ -91,6 +98,10 @@ impl Stepper {
 
     pub fn input_focus_handle(&self, cx: &App) -> FocusHandle {
         self.input.read(cx).focus_handle()
+    }
+
+    pub fn input_value(&self, cx: &App) -> String {
+        self.input.read(cx).value()
     }
 
     pub fn set_value(&mut self, value: i64, cx: &mut Context<Self>) {

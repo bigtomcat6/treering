@@ -484,6 +484,11 @@ fn stepper_clamps_steps_and_arrow_keys(cx: &mut TestAppContext) {
         3,
         "typed values are clamped"
     );
+    assert_eq!(
+        stepper.read_with(cx, |stepper, cx| stepper.input_value(cx)),
+        "3",
+        "the visible field is synchronised with the clamped value"
+    );
     assert_eq!(changes.get(), 6);
 }
 
