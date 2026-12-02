@@ -1,20 +1,29 @@
 //! Graph painting and row markup. Every range comes from a budgeted viewport
 //! window; nothing here walks all commits or all graph segments.
 
-use treering_graph::SegmentPart;
 use gpui::{
     ClickEvent, ContentMask, Context, Div, Hsla, MouseButton, MouseDownEvent, PathBuilder,
-    SharedString, canvas, div, point, prelude::*, px, quad, rgb, size,
+    SharedString, StyledText, TextStyle, canvas, div, point, prelude::*, px, quad, rgb, size,
 };
+use treering_graph::SegmentPart;
 
+use super::rows::{DisplayRow, PagingRow};
 use super::{
-    ACCENT, DIM, EDGE_CAP, FOOTER_HEIGHT, GRID_OFFSET_X, HEADER_HEIGHT, LANE_COLOURS, LIST_BG,
-    MAX_VISIBLE_LANES, NODE_SIZE, PANEL_BG, ROW_HEIGHT, ROW_STEP, RenderReport,
-    SELECTED_BG,
+    ACCENT, Column, ColumnWidths, DIM, EDGE_CAP, FOOTER_HEIGHT, GRID_OFFSET_X, HEADER_HEIGHT,
+    LANE_COLOURS, LIST_BG, MAX_VISIBLE_LANES, NODE_SIZE, PANEL_BG, ROW_HEIGHT, ROW_STEP,
+    RenderReport, SELECTED_BG,
 };
-use crate::app_state::GraphDisplay;
+use crate::app_state::{GraphDisplay, RowTarget};
 use crate::data::{GraphSegment, RefKind, RepoGraph};
+use crate::text::InlineText;
 use crate::view::WINDOW_TITLE;
+
+/// Background tint shared by both rows in an active comparison.
+const COMPARE_BG: u32 = 0x1e3a5f;
+/// Text colour for muted (merge / non-ancestor) commit rows.
+const MUTED_TEXT: u32 = 0x6b7280;
+/// Paging failure text, matching the load-error tone.
+const ERROR_TEXT: u32 = super::ERROR;
 
 const EDGE_WIDTH: f32 = 2.0;
 
@@ -33,11 +42,7 @@ impl ProjectedSegment {
             return false;
         }
         if x0 == x1 {
-            return x0 + radius > 0.0
-                && x0 - radius < width
-                && y1 > 0.0
-                && y0 < height
-                && y1 > y0;
+            return x0 + radius > 0.0 && x0 - radius < width && y1 > 0.0 && y0 < height && y1 > y0;
         }
 
         // A butt-capped stroke is a rectangle. Test both viewport axes and
@@ -62,11 +67,7 @@ impl ProjectedSegment {
 
 /// Incoming is top-to-centre, Through is top-to-bottom and Outgoing is
 /// centre-to-bottom. Only Outgoing can bend; all three paint as one line.
-pub(crate) fn project_segment(
-    segment: &GraphSegment,
-    row: usize,
-    offset: f32,
-) -> ProjectedSegment {
+pub(crate) fn project_segment(segment: &GraphSegment, row: usize, offset: f32) -> ProjectedSegment {
     let x = |column: usize| GRID_OFFSET_X + column as f32 * ROW_STEP;
     let top = row as f32 * ROW_HEIGHT - offset;
     let centre = top + ROW_HEIGHT / 2.0;
@@ -82,8 +83,9 @@ pub(crate) fn project_segment(
     }
 }
 
-pub(super) fn header_view(subtitle: &str, path: &str, ready: bool) -> Div {
+pub(super) fn header_view(subtitle: &str, path: &str, ready: bool, reserved_right: f32) -> Div {
     div()
+        .relative()
         .h(px(HEADER_HEIGHT))
         .w_full()
         .px_4()
@@ -112,11 +114,72 @@ pub(super) fn header_view(subtitle: &str, path: &str, ready: bool) -> Div {
         .child(
             div()
                 .max_w(px(520.0))
+                .pr(px(reserved_right))
                 .truncate()
                 .text_xs()
                 .text_color(rgb(DIM))
                 .child(SharedString::from(path.to_string())),
         )
+}
+
+/// The right-aligned Author/Date/Hash column labels. Each divider starts a
+/// width drag handled by the graph view; widths live there and are never
+/// persisted by this task.
+pub(super) fn column_header_strip(
+    columns: ColumnWidths,
+    cx: &mut Context<super::GraphView>,
+) -> Div {
+    let cell = |label: &'static str, column: Column, width: f32| {
+        let selector = match column {
+            Column::Author => "treering-col-author",
+            Column::Date => "treering-col-date",
+            Column::Hash => "treering-col-hash",
+        };
+        div()
+            .relative()
+            .h_full()
+            .w(px(width))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_end()
+            .pr_1()
+            .text_xs()
+            .text_color(rgb(DIM))
+            .child(SharedString::from(label))
+            .child(
+                div()
+                    .debug_selector(move || selector.to_string())
+                    .absolute()
+                    .left_0()
+                    .top_0()
+                    .bottom_0()
+                    .w(px(7.0))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(
+                            move |this: &mut super::GraphView, event: &MouseDownEvent, _, cx| {
+                                this.on_column_mouse_down(column, event, cx);
+                                cx.stop_propagation();
+                            },
+                        ),
+                    ),
+            )
+    };
+    div()
+        .absolute()
+        .right_0()
+        .top_0()
+        .h_full()
+        .flex()
+        .items_center()
+        .child(cell("Author", Column::Author, columns.author))
+        .child(cell("Date", Column::Date, columns.date))
+        .child(cell("Hash", Column::Hash, columns.hash))
+}
+
+pub(super) fn column_strip_width(columns: ColumnWidths) -> f32 {
+    columns.author + columns.date + columns.hash
 }
 
 pub(super) fn footer_view(left: &str, right: &str) -> Div {
@@ -161,42 +224,120 @@ fn lane_colour(colour: usize) -> Hsla {
     rgb(LANE_COLOURS[colour % LANE_COLOURS.len()]).into()
 }
 
+/// One painted node. Stash rows use a square instead of the commit circle so
+/// the shape differs without changing the lane geometry.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PaintedNode {
+    x: f32,
+    y: f32,
+    colour: Hsla,
+    square: bool,
+    hollow: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct DashedSegment {
+    start: (f32, f32),
+    end: (f32, f32),
+    colour: Hsla,
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn render_ready(
     graph: &RepoGraph,
+    rows: &[DisplayRow],
     offset: f32,
     selected: usize,
     frame: u64,
     list_height: f32,
     display: GraphDisplay,
     graph_revision: u64,
+    columns: ColumnWidths,
+    compare: Option<(RowTarget, RowTarget)>,
+    paging: Option<&PagingRow>,
     cx: &mut Context<super::GraphView>,
 ) -> (gpui::AnyElement, RenderReport) {
-    let total = graph.commits.len();
+    let total = rows.len() + usize::from(paging.is_some());
     let (first, last) = super::visible_row_span(offset, list_height, total);
     let visible_lanes = graph.layout.lanes.clamp(1, MAX_VISIBLE_LANES);
     let gutter = graph_width(graph.layout.lanes);
 
     let mut paths: Vec<(ProjectedSegment, Hsla)> = Vec::new();
-    'rows: for row in first..last {
-        if let Some(graph_row) = graph.layout.rows.get(row) {
-            for segment in &graph_row.segments {
-                if paths.len() >= EDGE_CAP {
-                    break 'rows;
+    let mut nodes: Vec<PaintedNode> = Vec::new();
+    let mut dashed: Vec<DashedSegment> = Vec::new();
+    let mut count_stash = 0usize;
+    let mut count_uncommitted = 0usize;
+    let mut count_muted = 0usize;
+
+    'rows: for row_index in first..last {
+        let Some(row) = rows.get(row_index) else {
+            continue;
+        };
+        if row.muted() {
+            count_muted += 1;
+        }
+        match row {
+            DisplayRow::Commit { commit_index, .. } | DisplayRow::Stash { commit_index, .. } => {
+                let stash = matches!(row, DisplayRow::Stash { .. });
+                if stash {
+                    count_stash += 1;
                 }
-                let projected = project_segment(segment, row, offset);
-                if projected.intersects_viewport(gutter, list_height) {
-                    paths.push((projected, lane_colour(segment.color_index)));
+                if let Some(graph_row) = graph.layout.rows.get(*commit_index) {
+                    let colour = lane_colour(graph_row.node_color);
+                    let colour = if row.muted() {
+                        colour.opacity(0.4)
+                    } else {
+                        colour
+                    };
+                    for segment in &graph_row.segments {
+                        if paths.len() >= EDGE_CAP {
+                            break 'rows;
+                        }
+                        let projected = project_segment(segment, row_index, offset);
+                        if projected.intersects_viewport(gutter, list_height) {
+                            paths.push((projected, colour));
+                        }
+                    }
+                    if graph_row.node_column < visible_lanes {
+                        let x = graph_row.node_column as f32 * ROW_STEP + GRID_OFFSET_X;
+                        let y = row_index as f32 * ROW_HEIGHT - offset + ROW_HEIGHT / 2.0;
+                        nodes.push(PaintedNode {
+                            x,
+                            y,
+                            colour,
+                            square: stash,
+                            hollow: false,
+                        });
+                    }
                 }
             }
-        }
-    }
-    let mut nodes: Vec<(f32, f32, Hsla)> = Vec::new();
-    for row in first..last {
-        if let Some(graph_row) = graph.layout.rows.get(row) {
-            if graph_row.node_column < visible_lanes {
-                let x = graph_row.node_column as f32 * ROW_STEP + GRID_OFFSET_X;
-                let y = row as f32 * ROW_HEIGHT - offset + ROW_HEIGHT / 2.0;
-                nodes.push((x, y, lane_colour(graph_row.node_color)));
+            DisplayRow::Uncommitted { .. } => {
+                count_uncommitted += 1;
+                // The uncommitted row is inserted above its parent, so the
+                // parent is the next display row when it is loaded.
+                let parent_column = rows
+                    .get(row_index + 1)
+                    .and_then(|next| next.commit_index())
+                    .and_then(|index| graph.layout.rows.get(index))
+                    .map(|row| row.node_column)
+                    .unwrap_or(0);
+                if parent_column < visible_lanes {
+                    let x = parent_column as f32 * ROW_STEP + GRID_OFFSET_X;
+                    let top = row_index as f32 * ROW_HEIGHT - offset;
+                    let colour = lane_colour(0);
+                    nodes.push(PaintedNode {
+                        x,
+                        y: top + ROW_HEIGHT / 2.0,
+                        colour,
+                        square: false,
+                        hollow: true,
+                    });
+                    dashed.push(DashedSegment {
+                        start: (x, top + ROW_HEIGHT / 2.0 + NODE_SIZE / 2.0),
+                        end: (x, top + ROW_HEIGHT),
+                        colour,
+                    });
+                }
             }
         }
     }
@@ -213,11 +354,52 @@ pub(super) fn render_ready(
         .bg(rgb(LIST_BG));
     let mut row_texts = Vec::with_capacity(last.saturating_sub(first));
 
+    let mut used_stash = 0usize;
+    let mut used_uncommitted = 0usize;
+    let mut used_muted = 0usize;
     for row_index in first..last {
-        let row = &graph.commits[row_index];
+        let Some(display_row) = rows.get(row_index) else {
+            let Some(paging) = paging else { continue };
+            let top = row_index as f32 * ROW_HEIGHT - offset;
+            let label = paging.label();
+            let mut paging_div = div()
+                .id("treering-paging-row")
+                .debug_selector(|| "treering-paging-row".to_string())
+                .absolute()
+                .left_0()
+                .top(px(top))
+                .w_full()
+                .h(px(ROW_HEIGHT))
+                .flex()
+                .items_center()
+                .px_4()
+                .text_xs()
+                .text_color(rgb(if paging.is_retry() {
+                    ERROR_TEXT
+                } else {
+                    ACCENT
+                }))
+                .child(SharedString::from(label.clone()));
+            if paging.is_retry() || matches!(paging, PagingRow::More) {
+                paging_div = paging_div.on_click(cx.listener(
+                    move |this: &mut super::GraphView, _: &ClickEvent, window, cx| {
+                        this.focus.focus(window);
+                        this.request_more(cx);
+                    },
+                ));
+            }
+            row_texts.push(label);
+            list = list.child(paging_div);
+            continue;
+        };
         let top = row_index as f32 * ROW_HEIGHT - offset;
         let selected_here = row_index == selected;
-        let row_oid = row.hash.clone();
+        let target = display_row.target(graph);
+        let compared = target.as_ref().is_some_and(|target| {
+            compare
+                .as_ref()
+                .is_some_and(|(from, to)| from == target || to == target)
+        });
         let mut row_div = div()
             .id(("treering-row", row_index))
             .debug_selector(move || format!("treering-row-{row_index}"))
@@ -227,20 +409,34 @@ pub(super) fn render_ready(
             .w_full()
             .h(px(ROW_HEIGHT))
             .flex()
-            .items_center()
-            .on_click(cx.listener(
-                move |this: &mut super::GraphView, _: &ClickEvent, window, cx| {
-                    this.focus.focus(window);
-                    // The row index belongs to the frame this hook was drawn in.
-                    this.select_index(graph_revision, row_index, cx);
-                },
-            ))
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(move |this: &mut super::GraphView, event: &MouseDownEvent, _, cx| {
-                    this.emit_context(row_oid.clone(), None, graph_revision, event.position, cx);
-                }),
-            );
+            .items_center();
+        if let Some(target) = target.clone() {
+            let compare_click = matches!(target, RowTarget::Commit { .. });
+            let emit_raw = None;
+            row_div = row_div
+                .on_click(cx.listener(
+                    move |this: &mut super::GraphView, event: &ClickEvent, window, cx| {
+                        this.focus.focus(window);
+                        // The row index belongs to the frame this hook was drawn in.
+                        let secondary = event.modifiers().secondary();
+                        this.click_index(graph_revision, row_index, secondary && compare_click, cx);
+                    },
+                ))
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(
+                        move |this: &mut super::GraphView, event: &MouseDownEvent, _, cx| {
+                            this.emit_context(
+                                target.clone(),
+                                emit_raw.clone(),
+                                graph_revision,
+                                event.position,
+                                cx,
+                            );
+                        },
+                    ),
+                );
+        }
 
         if selected_here {
             row_div = row_div.child(
@@ -252,98 +448,188 @@ pub(super) fn render_ready(
                     .bottom_0()
                     .bg(rgb(SELECTED_BG)),
             );
+        } else if compared {
+            row_div = row_div.child(
+                div()
+                    .absolute()
+                    .left(px(gutter))
+                    .top_0()
+                    .right_0()
+                    .bottom_0()
+                    .bg(rgb(COMPARE_BG)),
+            );
         }
 
         row_div = row_div.child(div().w(px(gutter)).flex_shrink_0());
         let mut plain = String::new();
+        let mut text_colour = if display_row.muted() {
+            MUTED_TEXT
+        } else {
+            super::TEXT
+        };
 
-        if !row.refs.is_empty() {
-            let shown = row.refs.len().min(4);
-            for (badge_index, label) in row.refs.iter().take(shown).enumerate() {
-                let text = match label.kind {
-                    RefKind::Head => "HEAD".to_string(),
-                    RefKind::Branch => label.name.clone(),
-                    RefKind::Remote => label.name.clone(),
-                    RefKind::Tag => format!("tag:{}", label.name),
-                };
-                plain.push_str(&text);
-                plain.push(' ');
-                row_div = row_div.child(ref_badge(
-                    &text,
-                    &label.kind,
-                    label.raw_name.clone(),
-                    row_index,
-                    badge_index,
-                    row.hash.clone(),
-                    graph_revision,
-                    cx,
-                ));
-            }
-            if row.refs.len() > shown {
-                let more = format!("+{}", row.refs.len() - shown);
-                plain.push_str(&more);
+        match display_row {
+            DisplayRow::Stash {
+                label,
+                commit_index,
+                ..
+            } => {
+                used_stash += 1;
+                let icon_text = "≡";
+                plain.push_str(icon_text);
                 plain.push(' ');
                 row_div = row_div.child(
                     div()
                         .text_xs()
-                        .text_color(rgb(DIM))
-                        .mr_2()
-                        .child(SharedString::from(more)),
+                        .text_color(rgb(ACCENT))
+                        .mr_1()
+                        .child(SharedString::from(icon_text)),
+                );
+                let commit = graph.commits.get(*commit_index);
+                let subject = format!(
+                    "{label} · {}",
+                    commit.map(|c| c.author.as_str()).unwrap_or("")
+                );
+                plain.push_str(label);
+                row_div = row_div.child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_xs()
+                        .text_color(rgb(super::TEXT))
+                        .child(SharedString::from(subject)),
                 );
             }
-        }
+            DisplayRow::Uncommitted { count } => {
+                used_uncommitted += 1;
+                let label = DisplayRow::uncommitted_label(*count);
+                plain.push_str(&label);
+                row_div = row_div.child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_xs()
+                        .text_color(rgb(ACCENT))
+                        .child(SharedString::from(label)),
+                );
+            }
+            DisplayRow::Commit { commit_index, .. } => {
+                if display_row.muted() {
+                    used_muted += 1;
+                }
+                let commit = &graph.commits[*commit_index];
+                if !commit.refs.is_empty() {
+                    let shown = commit.refs.len().min(4);
+                    for (badge_index, label) in commit.refs.iter().take(shown).enumerate() {
+                        let text = match label.kind {
+                            RefKind::Head => "HEAD".to_string(),
+                            RefKind::Branch => label.name.clone(),
+                            RefKind::Remote => label.name.clone(),
+                            RefKind::Tag => format!("tag:{}", label.name),
+                        };
+                        plain.push_str(&text);
+                        plain.push(' ');
+                        row_div = row_div.child(ref_badge(
+                            &text,
+                            &label.kind,
+                            label.raw_name.clone(),
+                            row_index,
+                            badge_index,
+                            Some(commit.hash.clone()),
+                            graph_revision,
+                            cx,
+                        ));
+                    }
+                    if commit.refs.len() > shown {
+                        let more = format!("+{}", commit.refs.len() - shown);
+                        plain.push_str(&more);
+                        plain.push(' ');
+                        row_div = row_div.child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(DIM))
+                                .mr_2()
+                                .child(SharedString::from(more)),
+                        );
+                    }
+                }
+                let subject = if commit.subject.trim().is_empty() {
+                    "(no subject)".to_string()
+                } else {
+                    commit.subject.trim().to_string()
+                };
+                let inline = InlineText::parse(&subject);
+                let style = TextStyle {
+                    color: rgb(text_colour).into(),
+                    ..Default::default()
+                };
+                let styled: StyledText = inline.styled_text(&style);
+                row_div =
+                    row_div.child(div().flex_1().min_w_0().truncate().text_xs().child(styled));
 
-        let subject = if row.subject.trim().is_empty() {
-            "(no subject)".to_string()
-        } else {
-            row.subject.trim().to_string()
-        };
-        row_div = row_div.child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .text_xs()
-                .child(SharedString::from(subject.clone())),
-        );
+                let author = commit.author.trim().to_string();
+                if display.show_author {
+                    row_div = row_div.child(
+                        div()
+                            .w(px(columns.author))
+                            .flex_shrink_0()
+                            .truncate()
+                            .text_xs()
+                            .text_color(rgb(DIM))
+                            .child(SharedString::from(author.clone())),
+                    );
+                }
+                let date = (display.format_date)(commit.date);
+                if display.show_date {
+                    row_div = row_div.child(
+                        div()
+                            .w(px(columns.date))
+                            .flex_shrink_0()
+                            .truncate()
+                            .text_xs()
+                            .text_color(rgb(DIM))
+                            .child(SharedString::from(date.clone())),
+                    );
+                }
+                row_div = row_div.child(
+                    div()
+                        .w(px(columns.hash))
+                        .flex_shrink_0()
+                        .truncate()
+                        .text_xs()
+                        .text_color(rgb(DIM))
+                        .child(SharedString::from(
+                            commit.hash.chars().take(10).collect::<String>(),
+                        )),
+                );
 
-        let author = row.author.trim().to_string();
-        if display.show_author {
-            row_div = row_div.child(
-                div()
-                    .w(px(150.0))
-                    .flex_shrink_0()
-                    .truncate()
-                    .text_xs()
-                    .text_color(rgb(DIM))
-                    .child(SharedString::from(author.clone())),
-            );
+                plain.push_str(&subject);
+                if display.show_author {
+                    plain.push_str("  ");
+                    plain.push_str(&author);
+                }
+                if display.show_date {
+                    plain.push_str("  ");
+                    plain.push_str(&date);
+                }
+                plain.push_str("  ");
+                plain.push_str(&commit.hash.chars().take(10).collect::<String>());
+                text_colour = if display_row.muted() {
+                    MUTED_TEXT
+                } else {
+                    super::TEXT
+                };
+            }
         }
-        let date = (display.format_date)(row.date);
-        if display.show_date {
-            row_div = row_div.child(
-                div()
-                    .w(px(118.0))
-                    .flex_shrink_0()
-                    .truncate()
-                    .text_xs()
-                    .text_color(rgb(DIM))
-                    .child(SharedString::from(date.clone())),
-            );
-        }
-
-        plain.push_str(&subject);
-        if display.show_author {
-            plain.push_str("  ");
-            plain.push_str(&author);
-        }
-        if display.show_date {
-            plain.push_str("  ");
-            plain.push_str(&date);
-        }
+        let _ = text_colour;
         row_texts.push(plain);
         list = list.child(row_div);
     }
+    count_stash = used_stash;
+    count_uncommitted = used_uncommitted;
+    count_muted = used_muted;
 
     let canvas = canvas(
         move |bounds, _, _| bounds,
@@ -367,8 +653,23 @@ pub(super) fn render_ready(
                         window.paint_path(path, *colour);
                     }
                 }
-                for (x, y, colour) in &nodes {
-                    let origin = point(bounds.origin.x + px(*x), bounds.origin.y + px(*y));
+                for segment in &dashed {
+                    let mut path =
+                        PathBuilder::stroke(px(EDGE_WIDTH)).dash_array(&[px(3.0), px(3.0)]);
+                    path.move_to(point(
+                        bounds.origin.x + px(segment.start.0),
+                        bounds.origin.y + px(segment.start.1),
+                    ));
+                    path.line_to(point(
+                        bounds.origin.x + px(segment.end.0),
+                        bounds.origin.y + px(segment.end.1),
+                    ));
+                    if let Ok(path) = path.build() {
+                        window.paint_path(path, segment.colour);
+                    }
+                }
+                for node in &nodes {
+                    let origin = point(bounds.origin.x + px(node.x), bounds.origin.y + px(node.y));
                     let node_bounds = gpui::Bounds {
                         origin: point(
                             origin.x - px(NODE_SIZE / 2.0),
@@ -378,10 +679,14 @@ pub(super) fn render_ready(
                     };
                     window.paint_quad(quad(
                         node_bounds,
-                        px(NODE_SIZE / 2.0),
-                        *colour,
-                        px(0.0),
-                        rgb(0x000000),
+                        px(if node.square { 1.0 } else { NODE_SIZE / 2.0 }),
+                        if node.hollow {
+                            rgb(LIST_BG)
+                        } else {
+                            node.colour.into()
+                        },
+                        px(if node.hollow { 1.0 } else { 0.0 }),
+                        node.colour,
                         Default::default(),
                     ));
                 }
@@ -409,6 +714,11 @@ pub(super) fn render_ready(
         row_texts,
         edge_paths,
         node_dots,
+        muted_rows: count_muted,
+        stash_rows: count_stash,
+        uncommitted_rows: count_uncommitted,
+        paging: paging.map(PagingRow::label),
+        columns,
     };
 
     (list.into_any_element(), report)
@@ -421,7 +731,7 @@ fn ref_badge(
     raw_name: Option<Vec<u8>>,
     row_index: usize,
     badge_index: usize,
-    commit_oid: String,
+    commit_oid: Option<String>,
     graph_revision: u64,
     cx: &mut Context<super::GraphView>,
 ) -> Div {
@@ -446,18 +756,23 @@ fn ref_badge(
         .debug_selector(move || format!("treering-ref-{row_index}-{badge_index}"))
         .on_mouse_down(
             MouseButton::Right,
-            cx.listener(move |this: &mut super::GraphView, event: &MouseDownEvent, _, cx| {
-                this.emit_context(
-                    commit_oid.clone(),
-                    raw_name.clone(),
-                    graph_revision,
-                    event.position,
-                    cx,
-                );
-                // The row has its own right-mouse hook at the commit level.
-                // A badge target is the leaf identity, so consume the bubble.
-                cx.stop_propagation();
-            }),
+            cx.listener(
+                move |this: &mut super::GraphView, event: &MouseDownEvent, _, cx| {
+                    let Some(oid) = commit_oid.as_ref() else {
+                        return;
+                    };
+                    this.emit_context(
+                        RowTarget::Commit { oid: oid.clone() },
+                        raw_name.clone(),
+                        graph_revision,
+                        event.position,
+                        cx,
+                    );
+                    // The row has its own right-mouse hook at the commit level.
+                    // A badge target is the leaf identity, so consume the bubble.
+                    cx.stop_propagation();
+                },
+            ),
         )
         .child(SharedString::from(text.to_string()))
 }

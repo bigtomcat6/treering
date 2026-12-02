@@ -2,24 +2,31 @@
 //! and bounded painting, and reads/writes selection only through `AppState`.
 
 mod render;
+pub mod rows;
 
 use std::sync::Arc;
 
 use gpui::{
-    Context, Entity, FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent, Pixels, Point, Render,
-    ScrollDelta, ScrollWheelEvent, Window, div, prelude::*, rgb,
+    Context, Entity, FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, Pixels, Point, Render, ScrollDelta, ScrollWheelEvent, Window, div, prelude::*,
+    rgb,
 };
 use treering_core::exec::CancelToken;
+use treering_core::types::{GraphResult, LoadGraphRequest};
 
-use crate::app_state::AppState;
+use crate::app_state::{AppState, RowTarget};
 use crate::data::{
     DEFAULT_COMMIT_LIMIT, GraphQuery, LoadedGraph, RepoGraph, load_query_cancellable,
     repo_graph_from_result,
 };
 use crate::jobs::{JobError, JobSlot};
-use treering_core::types::LoadGraphRequest;
 use crate::perf_trace;
-use render::{centered_body, footer_view, header_view, render_ready};
+use render::{
+    centered_body, column_header_strip, column_strip_width, footer_view, header_view, render_ready,
+};
+use rows::{
+    DisplayRow, PagingRow, RowOptions, extends_prefix, paging_row, plan_rows, should_auto_load,
+};
 
 pub const ROW_HEIGHT: f32 = 24.0;
 /// The graph list height with no occupied toolbar. Window layout may shrink it
@@ -52,7 +59,11 @@ pub(crate) fn visible_row_span(offset: f32, list_height: f32, total: usize) -> (
     let first = first_visible.saturating_sub(overscan).min(total);
     // The normal budget may trim overscan, but never a row in the viewport.
     let budget_end = (first + ROW_CAP).max(last_visible);
-    let last = last_visible.saturating_add(overscan).min(total).min(budget_end).max(first);
+    let last = last_visible
+        .saturating_add(overscan)
+        .min(total)
+        .min(budget_end)
+        .max(first);
     (first, last)
 }
 
@@ -88,6 +99,14 @@ pub struct RenderReport {
     pub row_texts: Vec<String>,
     pub edge_paths: usize,
     pub node_dots: usize,
+    /// Rows drawn with the muted treatment in this frame.
+    pub muted_rows: usize,
+    /// Stash and uncommitted rows materialised in this frame.
+    pub stash_rows: usize,
+    pub uncommitted_rows: usize,
+    /// The end-of-list paging row, when one is drawn.
+    pub paging: Option<String>,
+    pub columns: ColumnWidths,
 }
 
 impl Default for RenderReport {
@@ -103,7 +122,21 @@ impl Default for RenderReport {
             row_texts: Vec::new(),
             edge_paths: 0,
             node_dots: 0,
+            muted_rows: 0,
+            stash_rows: 0,
+            uncommitted_rows: 0,
+            paging: None,
+            columns: ColumnWidths::default(),
         }
+    }
+}
+
+fn row_options(preferences: &treering_core::types::Preferences) -> RowOptions {
+    RowOptions {
+        show_stashes: preferences.graph.show_stashes,
+        show_uncommitted: preferences.graph.show_uncommitted,
+        mute_merge_commits: preferences.rows.mute_merge_commits,
+        mute_non_ancestors: preferences.rows.mute_non_ancestors,
     }
 }
 
@@ -114,13 +147,82 @@ enum LoadState {
     Empty { message: String, is_error: bool },
 }
 
+/// Widths of the right-aligned author, date and hash columns. They live in the
+/// graph view only; per-repository persistence is a later task.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ColumnWidths {
+    pub author: f32,
+    pub date: f32,
+    pub hash: f32,
+}
+
+impl Default for ColumnWidths {
+    fn default() -> Self {
+        Self {
+            author: 150.0,
+            date: 118.0,
+            hash: 90.0,
+        }
+    }
+}
+
+impl ColumnWidths {
+    pub const MIN: f32 = 60.0;
+    pub const MAX: f32 = 400.0;
+
+    fn of(&self, column: Column) -> f32 {
+        match column {
+            Column::Author => self.author,
+            Column::Date => self.date,
+            Column::Hash => self.hash,
+        }
+    }
+
+    fn set(&mut self, column: Column, width: f32) {
+        let width = width.clamp(Self::MIN, Self::MAX);
+        match column {
+            Column::Author => self.author = width,
+            Column::Date => self.date = width,
+            Column::Hash => self.hash = width,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Column {
+    Author,
+    Date,
+    Hash,
+}
+
+struct ColumnDrag {
+    column: Column,
+    start_x: f32,
+    start_width: f32,
+}
+
 pub struct GraphView {
     app: Entity<AppState>,
     state: LoadState,
     focus: FocusHandle,
     offset: f32,
-    /// Derived from `AppState`; never a second selected OID.
+    /// Derived from `AppState`; never a second selected identity.
     selected: usize,
+    /// The ordered rows drawn for the current snapshot: commits, stash rows,
+    /// one uncommitted row and (separately) the paging row.
+    rows: Vec<DisplayRow>,
+    row_options: RowOptions,
+    auto_load: bool,
+    more_error: Option<(String, usize)>,
+    more_pending: bool,
+    more_start_rows: usize,
+    was_loading_more: bool,
+    more_available: bool,
+    loading_more: bool,
+    limit_reached: bool,
+    session_present: bool,
+    columns: ColumnWidths,
+    drag: Option<ColumnDrag>,
     last_render: RenderReport,
     frame_count: u64,
     trace_frames: bool,
@@ -129,6 +231,7 @@ pub struct GraphView {
     graph_revision: u64,
     selection_epoch: u64,
     display_epoch: u64,
+    preferences_epoch: u64,
     load_generation: u64,
     loader: GraphLoader,
     _state_observer: Option<gpui::Subscription>,
@@ -168,6 +271,7 @@ impl GraphView {
         let revision = state.read_with(cx, |state, _| state.graph_revision());
         let selection_epoch = state.read_with(cx, |state, _| state.selection_epoch());
         let display_epoch = state.read_with(cx, |state, _| state.display_epoch());
+        let preferences = state.read_with(cx, |state, _| state.preferences());
         let mut view = Self {
             app: state.clone(),
             state: if has_repo {
@@ -181,6 +285,19 @@ impl GraphView {
             focus,
             offset: 0.0,
             selected: 0,
+            rows: Vec::new(),
+            row_options: row_options(&preferences),
+            auto_load: preferences.paging.auto_load,
+            more_error: None,
+            more_pending: false,
+            more_start_rows: 0,
+            was_loading_more: false,
+            more_available: false,
+            loading_more: false,
+            limit_reached: false,
+            session_present: false,
+            columns: ColumnWidths::default(),
+            drag: None,
             last_render: RenderReport::default(),
             frame_count: 0,
             trace_frames: perf_trace::enabled(),
@@ -189,6 +306,7 @@ impl GraphView {
             graph_revision: revision,
             selection_epoch,
             display_epoch,
+            preferences_epoch: state.read_with(cx, |state, _| state.preferences_epoch()),
             load_generation: 0,
             loader,
             _state_observer: None,
@@ -200,7 +318,8 @@ impl GraphView {
             // Keep the empty-selection state; opening a repository will start a
             // load through `sync_from_state`.
         } else if let Some(graph) = state.read_with(cx, |state, _| state.graph()) {
-            view.adopt_snapshot(graph, cx);
+            let core = state.read_with(cx, |state, _| state.core_graph());
+            view.adopt_snapshot(graph, core, cx);
         } else {
             view.start_load(revision, cx);
         }
@@ -239,7 +358,10 @@ impl GraphView {
                 cx,
                 move |cancel| {
                     let mut selection = request.selection.to_core();
-                    if !raw_refs.is_empty() && let treering_core::types::GraphSelection::Branches { ref_ids, .. } = &mut selection {
+                    if !raw_refs.is_empty()
+                        && let treering_core::types::GraphSelection::Branches { ref_ids, .. } =
+                            &mut selection
+                    {
                         ref_ids.clear(); // the worker rebinds exact retained bytes against the current catalog
                     }
                     let result = session.service().load_graph_for_retained_refs(
@@ -250,16 +372,19 @@ impl GraphView {
                             options: request.options,
                             count,
                         },
-                        &raw_refs, cancel,
+                        &raw_refs,
+                        cancel,
                     )?;
                     let refs = session.retained_native_refs(&repo_id, &result.query_id)?;
                     let view = repo_graph_from_result(&result, &refs, &path_label, first_parent)
-                        .map_err(|error| treering_core::types::AppError::new(
-                            "",
-                            treering_core::types::ErrorCode::ParseError,
-                            &error,
-                            false,
-                        ))?;
+                        .map_err(|error| {
+                            treering_core::types::AppError::new(
+                                "",
+                                treering_core::types::ErrorCode::ParseError,
+                                &error,
+                                false,
+                            )
+                        })?;
                     Ok::<_, treering_core::types::AppError>(LoadedGraph {
                         view,
                         result: Arc::new(result),
@@ -267,9 +392,8 @@ impl GraphView {
                     })
                 },
                 move |view, result, cx| {
-                    let live = state.read_with(cx, |state, _| {
-                        (state.graph_revision(), state.repo_epoch())
-                    });
+                    let live = state
+                        .read_with(cx, |state, _| (state.graph_revision(), state.repo_epoch()));
                     if live != (revision, repo_epoch) {
                         return;
                     }
@@ -337,22 +461,85 @@ impl GraphView {
     }
 
     fn sync_from_state(&mut self, state: Entity<AppState>, cx: &mut Context<Self>) {
-        let (revision, selection_epoch, display_epoch, snapshot, has_repo, startup_error) = state
-            .read_with(cx, |state, _| {
-                (
-                    state.graph_revision(),
-                    state.selection_epoch(),
-                    state.display_epoch(),
-                    state.graph(),
-                    state.has_repo(),
-                    state.startup_error().map(str::to_string),
-                )
-            });
+        let (
+            revision,
+            selection_epoch,
+            display_epoch,
+            preferences_epoch,
+            snapshot,
+            core,
+            has_repo,
+            startup_error,
+            preferences,
+            selection,
+            more_available,
+            loading_more,
+            limit_reached,
+            session_present,
+        ) = state.read_with(cx, |state, _| {
+            (
+                state.graph_revision(),
+                state.selection_epoch(),
+                state.display_epoch(),
+                state.preferences_epoch(),
+                state.graph(),
+                state.core_graph(),
+                state.has_repo(),
+                state.startup_error().map(str::to_string),
+                state.preferences(),
+                state.selection().cloned(),
+                state.more_available(),
+                state.loading_more(),
+                state.limit_reached(),
+                state.session().is_some(),
+            )
+        });
         let mut changed = false;
+        let options = row_options(&preferences);
+        if options != self.row_options || preferences.paging.auto_load != self.auto_load {
+            self.row_options = options;
+            self.auto_load = preferences.paging.auto_load;
+            changed = true;
+        }
         if display_epoch != self.display_epoch {
             self.display_epoch = display_epoch;
             changed = true;
         }
+        if preferences_epoch != self.preferences_epoch {
+            self.preferences_epoch = preferences_epoch;
+            changed = true;
+        }
+        self.more_available = more_available;
+        self.limit_reached = limit_reached;
+        self.session_present = session_present;
+        // The view cannot create a typed paging failure itself; the AppState
+        // `More` path reports an error only through this stable status prefix.
+        // A failed request leaves `more_available` and the snapshot unchanged.
+        if self.more_pending && self.was_loading_more && !loading_more {
+            let graph_changed = match (&self.state, &snapshot) {
+                (LoadState::Ready(current), Some(next)) => !Arc::ptr_eq(current, next),
+                _ => snapshot.is_some(),
+            };
+            if !graph_changed && more_available {
+                let message = state
+                    .read_with(cx, |state, _| {
+                        state.status().map(|status| status.text.clone())
+                    })
+                    .filter(|text| text.starts_with("Unable to load more commits:"))
+                    .map(|text| {
+                        text.trim_start_matches("Unable to load more commits:")
+                            .trim_start()
+                            .to_string()
+                    })
+                    .unwrap_or_else(|| "the page could not be loaded".to_string());
+                self.more_error = Some((message, self.more_start_rows));
+            } else {
+                self.more_error = None;
+            }
+            self.more_pending = false;
+        }
+        self.was_loading_more = loading_more;
+        self.loading_more = loading_more;
         if !has_repo {
             if !matches!(self.state, LoadState::Empty { .. }) {
                 let message = startup_error
@@ -361,6 +548,7 @@ impl GraphView {
                     .unwrap_or_else(|| "Select a repository in the sidebar".to_string());
                 let is_error = startup_error.is_some();
                 self.state = LoadState::Empty { message, is_error };
+                self.rows.clear();
                 self.load.invalidate();
                 changed = true;
             } else if let LoadState::Empty { message, is_error } = &mut self.state {
@@ -377,30 +565,49 @@ impl GraphView {
         } else if revision != self.graph_revision {
             self.graph_revision = revision;
             self.load.invalidate();
+            self.more_pending = false;
+            self.more_error = None;
             if let Some(graph) = snapshot {
-                self.adopt_snapshot(graph, cx);
+                self.adopt_snapshot(graph, core.clone(), cx);
             } else {
+                // Retain the visible page while a same-repository refresh is in
+                // flight; an empty-selection or replacement load still shows
+                // the loading state.
+                if !matches!(self.state, LoadState::Ready(_)) {
+                    self.state = LoadState::Loading {
+                        path: state
+                            .read_with(cx, |state, _| state.requested_path().display().to_string()),
+                    };
+                    self.rows.clear();
+                }
                 self.start_load(revision, cx);
             }
             changed = true;
         } else if let Some(graph) = snapshot {
-            if !matches!(self.state, LoadState::Ready(_)) {
-                self.adopt_snapshot(graph, cx);
+            // More pages append at the same revision. Adopt every changed Arc
+            // so an append is painted without waiting for a revision bump.
+            let same_arc = match &self.state {
+                LoadState::Ready(current) => Arc::ptr_eq(current, &graph),
+                _ => false,
+            };
+            if !same_arc {
+                self.adopt_snapshot(graph, core.clone(), cx);
                 changed = true;
             }
         }
-        if selection_epoch != self.selection_epoch {
+
+        if let LoadState::Ready(graph) = &self.state {
+            let rows = plan_rows(graph, core.as_deref(), self.row_options);
+            if rows != self.rows {
+                self.rows = rows;
+                changed = true;
+            }
+        }
+        if self.selection_epoch != selection_epoch
+            || self.row_target_index(selection.as_ref()) != Some(self.selected)
+        {
             self.selection_epoch = selection_epoch;
-            let index = {
-                let oid = state.read_with(cx, |state, _| state.selected_oid().map(str::to_string));
-                match (&self.state, oid) {
-                    (LoadState::Ready(graph), Some(oid)) => {
-                        graph.commits.iter().position(|commit| commit.hash == oid)
-                    }
-                    _ => None,
-                }
-            };
-            if let Some(index) = index {
+            if let Some(index) = self.row_target_index(selection.as_ref()) {
                 if index != self.selected {
                     self.selected = index;
                     self.ensure_visible(index);
@@ -413,24 +620,66 @@ impl GraphView {
         }
     }
 
-    fn adopt_snapshot(&mut self, graph: Arc<RepoGraph>, cx: &mut Context<Self>) {
+    /// Resolve the shared selection identity to a display-row index. A stale or
+    /// missing target keeps the previous row rather than inventing one.
+    fn row_target_index(&self, target: Option<&RowTarget>) -> Option<usize> {
+        let LoadState::Ready(graph) = &self.state else {
+            return None;
+        };
+        let target = target?;
+        self.rows
+            .iter()
+            .position(|row| row.target(graph).as_ref() == Some(target))
+            .or_else(|| match target {
+                RowTarget::Commit { oid } => self.rows.iter().position(|row| match row {
+                    DisplayRow::Commit { commit_index, .. }
+                    | DisplayRow::Stash { commit_index, .. } => graph
+                        .commits
+                        .get(*commit_index)
+                        .is_some_and(|c| &c.hash == oid),
+                    DisplayRow::Uncommitted { .. } => false,
+                }),
+                RowTarget::Stash { .. } | RowTarget::Uncommitted => None,
+            })
+    }
+
+    fn adopt_snapshot(
+        &mut self,
+        graph: Arc<RepoGraph>,
+        core: Option<Arc<GraphResult>>,
+        cx: &mut Context<Self>,
+    ) {
         let was_ready = matches!(self.state, LoadState::Ready(_));
-        let oid = self
+        let prefix_extension =
+            matches!(&self.state, LoadState::Ready(current) if extends_prefix(current, &graph));
+        let selection = self
             .app
-            .read_with(cx, |state, _| state.selected_oid().map(str::to_string));
-        self.selected = oid
-            .as_deref()
-            .and_then(|oid| graph.commits.iter().position(|commit| commit.hash == oid))
+            .read_with(cx, |state, _| state.selection().cloned());
+        let rows = plan_rows(&graph, core.as_deref(), self.row_options);
+        self.selected = selection
+            .as_ref()
+            .and_then(|target| {
+                rows.iter()
+                    .position(|row| row.target(&graph).as_ref() == Some(target))
+            })
             .unwrap_or(0);
+        self.rows = rows;
         self.state = LoadState::Ready(graph);
         if !was_ready {
             self.offset = 0.0;
         }
-        if self.total_rows() > 0 {
+        if !prefix_extension && self.total_rows() > 0 {
             self.ensure_visible(self.selected);
         }
         self.offset = self.offset.clamp(0.0, self.max_offset());
         self.selection_epoch = self.app.read_with(cx, |state, _| state.selection_epoch());
+        self.more_available = self.app.read_with(cx, |state, _| state.more_available());
+        self.limit_reached = self.app.read_with(cx, |state, _| state.limit_reached());
+        self.session_present = self.app.read_with(cx, |state, _| state.session().is_some());
+        // A page that already ends inside the auto-load distance keeps paging
+        // from the next painted frame's `maybe_auto_load`, never from inside
+        // this observer notification, so a fast session cannot append in a
+        // loop that never yields a frame.
     }
 
     pub fn last_render(&self) -> &RenderReport {
@@ -446,10 +695,40 @@ impl GraphView {
     }
 
     pub fn total_rows(&self) -> usize {
+        self.rows.len()
+    }
+
+    /// Number of loaded commit rows, excluding stash/uncommitted rows.
+    pub fn commit_rows(&self) -> usize {
         match &self.state {
             LoadState::Ready(graph) => graph.commits.len(),
             _ => 0,
         }
+    }
+
+    /// The planned display rows, for tests and the painter.
+    pub fn rows(&self) -> &[DisplayRow] {
+        &self.rows
+    }
+
+    /// The current end-of-list paging row, if one is drawn.
+    pub fn paging_row(&self) -> Option<PagingRow> {
+        if !matches!(self.state, LoadState::Ready(_)) {
+            return None;
+        }
+        let error = self
+            .more_error
+            .as_ref()
+            .map(|(message, _)| message.as_str());
+        let limit = self.limit_reached || self.commit_rows() >= crate::data::MAX_COMMIT_ROWS;
+        paging_row(
+            self.rows.len(),
+            self.session_present,
+            self.more_available,
+            self.loading_more || self.more_pending,
+            limit,
+            error,
+        )
     }
 
     pub fn load_error(&self) -> Option<&str> {
@@ -457,6 +736,75 @@ impl GraphView {
             LoadState::Failed { error, .. } => Some(error),
             _ => None,
         }
+    }
+
+    /// Request one more page through `AppState`. The end row is the retry
+    /// target after a failed attempt.
+    pub fn request_more(&mut self, cx: &mut Context<Self>) -> bool {
+        self.more_error = None;
+        let before = self.app.read_with(cx, |state, _| state.graph_revision());
+        if before != self.graph_revision {
+            return false;
+        }
+        let accepted = self.app.update(cx, |state, cx| state.request_more(cx));
+        if accepted {
+            self.more_start_rows = self.rows.len();
+            self.more_pending = true;
+            cx.notify();
+        }
+        accepted
+    }
+
+    /// The retry action on the failed end row.
+    pub fn retry_more(&mut self, cx: &mut Context<Self>) -> bool {
+        self.request_more(cx)
+    }
+
+    /// Auto-load when the viewport is within the configured distance of the
+    /// retained page end. Loads at most one page per frame.
+    fn maybe_auto_load(&mut self, cx: &mut Context<Self>) {
+        // Construction and observer updates run before a frame paints; page
+        // only once the view has a drawn viewport and `rows`, from render or
+        // an input handler.
+        if self.frame_count == 0 {
+            return;
+        }
+        if !self.auto_load || !self.session_present || self.more_pending || self.loading_more {
+            return;
+        }
+        if self.more_error.is_some() || !self.more_available {
+            return;
+        }
+        if should_auto_load(
+            self.offset,
+            self.list_height,
+            self.rows.len(),
+            self.more_available,
+            self.loading_more,
+        ) {
+            self.request_more(cx);
+        }
+    }
+
+    pub fn column_widths(&self) -> ColumnWidths {
+        self.columns
+    }
+
+    /// Select one display row through the same revision-stamped path as a
+    /// click. Used by keyboard handling and tests.
+    pub fn select_display_row(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.select_index(self.graph_revision, index, cx);
+    }
+
+    /// Move the selection by `delta` display rows.
+    pub fn move_display_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
+        self.move_selection(delta, cx);
+    }
+
+    /// Cmd-click equivalent used by tests: start a comparison when `compare`
+    /// is set, otherwise select the row.
+    pub fn click_display_row(&mut self, index: usize, compare: bool, cx: &mut Context<Self>) {
+        self.click_index(self.graph_revision, index, compare, cx);
     }
 
     /// Called by WindowView on every render to adjust the available graph height
@@ -488,8 +836,13 @@ impl GraphView {
         self.list_height
     }
 
+    /// Rows the list can scroll through, including the paging row when drawn.
+    fn visual_rows(&self) -> usize {
+        self.rows.len() + usize::from(self.paging_row().is_some())
+    }
+
     fn max_offset(&self) -> f32 {
-        let total = self.total_rows() as f32;
+        let total = self.visual_rows() as f32;
         (total * ROW_HEIGHT - self.list_height).max(0.0)
     }
 
@@ -508,23 +861,86 @@ impl GraphView {
     /// revision travel together: if the live graph has moved on, shared state
     /// rejects the click instead of resolving the old index against new rows.
     fn select_index(&mut self, drawn_revision: u64, index: usize, cx: &mut Context<Self>) {
-        let total = self.total_rows();
-        if total == 0 {
+        if index >= self.rows.len() {
             return;
         }
-        let index = index.min(total - 1);
-        let accepted = self
-            .app
-            .update(cx, |state, cx| state.select_row(drawn_revision, index, cx));
+        let LoadState::Ready(graph) = &self.state else {
+            return;
+        };
+        let Some(target) = self.rows[index].target(graph) else {
+            return;
+        };
+        let mut accepted = self.app.update(cx, |state, cx| {
+            state.select_target(drawn_revision, target.clone(), cx)
+        });
+        if !accepted {
+            // The shared `RowTarget::Stash` membership check is a pending
+            // AppState hook. Until it lands, a stash row selects its stable
+            // underlying commit OID: that identity survives a refresh and is
+            // already accepted by the current contract. The row stays the
+            // stash row through the commit-index fallback in
+            // `row_target_index`. Uncommitted rows have no commit identity and
+            // stay unselectable until the same hook lands.
+            if let DisplayRow::Stash { commit_index, .. } = self.rows[index] {
+                if let Some(commit) = graph.commits.get(commit_index) {
+                    let fallback = RowTarget::Commit {
+                        oid: commit.hash.clone(),
+                    };
+                    accepted = self.app.update(cx, |state, cx| {
+                        state.select_target(drawn_revision, fallback, cx)
+                    });
+                }
+            }
+        }
         if !accepted {
             return;
         }
         self.selected = index;
         self.selection_epoch = self.app.read_with(cx, |state, _| state.selection_epoch());
         self.ensure_visible(index);
-        // Shared state notifies only when the OID changes. A click that merely
-        // scrolls the same OID into view still has to redraw this entity.
+        // Shared state notifies only when the identity changes. A click that
+        // merely scrolls the same row into view still has to redraw this entity.
         cx.notify();
+    }
+
+    /// Cmd-click on a second commit row starts a comparison with the current
+    /// selection. Any other click is ordinary selection.
+    fn click_index(
+        &mut self,
+        drawn_revision: u64,
+        index: usize,
+        compare: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !compare {
+            self.select_index(drawn_revision, index, cx);
+            return;
+        }
+        let LoadState::Ready(graph) = &self.state else {
+            return;
+        };
+        let Some(target) = self.rows.get(index).and_then(|row| row.target(graph)) else {
+            return;
+        };
+        let current = self
+            .app
+            .read_with(cx, |state, _| state.selection().cloned());
+        let Some(current @ RowTarget::Commit { .. }) = current else {
+            self.select_index(drawn_revision, index, cx);
+            return;
+        };
+        if !matches!(target, RowTarget::Commit { .. }) {
+            self.select_index(drawn_revision, index, cx);
+            return;
+        }
+        let accepted = self
+            .app
+            .update(cx, |state, cx| state.set_compare(current, target, cx));
+        if accepted {
+            self.selected = index;
+            self.selection_epoch = self.app.read_with(cx, |state, _| state.selection_epoch());
+            cx.notify();
+        }
     }
 
     fn move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
@@ -543,13 +959,55 @@ impl GraphView {
         }
         self.offset = (self.offset + delta).clamp(0.0, self.max_offset());
         perf_trace::scroll_request(self.offset);
-        // The v2 session owns the page append. Ask for the next page only when
-        // the user is already at the retained page boundary.
-        if self.offset >= self.max_offset() - 2.0 * ROW_HEIGHT {
-            self.app
-                .update(cx, |state, cx| state.request_more(cx));
-        }
+        self.maybe_auto_load(cx);
         cx.notify();
+    }
+
+    /// Jump to HEAD. Returns false when HEAD is not in the loaded page.
+    fn jump_to_head(&mut self, cx: &mut Context<Self>) -> bool {
+        let LoadState::Ready(graph) = &self.state else {
+            return false;
+        };
+        let Some(head) = graph.head.as_deref() else {
+            return false;
+        };
+        let index = self.rows.iter().position(|row| {
+            row.commit_index()
+                .and_then(|index| graph.commits.get(index))
+                .is_some_and(|commit| commit.hash == head)
+        });
+        let Some(index) = index else {
+            return false;
+        };
+        self.select_index(self.graph_revision, index, cx);
+        true
+    }
+
+    /// Jump to the next/previous stash row. Returns false when there is none.
+    fn jump_to_stash(&mut self, forward: bool, cx: &mut Context<Self>) -> bool {
+        let total = self.rows.len();
+        if total == 0 {
+            return false;
+        }
+        let indexes =
+            (0..total).filter(|index| matches!(self.rows[*index], DisplayRow::Stash { .. }));
+        let target = if forward {
+            indexes
+                .clone()
+                .find(|index| *index > self.selected)
+                .or_else(|| indexes.clone().next())
+        } else {
+            indexes
+                .clone()
+                .rev()
+                .find(|index| *index < self.selected)
+                .or_else(|| indexes.clone().last())
+        };
+        let Some(index) = target else {
+            return false;
+        };
+        self.select_index(self.graph_revision, index, cx);
+        true
     }
 
     fn on_scroll_wheel(
@@ -568,13 +1026,41 @@ impl GraphView {
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        let modifiers = event.keystroke.modifiers;
+        let key = event.keystroke.key.as_str();
+        if modifiers.secondary() {
+            match key {
+                // Cmd+R refreshes now.
+                "r" if !modifiers.shift && !modifiers.alt => {
+                    self.app.update(cx, |state, cx| state.refresh_now(cx));
+                    return;
+                }
+                // Cmd+Shift+H jumps to HEAD.
+                "h" if modifiers.shift && !modifiers.alt => {
+                    self.jump_to_head(cx);
+                    return;
+                }
+                // Cmd+Shift+S / Cmd+Shift+Alt+S cycle stash rows. The platform
+                // reserves no secondary-shift-s combination here; the reverse
+                // direction adds Alt instead of a conflicting key.
+                "s" if modifiers.shift => {
+                    self.jump_to_stash(!modifiers.alt, cx);
+                    return;
+                }
+                _ => {}
+            }
+        }
+        if key == "escape" && !modifiers.modified() {
+            self.app.update(cx, |state, cx| state.clear_compare(cx));
+            return;
+        }
         let total = self.total_rows();
         if total == 0 {
             return;
         }
         let page = (self.list_height / ROW_HEIGHT) as isize;
         let revision = self.graph_revision;
-        match event.keystroke.key.as_str() {
+        match key {
             "down" => self.move_selection(1, cx),
             "up" => self.move_selection(-1, cx),
             "pagedown" => self.move_selection(page, cx),
@@ -585,16 +1071,69 @@ impl GraphView {
         }
     }
 
+    fn on_column_mouse_down(
+        &mut self,
+        column: Column,
+        event: &MouseDownEvent,
+        cx: &mut Context<Self>,
+    ) {
+        self.drag = Some(ColumnDrag {
+            column,
+            start_x: f32::from(event.position.x),
+            start_width: self.columns.of(column),
+        });
+        cx.notify();
+    }
+
+    fn on_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(drag) = &self.drag else {
+            return;
+        };
+        let delta = f32::from(event.position.x) - drag.start_x;
+        // Dragging the author/date divider grows the column to the right.
+        self.columns.set(drag.column, drag.start_width + delta);
+        cx.notify();
+    }
+
+    /// Pointer-free column sizing used by drag tests and keyboard-free
+    /// adjustments: set one column's width within the same bounds as a drag.
+    pub fn set_column_width(&mut self, column: Column, width: f32, cx: &mut Context<Self>) {
+        self.columns.set(column, width);
+        cx.notify();
+    }
+
+    fn on_mouse_up(&mut self, _event: &MouseUpEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.drag.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// Forward one row context target through `AppState` only.
+    ///
+    /// Commit rows use the existing commit-only hook. Stash and uncommitted
+    /// rows need the shared `emit_row_context(revision, RowTarget, …)` hook
+    /// that lands with the AppState owner (T6); until that interface exists
+    /// this view does not invent a second AppState contract, so a synthetic
+    /// row's menu request is reported as a blocked integration instead of
+    /// being emitted against the wrong identity.
     fn emit_context(
         &mut self,
-        commit_oid: String,
+        target: RowTarget,
         raw_ref: Option<Vec<u8>>,
         revision: u64,
         position: Point<Pixels>,
         cx: &mut Context<Self>,
     ) {
+        let RowTarget::Commit { oid } = target else {
+            return;
+        };
         self.app.update(cx, |state, cx| {
-            state.emit_context_target(revision, &commit_oid, raw_ref, position, cx);
+            state.emit_context_target(revision, &oid, raw_ref, position, cx);
         });
     }
 
@@ -673,7 +1212,7 @@ impl Render for GraphView {
                     ..RenderReport::default()
                 };
                 (
-                    header_view("Loading…", path, false),
+                    header_view("Loading…", path, false, 0.0),
                     footer_view("No commits loaded", ""),
                     body,
                     report,
@@ -693,7 +1232,7 @@ impl Render for GraphView {
                     ..RenderReport::default()
                 };
                 (
-                    header_view("Load failed", path, false),
+                    header_view("Load failed", path, false, 0.0),
                     footer_view("", ""),
                     body,
                     report,
@@ -711,49 +1250,68 @@ impl Render for GraphView {
                     ..RenderReport::default()
                 };
                 (
-                    header_view("No repository selected", "", false),
+                    header_view("No repository selected", "", false, 0.0),
                     footer_view("", ""),
                     body,
                     report,
                 )
             }
             LoadState::Ready(graph) => {
+                let paging = self.paging_row();
+                let compare = self.app.read_with(cx, |state, _| state.compare().cloned());
                 let (body, report) = render_ready(
                     graph,
+                    &self.rows,
                     self.offset,
                     self.selected,
                     self.frame_count,
                     self.list_height,
                     display,
                     self.graph_revision,
+                    self.columns,
+                    compare,
+                    paging.as_ref(),
                     cx,
                 );
-                let more = if graph.more_commits_available {
+                let more = if self.more_available {
                     " · more available"
                 } else {
                     ""
                 };
                 let subtitle = format!(
-                    "{} · {} commits · {} lanes{}",
+                    "{} · {} commits · {} rows · {} lanes{}",
                     graph.repo_label,
                     graph.commits.len(),
+                    self.rows.len(),
                     graph.layout.lanes,
                     more
                 );
-                let selected_short = graph
-                    .commits
+                let selected_short = self
+                    .rows
                     .get(self.selected)
+                    .and_then(|row| row.commit_index())
+                    .and_then(|index| graph.commits.get(index))
                     .map(|row| row.hash.chars().take(10).collect::<String>())
                     .unwrap_or_default();
                 let footer_left = format!(
                     "{} · row {}/{} · {} px",
                     selected_short,
-                    self.selected + 1,
-                    graph.commits.len(),
+                    if self.rows.is_empty() {
+                        0
+                    } else {
+                        self.selected + 1
+                    },
+                    self.rows.len(),
                     self.offset as i64
                 );
                 (
-                    header_view(&subtitle, &graph.path, true),
+                    header_view(
+                        &subtitle,
+                        &graph.path,
+                        true,
+                        column_strip_width(self.columns),
+                    )
+                    .child(column_header_strip(self.columns, cx)),
                     footer_view(&footer_left, "scroll or ↑/↓"),
                     body,
                     report,
@@ -774,6 +1332,8 @@ impl Render for GraphView {
                     this.focus.focus(window);
                 }),
             )
+            .on_mouse_move(cx.listener(Self::on_mouse_move))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_scroll_wheel(cx.listener(Self::on_scroll_wheel))
             .w_full()
             .size_full()
@@ -1269,7 +1829,9 @@ mod tests {
         // growing it moves the maximum offset up, so a stale offset would start
         // beyond the last row and render an empty page.
         let total = 200usize;
-        let hashes = (0..total).map(|index| format!("{index:040x}")).collect::<Vec<_>>();
+        let hashes = (0..total)
+            .map(|index| format!("{index:040x}"))
+            .collect::<Vec<_>>();
         let rows = hashes
             .iter()
             .map(|hash| (hash.as_str(), "commit"))
@@ -1323,7 +1885,11 @@ mod tests {
         assert!(
             report.selected >= report.first && report.selected < report.last,
             "the selected last row must remain inside the painted span: selected={} first={} last={} offset={} rows={}",
-            report.selected, report.first, report.last, report.offset, report.rows
+            report.selected,
+            report.first,
+            report.last,
+            report.offset,
+            report.rows
         );
     }
 

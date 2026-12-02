@@ -20,6 +20,8 @@ use treering_graph::{Commit, Layout, SegmentPart};
 /// preferences through the shared core session; this keeps the fixture-only
 /// path loader free of the old one-shot 100k read.
 pub const DEFAULT_COMMIT_LIMIT: usize = 2_000;
+/// The core session cap on retained commits for one graph query.
+pub const MAX_COMMIT_ROWS: usize = 100_000;
 const MAX_LAYOUT_SEGMENTS: usize = 1_000_000;
 
 /// One read-only graph request.
