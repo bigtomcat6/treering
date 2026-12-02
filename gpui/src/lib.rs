@@ -13,4 +13,6 @@ pub mod graph;
 pub mod jobs;
 pub mod mounts;
 pub mod perf_trace;
+pub mod text;
 pub mod view;
+pub mod widgets;

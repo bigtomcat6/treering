@@ -109,7 +109,7 @@
     "update": {"requestId":"settings2","changes":{"timeline":{"commitOrder":"topo"},"search":{"caseSensitive":true}}}
   },
   "settingsResult": {
-    "preferences":{"timeline":{"commitOrder":"topo","timestampSource":"author","dateDisplay":"utcDay"},"rows":{"showAuthor":true,"showDate":true,"showRemoteBranches":true,"showTags":true,"firstParentOnly":false},"search":{"findShortcut":"F","caseSensitive":true,"regex":false},"discovery":{"scanDepth":3}},
+    "preferences":{"timeline":{"commitOrder":"topo","timestampSource":"author","dateDisplay":"utcDay"},"rows":{"showAuthor":true,"showDate":true,"showRemoteBranches":true,"showTags":true,"firstParentOnly":false,"muteMergeCommits":false,"muteNonAncestors":false},"search":{"findShortcut":"F","caseSensitive":true,"regex":false},"discovery":{"scanDepth":3},"graph":{"showStashes":true,"showUncommitted":true,"showUntracked":true,"showRemoteHeads":true,"includeReflogs":false,"useMailmap":false,"showTagOnlyCommits":true},"paging":{"initialCount":2000,"moreCount":2000,"autoLoad":true},"details":{"fileView":"tree","compactFolders":true}},
     "warnings":[]
   },
   "avatarsRequest": {"requestId":"avatars1","repoId":"repo_1","queryId":"graph_9","emails":["author@example.invalid"]},
