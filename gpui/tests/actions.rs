@@ -8,7 +8,7 @@
 //! target is still a separate integration test and never changes the library's
 //! mount table.
 
-pub use treering::{app_state, data, graph, jobs, view};
+pub use treering::{app_state, data, graph, jobs, view, widgets};
 
 #[path = "../src/features/actions/mod.rs"]
 mod actions;

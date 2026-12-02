@@ -1,9 +1,13 @@
-//! A small single-line text field for the actions dialogs.
+//! Shared single-line and multi-line text input.
 //!
 //! GPUI exposes platform text input through `EntityInputHandler`; this module
-//! owns the field entity, selection, cursor and IME marked range. It is feature
-//! local so the actions directory needs no extra registration or shared widget
-//! module.
+//! owns the field entity, selection, cursor and IME marked range. It also backs
+//! [`crate::widgets::SecretInput`]: masked content keeps the same editing model
+//! but paints bullets, never renders the cleartext, and zeroes its byte buffer
+//! when the value is taken or the widget is dropped.
+//!
+//! The actions feature keeps its existing behavior through a local import
+//! alias; the widget itself is public so future panels can reuse it.
 
 use std::ops::Range;
 
@@ -14,9 +18,12 @@ use gpui::{
     div, fill, point, prelude::*, px, relative, rgb, rgba, size,
 };
 
-pub(super) struct TextField {
+const BULLET: &str = "•";
+const BULLET_LEN: usize = 3;
+
+pub struct TextInput {
     focus_handle: FocusHandle,
-    content: SharedString,
+    content: Vec<u8>,
     placeholder: SharedString,
     selected_range: Range<usize>,
     selection_reversed: bool,
@@ -27,25 +34,52 @@ pub(super) struct TextField {
     last_bounds: Option<Bounds<Pixels>>,
     is_selecting: bool,
     multiline: bool,
+    masked: bool,
     selector: &'static str,
+    zeroized_capacity: usize,
 }
 
-impl TextField {
-    pub(super) fn new(
+impl TextInput {
+    pub fn new(
         initial: impl Into<SharedString>,
         placeholder: impl Into<SharedString>,
         cx: &mut Context<Self>,
     ) -> Self {
-        Self::build(initial, placeholder, "treering-action-text", false, cx)
+        Self::build(
+            initial,
+            placeholder,
+            "treering-action-text",
+            false,
+            false,
+            cx,
+        )
     }
 
-    pub(super) fn new_multiline(
+    pub fn with_selector(
         initial: impl Into<SharedString>,
         placeholder: impl Into<SharedString>,
         selector: &'static str,
         cx: &mut Context<Self>,
     ) -> Self {
-        Self::build(initial, placeholder, selector, true, cx)
+        Self::build(initial, placeholder, selector, false, false, cx)
+    }
+
+    pub fn new_multiline(
+        initial: impl Into<SharedString>,
+        placeholder: impl Into<SharedString>,
+        selector: &'static str,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::build(initial, placeholder, selector, true, false, cx)
+    }
+
+    pub fn new_secret(
+        initial: impl Into<SharedString>,
+        placeholder: impl Into<SharedString>,
+        selector: &'static str,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::build(initial, placeholder, selector, false, true, cx)
     }
 
     fn build(
@@ -53,14 +87,16 @@ impl TextField {
         placeholder: impl Into<SharedString>,
         selector: &'static str,
         multiline: bool,
+        masked: bool,
         cx: &mut Context<Self>,
     ) -> Self {
-        let content = initial.into();
+        let content = initial.into().to_string().into_bytes();
+        let end = content.len();
         Self {
             focus_handle: cx.focus_handle(),
-            selected_range: content.len()..content.len(),
             content,
             placeholder: placeholder.into(),
+            selected_range: end..end,
             selection_reversed: false,
             marked_range: None,
             last_lines: Vec::new(),
@@ -69,8 +105,91 @@ impl TextField {
             last_bounds: None,
             is_selecting: false,
             multiline,
+            masked,
             selector,
+            zeroized_capacity: 0,
         }
+    }
+
+    fn text(&self) -> &str {
+        std::str::from_utf8(&self.content).expect("text input content is always valid UTF-8")
+    }
+
+    /// The value a caller should read. Secret callers should prefer
+    /// [`Self::take_secret`] so the internal buffer can be cleared immediately.
+    pub fn value(&self) -> String {
+        self.text().to_string()
+    }
+
+    pub fn set_value(&mut self, value: impl AsRef<str>, cx: &mut Context<Self>) {
+        self.zeroize_content();
+        self.content = value.as_ref().as_bytes().to_vec();
+        let end = self.content.len();
+        self.selected_range = end..end;
+        self.selection_reversed = false;
+        self.marked_range = None;
+        self.zeroized_capacity = 0;
+        cx.notify();
+    }
+
+    pub fn focus_handle(&self) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+
+    pub fn is_masked(&self) -> bool {
+        self.masked
+    }
+
+    /// What the field paints. Masked non-empty values become bullets; the
+    /// cleartext never leaves the buffer through this method.
+    pub fn display_text(&self) -> String {
+        if self.content.is_empty() {
+            self.placeholder.to_string()
+        } else if self.masked {
+            BULLET.repeat(self.text().chars().count())
+        } else {
+            self.text().to_string()
+        }
+    }
+
+    /// Take a secret value and zero the backing allocation. Only the returned
+    /// `String` intentionally contains the cleartext.
+    pub fn take_secret(&mut self, cx: &mut Context<Self>) -> String {
+        let value = self.text().to_string();
+        self.zeroize_content();
+        self.selected_range = 0..0;
+        self.selection_reversed = false;
+        self.marked_range = None;
+        self.last_lines.clear();
+        self.last_line_starts = vec![0];
+        cx.notify();
+        value
+    }
+
+    /// True when the widget currently holds no cleartext and every byte of the
+    /// allocation it last zeroed is zero. Used by the shared-widget tests.
+    pub fn buffer_is_zeroed(&self) -> bool {
+        if !self.content.is_empty() {
+            return false;
+        }
+        if self.zeroized_capacity == 0 {
+            return true;
+        }
+        // `zeroize_content` wrote zeros across the whole capacity, so reading
+        // those initialized bytes is well-defined even though the length is 0.
+        unsafe { (0..self.zeroized_capacity).all(|index| *self.content.as_ptr().add(index) == 0) }
+    }
+
+    fn zeroize_content(&mut self) {
+        let capacity = self.content.capacity();
+        if capacity > 0 {
+            // Overwrite the whole allocation, not just the live bytes.
+            unsafe {
+                std::ptr::write_bytes(self.content.as_mut_ptr(), 0, capacity);
+            }
+            self.zeroized_capacity = capacity;
+        }
+        self.content.clear();
     }
 
     fn line_starts(content: &str) -> Vec<usize> {
@@ -84,7 +203,9 @@ impl TextField {
     }
 
     fn line_for_offset(starts: &[usize], offset: usize) -> usize {
-        starts.partition_point(|start| *start <= offset).saturating_sub(1)
+        starts
+            .partition_point(|start| *start <= offset)
+            .saturating_sub(1)
     }
 
     fn line_bounds(&self, index: usize) -> Option<(usize, usize)> {
@@ -95,14 +216,6 @@ impl TextField {
             .map(|next| next.saturating_sub(1))
             .unwrap_or(self.content.len());
         Some((start, end))
-    }
-
-    pub(super) fn value(&self) -> String {
-        self.content.to_string()
-    }
-
-    pub(super) fn focus_handle(&self) -> FocusHandle {
-        self.focus_handle.clone()
     }
 
     fn move_to(&mut self, offset: usize, cx: &mut Context<Self>) {
@@ -132,7 +245,7 @@ impl TextField {
     }
 
     fn previous_boundary(&self, offset: usize) -> usize {
-        self.content[..offset]
+        self.text()[..offset]
             .char_indices()
             .next_back()
             .map(|(index, _)| index)
@@ -140,7 +253,7 @@ impl TextField {
     }
 
     fn next_boundary(&self, offset: usize) -> usize {
-        self.content[offset..]
+        self.text()[offset..]
             .chars()
             .next()
             .map(|character| offset + character.len_utf8())
@@ -179,7 +292,10 @@ impl TextField {
                 cx.stop_propagation();
             }
             "left" => {
-                if self.selected_range.is_empty() {
+                if event.keystroke.modifiers.shift {
+                    let offset = self.previous_boundary(self.cursor_offset());
+                    self.select_to(offset, cx);
+                } else if self.selected_range.is_empty() {
                     let offset = self.previous_boundary(self.cursor_offset());
                     self.move_to(offset, cx);
                 } else {
@@ -188,7 +304,10 @@ impl TextField {
                 cx.stop_propagation();
             }
             "right" => {
-                if self.selected_range.is_empty() {
+                if event.keystroke.modifiers.shift {
+                    let offset = self.next_boundary(self.cursor_offset());
+                    self.select_to(offset, cx);
+                } else if self.selected_range.is_empty() {
                     let offset = self.next_boundary(self.selected_range.end);
                     self.move_to(offset, cx);
                 } else {
@@ -197,11 +316,19 @@ impl TextField {
                 cx.stop_propagation();
             }
             "home" => {
-                self.move_to(0, cx);
+                if event.keystroke.modifiers.shift {
+                    self.select_to(0, cx);
+                } else {
+                    self.move_to(0, cx);
+                }
                 cx.stop_propagation();
             }
             "end" => {
-                self.move_to(self.content.len(), cx);
+                if event.keystroke.modifiers.shift {
+                    self.select_to(self.content.len(), cx);
+                } else {
+                    self.move_to(self.content.len(), cx);
+                }
                 cx.stop_propagation();
             }
             "enter" if self.multiline => {
@@ -239,6 +366,27 @@ impl TextField {
         }
     }
 
+    fn display_offset(&self, content_offset: usize) -> usize {
+        if self.masked {
+            let clamped = content_offset.min(self.content.len());
+            self.text()[..clamped].chars().count() * BULLET_LEN
+        } else {
+            content_offset
+        }
+    }
+
+    fn content_offset(&self, display_offset: usize) -> usize {
+        if !self.masked {
+            return display_offset.min(self.content.len());
+        }
+        let characters = display_offset / BULLET_LEN;
+        self.text()
+            .char_indices()
+            .nth(characters)
+            .map(|(index, _)| index)
+            .unwrap_or(self.content.len())
+    }
+
     fn index_for_mouse_position(&self, position: Point<Pixels>) -> usize {
         if self.content.is_empty() || self.last_lines.is_empty() {
             return 0;
@@ -256,14 +404,20 @@ impl TextField {
         let y = f32::from(position.y - bounds.top()).max(0.0);
         let index = ((y / line_height) as usize).min(self.last_lines.len().saturating_sub(1));
         let start = self.last_line_starts.get(index).copied().unwrap_or(0);
-        let (_, end) = self.line_bounds(index).unwrap_or((start, self.content.len()));
-        start + self.last_lines[index].closest_index_for_x(position.x - bounds.left()).min(end - start)
+        let (_, end) = self
+            .line_bounds(index)
+            .unwrap_or((start, self.content.len()));
+        let display_index = start
+            + self.last_lines[index]
+                .closest_index_for_x(position.x - bounds.left())
+                .min(end - start);
+        self.content_offset(display_index)
     }
 
     fn offset_from_utf16(&self, offset: usize) -> usize {
         let mut utf8_offset = 0;
         let mut utf16_count = 0;
-        for character in self.content.chars() {
+        for character in self.text().chars() {
             if utf16_count >= offset {
                 break;
             }
@@ -276,7 +430,7 @@ impl TextField {
     fn offset_to_utf16(&self, offset: usize) -> usize {
         let mut utf16_offset = 0;
         let mut utf8_count = 0;
-        for character in self.content.chars() {
+        for character in self.text().chars() {
             if utf8_count >= offset {
                 break;
             }
@@ -293,9 +447,26 @@ impl TextField {
     fn range_from_utf16(&self, range: &Range<usize>) -> Range<usize> {
         self.offset_from_utf16(range.start)..self.offset_from_utf16(range.end)
     }
+
+    fn replace_content(&mut self, range: Range<usize>, new_text: &str) {
+        let mut next =
+            Vec::with_capacity(self.content.len() - (range.end - range.start) + new_text.len());
+        next.extend_from_slice(&self.content[..range.start]);
+        next.extend_from_slice(new_text.as_bytes());
+        next.extend_from_slice(&self.content[range.end..]);
+        self.zeroize_content();
+        self.content = next;
+        self.zeroized_capacity = 0;
+    }
 }
 
-impl EntityInputHandler for TextField {
+impl Drop for TextInput {
+    fn drop(&mut self) {
+        self.zeroize_content();
+    }
+}
+
+impl EntityInputHandler for TextInput {
     fn text_for_range(
         &mut self,
         range_utf16: Range<usize>,
@@ -305,7 +476,7 @@ impl EntityInputHandler for TextField {
     ) -> Option<String> {
         let range = self.range_from_utf16(&range_utf16);
         actual_range.replace(self.range_to_utf16(&range));
-        Some(self.content[range].to_string())
+        Some(self.text()[range].to_string())
     }
 
     fn selected_text_range(
@@ -346,9 +517,7 @@ impl EntityInputHandler for TextField {
             .map(|range| self.range_from_utf16(range))
             .or(self.marked_range.clone())
             .unwrap_or(self.selected_range.clone());
-        self.content =
-            (self.content[0..range.start].to_owned() + new_text + &self.content[range.end..])
-                .into();
+        self.replace_content(range.clone(), new_text);
         let cursor = range.start + new_text.len();
         self.selected_range = cursor..cursor;
         self.marked_range.take();
@@ -368,9 +537,7 @@ impl EntityInputHandler for TextField {
             .map(|range| self.range_from_utf16(range))
             .or(self.marked_range.clone())
             .unwrap_or(self.selected_range.clone());
-        self.content =
-            (self.content[0..range.start].to_owned() + new_text + &self.content[range.end..])
-                .into();
+        self.replace_content(range.clone(), new_text);
         self.marked_range = if new_text.is_empty() {
             None
         } else {
@@ -398,15 +565,14 @@ impl EntityInputHandler for TextField {
         let line_index = Self::line_for_offset(&self.last_line_starts, range.start);
         let line = self.last_lines.get(line_index)?;
         let (start, _) = self.line_bounds(line_index)?;
+        let start_display = self.display_offset(range.start).saturating_sub(start);
+        let end_display = self.display_offset(range.end).saturating_sub(start);
         let line_height = px(20.0);
         let top = bounds.top() + line_height * line_index as f32;
         Some(Bounds::from_corners(
+            point(bounds.left() + line.x_for_index(start_display), top),
             point(
-                bounds.left() + line.x_for_index(range.start - start),
-                top,
-            ),
-            point(
-                bounds.left() + line.x_for_index((range.end.saturating_sub(start)).min(line.len())),
+                bounds.left() + line.x_for_index(end_display.min(line.len())),
                 top + line_height,
             ),
         ))
@@ -426,23 +592,27 @@ impl EntityInputHandler for TextField {
         let y = f32::from(position.y - bounds.top()).max(0.0);
         let index = ((y / line_height) as usize).min(self.last_lines.len().saturating_sub(1));
         let start = *self.last_line_starts.get(index)?;
-        let utf8_index = self.last_lines.get(index)?.index_for_x(position.x - bounds.left())?;
-        Some(self.offset_to_utf16(start + utf8_index))
+        let display_index = self
+            .last_lines
+            .get(index)?
+            .index_for_x(position.x - bounds.left())?;
+        let content_index = self.content_offset(start + display_index);
+        Some(self.offset_to_utf16(content_index))
     }
 }
 
-struct TextFieldElement {
-    input: Entity<TextField>,
+struct TextInputElement {
+    input: Entity<TextInput>,
 }
 
-struct TextFieldPrepaint {
+struct TextInputPrepaint {
     lines: Vec<gpui::ShapedLine>,
     line_starts: Vec<usize>,
     cursor: Option<PaintQuad>,
     selection: Vec<PaintQuad>,
 }
 
-impl IntoElement for TextFieldElement {
+impl IntoElement for TextInputElement {
     type Element = Self;
 
     fn into_element(self) -> Self::Element {
@@ -450,9 +620,9 @@ impl IntoElement for TextFieldElement {
     }
 }
 
-impl gpui::Element for TextFieldElement {
+impl gpui::Element for TextInputElement {
     type RequestLayoutState = ();
-    type PrepaintState = TextFieldPrepaint;
+    type PrepaintState = TextInputPrepaint;
 
     fn id(&self) -> Option<ElementId> {
         None
@@ -490,18 +660,27 @@ impl gpui::Element for TextFieldElement {
         cx: &mut App,
     ) -> Self::PrepaintState {
         let input = self.input.read(cx);
-        let content = input.content.clone();
+        let content = input.text().to_string();
         let selected_range = input.selected_range.clone();
         let cursor = input.cursor_offset();
         let style = window.text_style();
-        let (display_text, text_color) = if content.is_empty() {
-            (input.placeholder.clone(), gpui::hsla(0.0, 0.0, 0.58, 1.0))
+        let empty = content.is_empty();
+        let (display_text, text_color) = if empty {
+            (
+                input.placeholder.to_string(),
+                gpui::hsla(0.0, 0.0, 0.58, 1.0),
+            )
+        } else if input.masked {
+            (BULLET.repeat(content.chars().count()), style.color)
         } else {
-            (content, style.color)
+            (content.clone(), style.color)
         };
-        let line_starts = TextField::line_starts(&display_text);
+        let line_starts = TextInput::line_starts(&display_text);
         let font_size = style.font_size.to_pixels(window.rem_size());
         let line_height = window.line_height();
+        let selection_start = input.display_offset(selected_range.start);
+        let selection_end = input.display_offset(selected_range.end);
+        let cursor_display = input.display_offset(cursor);
         let mut lines = Vec::with_capacity(line_starts.len());
         let mut cursor_quad = None;
         let mut selection = Vec::new();
@@ -516,17 +695,20 @@ impl gpui::Element for TextFieldElement {
                 font: style.font(),
                 color: text_color,
                 background_color: None,
-                underline: input.marked_range.as_ref().and_then(|marked| {
-                    if marked.start >= start && marked.end <= end {
-                        Some(gpui::UnderlineStyle {
-                            color: Some(text_color),
-                            thickness: px(1.0),
-                            wavy: false,
-                        })
-                    } else {
-                        None
-                    }
-                }),
+                underline: (!input.masked)
+                    .then(|| input.marked_range.as_ref())
+                    .flatten()
+                    .and_then(|marked| {
+                        if marked.start >= start && marked.end <= end {
+                            Some(gpui::UnderlineStyle {
+                                color: Some(text_color),
+                                thickness: px(1.0),
+                                wavy: false,
+                            })
+                        } else {
+                            None
+                        }
+                    }),
                 strikethrough: None,
             };
             let line = window
@@ -534,21 +716,25 @@ impl gpui::Element for TextFieldElement {
                 .shape_line(text, font_size, &[run], None);
             let top = bounds.top() + line_height * index as f32;
             if selected_range.is_empty() {
-                if index == TextField::line_for_offset(&line_starts, cursor) {
-                    let x = bounds.left() + line.x_for_index(cursor.saturating_sub(start).min(line.len()));
+                if index == TextInput::line_for_offset(&line_starts, cursor_display) {
+                    let x = bounds.left()
+                        + line.x_for_index(cursor_display.saturating_sub(start).min(line.len()));
                     cursor_quad = Some(fill(
                         Bounds::new(point(x, top), size(px(1.0), line_height)),
                         rgb(0x9bb7ff),
                     ));
                 }
             } else {
-                let from = selected_range.start.max(start);
-                let to = selected_range.end.min(end);
+                let from = selection_start.max(start);
+                let to = selection_end.min(end);
                 if from < to {
                     selection.push(fill(
                         Bounds::from_corners(
                             point(bounds.left() + line.x_for_index(from - start), top),
-                            point(bounds.left() + line.x_for_index(to - start), top + line_height),
+                            point(
+                                bounds.left() + line.x_for_index(to - start),
+                                top + line_height,
+                            ),
                         ),
                         rgba(0x3b4d6eaa),
                     ));
@@ -556,7 +742,7 @@ impl gpui::Element for TextFieldElement {
             }
             lines.push(line);
         }
-        TextFieldPrepaint {
+        TextInputPrepaint {
             lines,
             line_starts,
             cursor: cursor_quad,
@@ -603,7 +789,7 @@ impl gpui::Element for TextFieldElement {
     }
 }
 
-impl Render for TextField {
+impl Render for TextInput {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let selector = self.selector;
         let height = if self.multiline { 112.0 } else { 28.0 };
@@ -629,11 +815,11 @@ impl Render for TextField {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
-            .child(TextFieldElement { input: cx.entity() })
+            .child(TextInputElement { input: cx.entity() })
     }
 }
 
-impl Focusable for TextField {
+impl Focusable for TextInput {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus_handle.clone()
     }

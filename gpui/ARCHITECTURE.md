@@ -112,3 +112,35 @@ rechecks them against live `AppState` before any success, failure, selection or
 perf effect on delivery. Both stale success and stale failure are therefore
 harmless; a current worker failure/disconnect still reaches the error state
 rather than leaving a loading spinner.
+
+## Shared widgets
+
+`src/widgets/` holds reusable, presentation-only interface primitives: modal,
+confirm dialog, button, checkbox, radio group, select, text input, secret input,
+multi-select list, stepper and banner. Widgets own no repository state, start
+no core jobs and never call `run_action`; a feature owns its own state and
+passes values and callbacks in. Stateful widgets are GPUI entities so a feature
+can read them after an interaction; stateless widgets are builders.
+
+Keyboard and focus conventions are shared across every widget:
+
+- `Enter` activates a focused button and the default button of a modal.
+- `Escape` cancels the active modal or closes an open select.
+- `Tab` and `Shift-Tab` cycle focus inside a modal and wrap at the ends.
+- A modal paints a full-window occluding backdrop, so clicks never reach the
+  graph or panels below it, and restores the previous focus on close.
+
+`TextInput` is the canonical single-line and multi-line text field. It keeps
+the same IME composition, selection and cursor model as the original actions
+text field. `SecretInput` wraps it in masked mode: the cleartext never renders,
+`Debug`/`Display` are redacted, and [`SecretInput::take`] zeroes the backing
+allocation immediately. The actions feature keeps its existing behavior through
+a thin compatibility shim at `features/actions/text_field.rs`.
+
+Adding a new widget follows three rules:
+
+1. Put it in its own file under `src/widgets/` and re-export it from
+   `src/widgets/mod.rs`.
+2. Document keyboard, focus and accessibility behavior in the module header.
+3. Add headless coverage in `tests/widgets.rs`; do not add cases to another
+   task's test file.
