@@ -152,8 +152,7 @@ impl Default for GraphPreferences {
 mod paging_initial_count {
     use super::*;
     pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<usize, D::Error> {
-        let value = i64::deserialize(d)?;
-        usize::try_from(value)
+        usize::deserialize(d)
             .map_err(|_| serde::de::Error::custom("invalid paging.initialCount"))
     }
 }
@@ -161,8 +160,7 @@ mod paging_initial_count {
 mod paging_more_count {
     use super::*;
     pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<usize, D::Error> {
-        let value = i64::deserialize(d)?;
-        usize::try_from(value)
+        usize::deserialize(d)
             .map_err(|_| serde::de::Error::custom("invalid paging.moreCount"))
     }
 }

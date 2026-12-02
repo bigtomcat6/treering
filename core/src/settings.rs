@@ -31,10 +31,8 @@ fn invalid(key: &str) -> AppError {
     crate::session::error(ErrorCode::InvalidRequest, &invalid_message(key))
 }
 
-/// A negative persisted paging value fails typed decoding before range
-/// validation can name its field. The field-specific decoder error is mapped
-/// back to its key; every other decode failure keeps the generic warning so
-/// unknown and duplicate fields stay authoritative.
+/// A persisted paging count that cannot decode as `usize` fails before range
+/// validation can name its field. Map its decoder error back to the field key.
 fn paging_decode_detail(error: &serde_json::Error) -> Option<String> {
     let message = error.to_string();
     for (needle, key) in [

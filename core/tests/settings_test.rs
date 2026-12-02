@@ -624,7 +624,21 @@ fn negative_paging_more_count_on_disk_names_the_field() {
     assert_paging_on_disk_detail("moreCount", -1, "paging.moreCount");
 }
 
-fn assert_paging_on_disk_detail(field: &str, value: i64, key: &str) {
+#[test]
+fn oversized_paging_initial_count_on_disk_names_the_field() {
+    for value in [9_223_372_036_854_775_808, 18_446_744_073_709_551_616] {
+        assert_paging_on_disk_detail("initialCount", value, "paging.initialCount");
+    }
+}
+
+#[test]
+fn oversized_paging_more_count_on_disk_names_the_field() {
+    for value in [9_223_372_036_854_775_808, 18_446_744_073_709_551_616] {
+        assert_paging_on_disk_detail("moreCount", value, "paging.moreCount");
+    }
+}
+
+fn assert_paging_on_disk_detail(field: &str, value: i128, key: &str) {
     let dir = TestRepo::empty().root.clone();
     std::fs::create_dir(&dir).unwrap();
     let path = dir.join("preferences-v1.json");
@@ -638,7 +652,9 @@ fn assert_paging_on_disk_detail(field: &str, value: i64, key: &str) {
         .iter()
         .find(|warning| warning.code == "invalidPreferences")
         .unwrap_or_else(|| panic!("missing load warning: {:?}", result.warnings));
-    assert!(warning.message.contains(key), "{warning:?}");
+    assert!(warning.message.contains(key), "{key}={value}: {warning:?}");
+    let error = update(&s, patch_paging(None, None, Some(false))).unwrap_err();
+    assert_eq!(error.code, ErrorCode::StorageFailed);
     assert_eq!(std::fs::read(&path).unwrap(), bytes, "invalid values must not be overwritten");
 }
 
