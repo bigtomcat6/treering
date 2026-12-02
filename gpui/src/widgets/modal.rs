@@ -150,10 +150,33 @@ impl Modal {
     }
 
     pub fn open_at(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let return_focus = window.focused(cx);
+        self.open_with_return_focus(return_focus, window, cx);
+    }
+
+    /// Open while restoring focus to an explicit target, independent of the
+    /// control that opened the modal. Features that open a modal from a panel
+    /// or button can pass the graph's focus handle so closing always returns
+    /// to the graph.
+    pub fn open_at_with_return_focus(
+        &mut self,
+        return_focus: FocusHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_with_return_focus(Some(return_focus), window, cx);
+    }
+
+    fn open_with_return_focus(
+        &mut self,
+        return_focus: Option<FocusHandle>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.open {
             return;
         }
-        self.return_focus = window.focused(cx);
+        self.return_focus = return_focus;
         self.open = true;
         cx.notify();
         let handle = self.initial_focus();
@@ -173,6 +196,12 @@ impl Modal {
     }
 
     pub fn hide(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Hiding an already-closed modal must not blur or steal focus. This
+        // also makes a listener that closes the modal before the key handler
+        // runs harmless.
+        if !self.open {
+            return;
+        }
         match self.close(cx) {
             Some(handle) => window.focus(&handle),
             None => window.blur(),
@@ -188,7 +217,13 @@ impl Modal {
 
     fn activate_primary(&self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(primary) = self.primary.as_ref() {
-            (primary.listener)(&ClickEvent::default(), window, cx);
+            let listener = primary.listener.clone();
+            // Enter in the body runs while this entity is being updated.
+            // Defer the public callback so a listener may safely close or
+            // re-enter the modal without a nested entity update panic.
+            window.defer(cx, move |window, cx| {
+                listener(&ClickEvent::default(), window, cx);
+            });
         }
     }
 

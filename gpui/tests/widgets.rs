@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use gpui::{
     Context, Entity, EntityInputHandler, FocusHandle, IntoElement, Modifiers, Render, SharedString,
-    TestAppContext, VisualTestContext, Window, div, point, prelude::*,
+    TestAppContext, VisualTestContext, Window, div, point, prelude::*, px,
 };
 use treering::widgets::{
     Banner, BannerTone, Button, ButtonKind, Checkbox, ConfirmDialog, Modal, MultiSelectList,
@@ -320,6 +320,134 @@ fn text_input_keeps_selection_and_ime_composition(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn masked_text_input_redacts_native_readback_and_click_past_bullets_reaches_end(
+    cx: &mut TestAppContext,
+) {
+    let input = cx.new(|cx| TextInput::new_secret("", "Secret", "test-masked", cx));
+    let (_view, cx) = cx.add_window_view(|_, _| Host {
+        child: input.clone(),
+    });
+    cx.run_until_parked();
+
+    click(cx, "test-masked");
+    cx.simulate_input("abcdefg");
+    cx.run_until_parked();
+    assert_eq!(input.read_with(cx, |input, _| input.value()), "abcdefg");
+
+    let (redacted, actual) = input.update_in(cx, |input, window, cx| {
+        let mut actual = None;
+        let redacted = input
+            .text_for_range(0..7, &mut actual, window, cx)
+            .expect("the masked field answers the platform request");
+        (redacted, actual)
+    });
+    assert_eq!(redacted, "•••••••");
+    assert_eq!(actual, Some(0..7));
+    assert!(
+        !redacted.contains("abcdefg"),
+        "native text readback must not expose cleartext"
+    );
+
+    let (redacted, shown) = input.update_in(cx, |input, window, cx| {
+        input.set_value("pä日", cx);
+        let mut actual = None;
+        let redacted = input
+            .text_for_range(0..3, &mut actual, window, cx)
+            .expect("the masked field answers the platform request");
+        (redacted, input.display_text())
+    });
+    assert_eq!(
+        redacted, "•••",
+        "one readback bullet per UTF-16 unit, never the cleartext"
+    );
+    assert_eq!(shown, "•••", "one paint bullet per character");
+
+    input.update_in(cx, |input, window, cx| {
+        input.set_value("abcdefg", cx);
+        window.focus(&input.focus_handle());
+    });
+    cx.run_until_parked();
+
+    let bounds = cx.debug_bounds("test-masked").unwrap();
+    cx.simulate_click(
+        point(
+            bounds.origin.x + bounds.size.width - px(1.0),
+            bounds.origin.y + bounds.size.height / 2.0,
+        ),
+        Modifiers::none(),
+    );
+    cx.run_until_parked();
+    let selection = input.update_in(cx, |input, window, cx| {
+        input
+            .selected_text_range(false, window, cx)
+            .map(|selection| selection.range)
+    });
+    assert_eq!(
+        selection,
+        Some(7..7),
+        "a click past the seven bullets maps to the end of the cleartext"
+    );
+
+    let taken = input.update_in(cx, |input, _window, cx| {
+        input.set_value("a much longer secret value", cx);
+        input.take_secret(cx)
+    });
+    assert_eq!(taken, "a much longer secret value");
+    assert!(
+        input.read_with(cx, |input, _| input.buffer_is_zeroed()),
+        "the full owned allocation is erased after take"
+    );
+}
+
+#[gpui::test]
+fn ime_marked_selection_offsets_follow_new_text_after_non_ascii_prefix(cx: &mut TestAppContext) {
+    let input = cx.new(|cx| TextInput::with_selector("", "Type", "test-ime-offset", cx));
+    let (_view, cx) = cx.add_window_view(|_, _| Host {
+        child: input.clone(),
+    });
+    cx.run_until_parked();
+
+    let (selected, selected_text, marked) = input.update_in(cx, |input, window, cx| {
+        input.replace_text_in_range(None, "日本", window, cx);
+        input.replace_and_mark_text_in_range(None, "かな", Some(1..2), window, cx);
+        let selected = input
+            .selected_text_range(false, window, cx)
+            .expect("the composition has a selection")
+            .range;
+        let mut actual = None;
+        let selected_text = input
+            .text_for_range(selected.clone(), &mut actual, window, cx)
+            .expect("the selected text is available");
+        let marked = input.marked_text_range(window, cx);
+        (selected, selected_text, marked)
+    });
+    assert_eq!(selected, 3..4, "the second kana is selected");
+    assert_eq!(selected_text, "な");
+    assert_eq!(marked, Some(2..4));
+
+    let (selected, selected_text) = input.update_in(cx, |input, window, cx| {
+        input.replace_and_mark_text_in_range(None, "かん", Some(2..2), window, cx);
+        let selected = input
+            .selected_text_range(false, window, cx)
+            .expect("the composition has a selection")
+            .range;
+        let mut actual = None;
+        let selected_text = input
+            .text_for_range(selected.clone(), &mut actual, window, cx)
+            .expect("the selected text is available");
+        (selected, selected_text)
+    });
+    assert_eq!(selected, 4..4, "the caret stays at the end of the new text");
+    assert_eq!(selected_text, "");
+
+    let value = input.update_in(cx, |input, window, cx| {
+        input.replace_text_in_range(Some(2..4), "漢字", window, cx);
+        input.value()
+    });
+    assert_eq!(value, "日本漢字");
+}
+
+#[gpui::test]
 fn secret_input_masks_redacts_and_zeroes_after_take(cx: &mut TestAppContext) {
     let secret = cx.new(|cx| SecretInput::new("Secret", "test-secret", cx));
     let (_view, cx) = cx.add_window_view(|_, _| Host {
@@ -571,6 +699,7 @@ fn modal_blocks_background_clicks_traps_focus_and_restores_it(cx: &mut TestAppCo
     });
     let (view, cx) = cx.add_window_view(|_, cx| ModalRoot {
         background_focus: cx.focus_handle(),
+        graph_focus: cx.focus_handle(),
         background_clicks: background_clicks.clone(),
         modal: modal.clone(),
     });
@@ -635,8 +764,90 @@ fn modal_blocks_background_clicks_traps_focus_and_restores_it(cx: &mut TestAppCo
     );
 }
 
+#[gpui::test]
+fn modal_body_enter_defers_listener_and_hide_twice_keeps_focus(cx: &mut TestAppContext) {
+    let primary_calls = Rc::new(Cell::new(0usize));
+    let calls = primary_calls.clone();
+    let modal = cx.new(|cx| {
+        let entity = cx.entity();
+        let mut modal = Modal::new("test-modal-enter", "Confirm action", cx);
+        modal.set_body(|_, _| div().text_xs().child("Modal body").into_any_element());
+        modal.set_primary("Continue", ButtonKind::Primary, move |_, window, cx| {
+            calls.set(calls.get() + 1);
+            // A listener is allowed to close the modal. Enter in the body is
+            // handled during the modal's entity update, so this must not be a
+            // nested update.
+            entity.update(cx, |modal, cx| modal.hide(window, cx));
+        });
+        modal
+    });
+    let (root, cx) = cx.add_window_view(|_, cx| ModalRoot {
+        background_focus: cx.focus_handle(),
+        graph_focus: cx.focus_handle(),
+        background_clicks: Rc::new(Cell::new(0)),
+        modal: modal.clone(),
+    });
+    let background_focus = root.read_with(cx, |root, _| root.background_focus.clone());
+    let graph_focus = root.read_with(cx, |root, _| root.graph_focus.clone());
+    cx.run_until_parked();
+
+    click(cx, "test-background");
+    modal.update_in(cx, |modal, window, cx| modal.open_at(window, cx));
+    cx.run_until_parked();
+    // Put focus on the panel/body, not on either footer button.
+    modal.update_in(cx, |modal, window, _| {
+        window.focus(&modal.container_focus_handle())
+    });
+    cx.run_until_parked();
+
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(primary_calls.get(), 1);
+    assert!(!modal.read_with(cx, |modal, _| modal.is_open()));
+    assert_eq!(focus(cx), Some(background_focus.clone()));
+
+    modal.update_in(cx, |modal, window, cx| modal.open_at(window, cx));
+    cx.run_until_parked();
+    modal.update_in(cx, |modal, window, cx| {
+        modal.hide(window, cx);
+        modal.hide(window, cx);
+    });
+    cx.run_until_parked();
+    assert!(!modal.read_with(cx, |modal, _| modal.is_open()));
+    assert_eq!(
+        focus(cx),
+        Some(background_focus),
+        "hiding an already-closed modal does not blur focus"
+    );
+
+    click(cx, "test-background");
+    modal.update_in(cx, |modal, window, cx| {
+        modal.open_at_with_return_focus(graph_focus.clone(), window, cx)
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(!modal.read_with(cx, |modal, _| modal.is_open()));
+    assert_eq!(
+        focus(cx),
+        Some(graph_focus.clone()),
+        "the explicit target wins over the control that opened the modal"
+    );
+    modal.update_in(cx, |modal, window, cx| {
+        modal.hide(window, cx);
+        modal.hide(window, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        focus(cx),
+        Some(graph_focus),
+        "a second hide keeps the restored focus"
+    );
+}
+
 struct ModalRoot {
     background_focus: FocusHandle,
+    graph_focus: FocusHandle,
     background_clicks: Rc<Cell<usize>>,
     modal: Entity<Modal>,
 }
@@ -682,9 +893,11 @@ fn confirm_dialog_enter_confirms_escape_cancels_and_focus_returns(cx: &mut TestA
     });
     let (root, cx) = cx.add_window_view(|_, cx| ConfirmRoot {
         background_focus: cx.focus_handle(),
+        graph_focus: cx.focus_handle(),
         dialog: dialog.clone(),
     });
     let background_focus = root.read_with(cx, |root, _| root.background_focus.clone());
+    let graph_focus = root.read_with(cx, |root, _| root.graph_focus.clone());
     cx.run_until_parked();
 
     click(cx, "test-background");
@@ -727,10 +940,34 @@ fn confirm_dialog_enter_confirms_escape_cancels_and_focus_returns(cx: &mut TestA
     assert_eq!(confirmed.get(), 1);
     assert!(!dialog.read_with(cx, |dialog, _| dialog.is_open()));
     assert_eq!(focus(cx), Some(background_focus));
+
+    dialog.update_in(cx, |dialog, window, cx| {
+        dialog.open_at_with_return_focus(graph_focus.clone(), window, cx)
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(!dialog.read_with(cx, |dialog, _| dialog.is_open()));
+    assert_eq!(
+        focus(cx),
+        Some(graph_focus.clone()),
+        "the explicit target wins over the control that opened the dialog"
+    );
+    dialog.update_in(cx, |dialog, window, cx| {
+        dialog.hide(window, cx);
+        dialog.hide(window, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        focus(cx),
+        Some(graph_focus),
+        "a second hide keeps the restored focus"
+    );
 }
 
 struct ConfirmRoot {
     background_focus: FocusHandle,
+    graph_focus: FocusHandle,
     dialog: Entity<ConfirmDialog>,
 }
 

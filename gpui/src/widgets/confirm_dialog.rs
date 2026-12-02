@@ -89,10 +89,32 @@ impl ConfirmDialog {
     }
 
     pub fn open_at(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let return_focus = window.focused(cx);
+        self.open_with_return_focus(return_focus, window, cx);
+    }
+
+    /// Open while restoring focus to an explicit target, independent of the
+    /// control that opened the dialog (for example the graph, not the panel
+    /// button that started the action).
+    pub fn open_at_with_return_focus(
+        &mut self,
+        return_focus: FocusHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_with_return_focus(Some(return_focus), window, cx);
+    }
+
+    fn open_with_return_focus(
+        &mut self,
+        return_focus: Option<FocusHandle>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.open {
             return;
         }
-        self.return_focus = window.focused(cx);
+        self.return_focus = return_focus;
         self.open = true;
         cx.notify();
         window.focus(&self.confirm_focus);
@@ -109,6 +131,11 @@ impl ConfirmDialog {
     }
 
     pub fn hide(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // A second hide is a no-op rather than a blur of whatever currently
+        // owns focus.
+        if !self.open {
+            return;
+        }
         match self.close(cx) {
             Some(handle) => window.focus(&handle),
             None => window.blur(),

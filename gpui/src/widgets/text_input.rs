@@ -10,6 +10,7 @@
 //! alias; the widget itself is public so future panels can reuse it.
 
 use std::ops::Range;
+use std::sync::atomic::{Ordering, compiler_fence};
 
 use gpui::{
     App, Bounds, Context, ElementId, ElementInputHandler, Entity, EntityInputHandler, FocusHandle,
@@ -24,6 +25,9 @@ const BULLET_LEN: usize = 3;
 pub struct TextInput {
     focus_handle: FocusHandle,
     content: Vec<u8>,
+    /// Number of Unicode scalar values in `content`, cached so masked paint
+    /// never has to walk (or copy) the cleartext to size the bullet run.
+    char_count: usize,
     placeholder: SharedString,
     selected_range: Range<usize>,
     selection_reversed: bool,
@@ -92,9 +96,14 @@ impl TextInput {
     ) -> Self {
         let content = initial.into().to_string().into_bytes();
         let end = content.len();
+        let char_count = std::str::from_utf8(&content)
+            .expect("initial text input content is valid UTF-8")
+            .chars()
+            .count();
         Self {
             focus_handle: cx.focus_handle(),
             content,
+            char_count,
             placeholder: placeholder.into(),
             selected_range: end..end,
             selection_reversed: false,
@@ -123,7 +132,9 @@ impl TextInput {
 
     pub fn set_value(&mut self, value: impl AsRef<str>, cx: &mut Context<Self>) {
         self.zeroize_content();
-        self.content = value.as_ref().as_bytes().to_vec();
+        let value = value.as_ref();
+        self.content = value.as_bytes().to_vec();
+        self.char_count = value.chars().count();
         let end = self.content.len();
         self.selected_range = end..end;
         self.selection_reversed = false;
@@ -146,7 +157,7 @@ impl TextInput {
         if self.content.is_empty() {
             self.placeholder.to_string()
         } else if self.masked {
-            BULLET.repeat(self.text().chars().count())
+            BULLET.repeat(self.char_count)
         } else {
             self.text().to_string()
         }
@@ -157,6 +168,7 @@ impl TextInput {
     pub fn take_secret(&mut self, cx: &mut Context<Self>) -> String {
         let value = self.text().to_string();
         self.zeroize_content();
+        self.char_count = 0;
         self.selected_range = 0..0;
         self.selection_reversed = false;
         self.marked_range = None;
@@ -183,10 +195,17 @@ impl TextInput {
     fn zeroize_content(&mut self) {
         let capacity = self.content.capacity();
         if capacity > 0 {
-            // Overwrite the whole allocation, not just the live bytes.
+            // Overwrite the whole allocation, not just the live bytes. Volatile
+            // writes and a compiler fence keep the erase from being optimized
+            // away as a dead store when the buffer is dropped immediately
+            // afterwards.
             unsafe {
-                std::ptr::write_bytes(self.content.as_mut_ptr(), 0, capacity);
+                let bytes = self.content.as_mut_ptr();
+                for index in 0..capacity {
+                    std::ptr::write_volatile(bytes.add(index), 0u8);
+                }
             }
+            compiler_fence(Ordering::SeqCst);
             self.zeroized_capacity = capacity;
         }
         self.content.clear();
@@ -214,7 +233,7 @@ impl TextInput {
             .last_line_starts
             .get(index + 1)
             .map(|next| next.saturating_sub(1))
-            .unwrap_or(self.content.len());
+            .or_else(|| self.last_lines.get(index).map(|line| start + line.len()))?;
         Some((start, end))
     }
 
@@ -369,6 +388,17 @@ impl TextInput {
     fn display_offset(&self, content_offset: usize) -> usize {
         if self.masked {
             let clamped = content_offset.min(self.content.len());
+            // A selection produced by an older/buggy IME conversion must never
+            // make masked rendering slice through a multi-byte scalar.
+            let clamped = if self.text().is_char_boundary(clamped) {
+                clamped
+            } else {
+                self.text()[..clamped]
+                    .char_indices()
+                    .next_back()
+                    .map(|(index, _)| index)
+                    .unwrap_or(0)
+            };
             self.text()[..clamped].chars().count() * BULLET_LEN
         } else {
             content_offset
@@ -404,27 +434,36 @@ impl TextInput {
         let y = f32::from(position.y - bounds.top()).max(0.0);
         let index = ((y / line_height) as usize).min(self.last_lines.len().saturating_sub(1));
         let start = self.last_line_starts.get(index).copied().unwrap_or(0);
-        let (_, end) = self
-            .line_bounds(index)
-            .unwrap_or((start, self.content.len()));
+        let (_, end) = self.line_bounds(index).unwrap_or((start, start));
+        // `last_line_starts`, `line_bounds` and the shaped line are all in
+        // display (masked bullet) bytes. Clamp there before mapping back to a
+        // cleartext byte offset, so a click past the last bullet reaches the
+        // end of the value instead of landing in the middle of it.
         let display_index = start
             + self.last_lines[index]
                 .closest_index_for_x(position.x - bounds.left())
-                .min(end - start);
+                .min(end.saturating_sub(start));
         self.content_offset(display_index)
     }
 
-    fn offset_from_utf16(&self, offset: usize) -> usize {
+    /// Convert a UTF-16 offset inside `text` to a UTF-8 byte offset. An offset
+    /// that falls inside a surrogate pair advances to the end of that char so
+    /// the result is always a valid UTF-8 boundary.
+    fn utf16_offset_to_utf8(text: &str, offset_utf16: usize) -> usize {
         let mut utf8_offset = 0;
         let mut utf16_count = 0;
-        for character in self.text().chars() {
-            if utf16_count >= offset {
+        for character in text.chars() {
+            if utf16_count >= offset_utf16 {
                 break;
             }
             utf16_count += character.len_utf16();
             utf8_offset += character.len_utf8();
         }
         utf8_offset
+    }
+
+    fn offset_from_utf16(&self, offset: usize) -> usize {
+        Self::utf16_offset_to_utf8(self.text(), offset)
     }
 
     fn offset_to_utf16(&self, offset: usize) -> usize {
@@ -456,6 +495,7 @@ impl TextInput {
         next.extend_from_slice(&self.content[range.end..]);
         self.zeroize_content();
         self.content = next;
+        self.char_count = self.text().chars().count();
         self.zeroized_capacity = 0;
     }
 }
@@ -476,7 +516,16 @@ impl EntityInputHandler for TextInput {
     ) -> Option<String> {
         let range = self.range_from_utf16(&range_utf16);
         actual_range.replace(self.range_to_utf16(&range));
-        Some(self.text()[range].to_string())
+        if self.masked {
+            // The platform may ask for surrounding text to drive IME context
+            // and candidate placement. Answer with one bullet per UTF-16 unit
+            // so the redacted string has exactly the length `actual_range`
+            // describes; the cleartext never leaves this entity.
+            let units = self.text()[range].encode_utf16().count();
+            Some(BULLET.repeat(units))
+        } else {
+            Some(self.text()[range].to_string())
+        }
     }
 
     fn selected_text_range(
@@ -543,10 +592,17 @@ impl EntityInputHandler for TextInput {
         } else {
             Some(range.start..range.start + new_text.len())
         };
+        // `new_selected_range_utf16` is relative to `new_text`, not to the
+        // whole document. Convert it against the committed replacement (which
+        // may itself follow a non-ASCII prefix) before offsetting it into the
+        // buffer, so Japanese composition keeps valid UTF-8 boundaries.
         self.selected_range = new_selected_range_utf16
             .as_ref()
-            .map(|range| self.range_from_utf16(range))
-            .map(|selected| range.start + selected.start..range.start + selected.end)
+            .map(|selected| {
+                let start = range.start + Self::utf16_offset_to_utf8(new_text, selected.start);
+                let end = range.start + Self::utf16_offset_to_utf8(new_text, selected.end);
+                start..end.max(start)
+            })
             .unwrap_or_else(|| {
                 let cursor = range.start + new_text.len();
                 cursor..cursor
@@ -562,10 +618,14 @@ impl EntityInputHandler for TextInput {
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
         let range = self.range_from_utf16(&range_utf16);
-        let line_index = Self::line_for_offset(&self.last_line_starts, range.start);
+        // `last_line_starts`, `last_lines` and the shaped text are all in
+        // display bytes, so resolve the line through the display (bullet)
+        // offset for masked fields too.
+        let start_display_offset = self.display_offset(range.start);
+        let line_index = Self::line_for_offset(&self.last_line_starts, start_display_offset);
         let line = self.last_lines.get(line_index)?;
         let (start, _) = self.line_bounds(line_index)?;
-        let start_display = self.display_offset(range.start).saturating_sub(start);
+        let start_display = start_display_offset.saturating_sub(start);
         let end_display = self.display_offset(range.end).saturating_sub(start);
         let line_height = px(20.0);
         let top = bounds.top() + line_height * line_index as f32;
@@ -660,20 +720,24 @@ impl gpui::Element for TextInputElement {
         cx: &mut App,
     ) -> Self::PrepaintState {
         let input = self.input.read(cx);
-        let content = input.text().to_string();
         let selected_range = input.selected_range.clone();
         let cursor = input.cursor_offset();
         let style = window.text_style();
-        let empty = content.is_empty();
+        let empty = input.content.is_empty();
+        // Render bullets for masked values without copying the cleartext. The
+        // IME-facing range handlers stay in document coordinates and the paint
+        // path below never allocates from `content`.
+        let masked = input.masked;
+        let char_count = input.char_count;
         let (display_text, text_color) = if empty {
             (
                 input.placeholder.to_string(),
                 gpui::hsla(0.0, 0.0, 0.58, 1.0),
             )
-        } else if input.masked {
-            (BULLET.repeat(content.chars().count()), style.color)
+        } else if masked {
+            (BULLET.repeat(char_count), style.color)
         } else {
-            (content.clone(), style.color)
+            (input.text().to_string(), style.color)
         };
         let line_starts = TextInput::line_starts(&display_text);
         let font_size = style.font_size.to_pixels(window.rem_size());
