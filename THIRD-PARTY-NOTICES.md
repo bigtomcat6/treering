@@ -9855,9 +9855,9 @@ Used by:
 - `rustversion 1.0.23` — https://github.com/dtolnay/rustversion
 - `ryu 1.0.23` — https://github.com/dtolnay/ryu
 - `semver 1.0.28` — https://github.com/dtolnay/semver
-- `serde 1.0.228` — https://github.com/serde-rs/serde
-- `serde_core 1.0.228` — https://github.com/serde-rs/serde
-- `serde_derive 1.0.228` — https://github.com/serde-rs/serde
+- `serde 1.0.229` — https://github.com/serde-rs/serde
+- `serde_core 1.0.229` — https://github.com/serde-rs/serde
+- `serde_derive 1.0.229` — https://github.com/serde-rs/serde
 - `serde_derive_internals 0.30.0` — https://github.com/serde-rs/serde
 - `serde_json 1.0.145` — https://github.com/serde-rs/json
 - `serde_json_lenient 0.2.4` — https://github.com/google/serde_json_lenient
