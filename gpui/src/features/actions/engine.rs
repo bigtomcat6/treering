@@ -294,11 +294,15 @@ impl ActionEngine {
             ));
         }
         let (repo_id, display_path) = open_selected(&service, &root)?;
+        // Action authority only needs the history snapshot. Uncommitted counts
+        // are a worktree-status read and must never fail or delay a preview.
+        let mut preview_options = options.clone();
+        preview_options.show_uncommitted = false;
         let graph = service.load_graph(LoadGraphRequest::Load {
             request_id: format!("prepare_graph_{sequence}"),
             repo_id: repo_id.clone(),
             selection: GraphSelection::All,
-            options: options.clone(),
+            options: preview_options,
             count: 100_000,
         })?;
         let target_ref_id = match (target.raw_ref.as_deref(), displayed) {
