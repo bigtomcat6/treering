@@ -31,14 +31,14 @@ fn widgets_work_in_a_fresh_environment(cx: &mut TestAppContext) {
         // The child still runs a real widget interaction, proving that no
         // saved state was consulted to build or drive the shared widgets.
         let secret = cx.new(|cx| SecretInput::new("Secret", "fresh-secret", cx));
-        let (_view, mut cx) = cx.add_window_view(|_, _| Host {
+        let (_view, cx) = cx.add_window_view(|_, _| Host {
             child: secret.clone(),
         });
         cx.run_until_parked();
         click(cx, "fresh-secret");
         cx.simulate_input("fresh");
         cx.run_until_parked();
-        assert_eq!(secret.read_with(cx, |secret, cx| secret.value(cx)), "fresh");
+        assert_eq!(secret.update(cx, |secret, cx| secret.take(cx)), "fresh");
         return;
     }
 
@@ -332,7 +332,10 @@ fn masked_text_input_redacts_native_readback_and_click_past_bullets_reaches_end(
     click(cx, "test-masked");
     cx.simulate_input("abcdefg");
     cx.run_until_parked();
-    assert_eq!(input.read_with(cx, |input, _| input.value()), "abcdefg");
+    assert!(
+        input.read_with(cx, |input, _| input.value().is_empty()),
+        "the generic accessor must not copy masked text"
+    );
 
     let (redacted, actual) = input.update_in(cx, |input, window, cx| {
         let mut actual = None;
@@ -388,11 +391,11 @@ fn masked_text_input_redacts_native_readback_and_click_past_bullets_reaches_end(
         "a click past the seven bullets maps to the end of the cleartext"
     );
 
-    let taken = input.update_in(cx, |input, _window, cx| {
-        input.set_value("a much longer secret value", cx);
-        input.take_secret(cx)
-    });
-    assert_eq!(taken, "a much longer secret value");
+    let taken = input.update(cx, |input, cx| input.take_secret(cx));
+    assert_eq!(
+        taken, "abcdefg",
+        "reading the generic accessor did not consume the secret"
+    );
     assert!(
         input.read_with(cx, |input, _| input.buffer_is_zeroed()),
         "the full owned allocation is erased after take"
@@ -458,10 +461,6 @@ fn secret_input_masks_redacts_and_zeroes_after_take(cx: &mut TestAppContext) {
     click(cx, "test-secret");
     cx.simulate_input("hunter2");
     cx.run_until_parked();
-    assert_eq!(
-        secret.read_with(cx, |secret, cx| secret.value(cx)),
-        "hunter2"
-    );
     let shown = secret.read_with(cx, |secret, cx| secret.display_text(cx));
     assert_eq!(
         shown, "•••••••",
@@ -485,14 +484,10 @@ fn secret_input_masks_redacts_and_zeroes_after_take(cx: &mut TestAppContext) {
     let taken = secret.update(cx, |secret, cx| secret.take(cx));
     assert_eq!(taken, "hunter2");
     assert!(
-        secret
-            .read_with(cx, |secret, cx| secret.value(cx))
-            .is_empty()
-    );
-    assert!(
         secret.read_with(cx, |secret, cx| secret.buffer_is_zeroed(cx)),
         "taking the value zeroes the backing allocation"
     );
+    assert!(secret.update(cx, |secret, cx| secret.take(cx)).is_empty());
 }
 
 #[gpui::test]
@@ -686,7 +681,10 @@ fn modal_blocks_background_clicks_traps_focus_and_restores_it(cx: &mut TestAppCo
     let primary_clicks_handle = primary_clicks.clone();
     let cancel_clicks = Rc::new(Cell::new(0usize));
     let cancel_clicks_handle = cancel_clicks.clone();
+    let escape_calls = Rc::new(Cell::new(0usize));
+    let calls = escape_calls.clone();
     let modal = cx.new(|cx| {
+        let entity = cx.weak_entity();
         let mut modal = Modal::new("test-modal", "Confirm action", cx);
         modal.set_body(|_, _| div().text_xs().child("Modal body").into_any_element());
         modal.set_primary("Continue", ButtonKind::Primary, move |_, _, _| {
@@ -694,6 +692,18 @@ fn modal_blocks_background_clicks_traps_focus_and_restores_it(cx: &mut TestAppCo
         });
         modal.set_secondary("Cancel", ButtonKind::Secondary, move |_, _, _| {
             cancel_clicks_handle.set(cancel_clicks_handle.get() + 1)
+        });
+        modal.set_on_cancel(move |_, window, cx| {
+            entity
+                .update(cx, |modal, cx| {
+                    assert!(
+                        !modal.is_open(),
+                        "Escape closes before invoking the callback"
+                    );
+                    modal.hide(window, cx);
+                })
+                .unwrap();
+            calls.set(calls.get() + 1);
         });
         modal
     });
@@ -704,13 +714,16 @@ fn modal_blocks_background_clicks_traps_focus_and_restores_it(cx: &mut TestAppCo
         modal: modal.clone(),
     });
     let background_focus = view.read_with(cx, |root, _| root.background_focus.clone());
+    let graph_focus = view.read_with(cx, |root, _| root.graph_focus.clone());
     cx.run_until_parked();
 
     click(cx, "test-background");
     assert_eq!(background_clicks.get(), 1);
     assert_eq!(focus(cx), Some(background_focus.clone()));
 
-    modal.update_in(cx, |modal, window, cx| modal.open_at(window, cx));
+    modal.update_in(cx, |modal, window, cx| {
+        modal.open_at_with_return_focus(graph_focus.clone(), window, cx)
+    });
     cx.run_until_parked();
     assert!(modal.read_with(cx, |modal, _| modal.is_open()));
     assert_eq!(
@@ -752,10 +765,11 @@ fn modal_blocks_background_clicks_traps_focus_and_restores_it(cx: &mut TestAppCo
     cx.simulate_keystrokes("escape");
     cx.run_until_parked();
     assert!(!modal.read_with(cx, |modal, _| modal.is_open()));
+    assert_eq!(escape_calls.get(), 1);
     assert_eq!(
         focus(cx),
-        Some(background_focus),
-        "closing restores the focus target to the graph"
+        Some(graph_focus),
+        "closing restores focus to the graph, not the opener"
     );
     assert_eq!(
         cancel_clicks.get(),
@@ -769,7 +783,7 @@ fn modal_body_enter_defers_listener_and_hide_twice_keeps_focus(cx: &mut TestAppC
     let primary_calls = Rc::new(Cell::new(0usize));
     let calls = primary_calls.clone();
     let modal = cx.new(|cx| {
-        let entity = cx.entity();
+        let entity = cx.weak_entity();
         let mut modal = Modal::new("test-modal-enter", "Confirm action", cx);
         modal.set_body(|_, _| div().text_xs().child("Modal body").into_any_element());
         modal.set_primary("Continue", ButtonKind::Primary, move |_, window, cx| {
@@ -777,7 +791,9 @@ fn modal_body_enter_defers_listener_and_hide_twice_keeps_focus(cx: &mut TestAppC
             // A listener is allowed to close the modal. Enter in the body is
             // handled during the modal's entity update, so this must not be a
             // nested update.
-            entity.update(cx, |modal, cx| modal.hide(window, cx));
+            entity
+                .update(cx, |modal, cx| modal.hide(window, cx))
+                .unwrap();
         });
         modal
     });
@@ -792,11 +808,11 @@ fn modal_body_enter_defers_listener_and_hide_twice_keeps_focus(cx: &mut TestAppC
     cx.run_until_parked();
 
     click(cx, "test-background");
-    modal.update_in(cx, |modal, window, cx| modal.open_at(window, cx));
-    cx.run_until_parked();
-    // Put focus on the panel/body, not on either footer button.
-    modal.update_in(cx, |modal, window, _| {
-        window.focus(&modal.container_focus_handle())
+    assert_eq!(focus(cx), Some(background_focus.clone()));
+    modal.update_in(cx, |modal, window, cx| {
+        modal.open_at_with_return_focus(graph_focus.clone(), window, cx);
+        // Put focus on the panel/body, not on either footer button.
+        window.focus(&modal.container_focus_handle());
     });
     cx.run_until_parked();
 
@@ -804,28 +820,13 @@ fn modal_body_enter_defers_listener_and_hide_twice_keeps_focus(cx: &mut TestAppC
     cx.run_until_parked();
     assert_eq!(primary_calls.get(), 1);
     assert!(!modal.read_with(cx, |modal, _| modal.is_open()));
-    assert_eq!(focus(cx), Some(background_focus.clone()));
-
-    modal.update_in(cx, |modal, window, cx| modal.open_at(window, cx));
-    cx.run_until_parked();
-    modal.update_in(cx, |modal, window, cx| {
-        modal.hide(window, cx);
-        modal.hide(window, cx);
-    });
-    cx.run_until_parked();
-    assert!(!modal.read_with(cx, |modal, _| modal.is_open()));
-    assert_eq!(
-        focus(cx),
-        Some(background_focus),
-        "hiding an already-closed modal does not blur focus"
-    );
+    assert_eq!(focus(cx), Some(graph_focus.clone()));
 
     click(cx, "test-background");
     modal.update_in(cx, |modal, window, cx| {
         modal.open_at_with_return_focus(graph_focus.clone(), window, cx)
     });
-    cx.run_until_parked();
-    cx.simulate_keystrokes("escape");
+    modal.update_in(cx, |modal, window, cx| modal.hide(window, cx));
     cx.run_until_parked();
     assert!(!modal.read_with(cx, |modal, _| modal.is_open()));
     assert_eq!(
@@ -833,15 +834,13 @@ fn modal_body_enter_defers_listener_and_hide_twice_keeps_focus(cx: &mut TestAppC
         Some(graph_focus.clone()),
         "the explicit target wins over the control that opened the modal"
     );
-    modal.update_in(cx, |modal, window, cx| {
-        modal.hide(window, cx);
-        modal.hide(window, cx);
-    });
+    click(cx, "test-background");
+    modal.update_in(cx, |modal, window, cx| modal.hide(window, cx));
     cx.run_until_parked();
     assert_eq!(
         focus(cx),
-        Some(graph_focus),
-        "a second hide keeps the restored focus"
+        Some(background_focus),
+        "a second hide does not blur or steal focus"
     );
 }
 
@@ -868,6 +867,7 @@ impl Render for ModalRoot {
                 .kind(ButtonKind::Secondary)
                 .on_click(move |_, _, _| background_clicks.set(background_clicks.get() + 1)),
             )
+            .child(div().track_focus(&self.graph_focus).child("Graph"))
             .child(self.modal.clone())
     }
 }
@@ -876,21 +876,7 @@ impl Render for ModalRoot {
 fn confirm_dialog_enter_confirms_escape_cancels_and_focus_returns(cx: &mut TestAppContext) {
     let confirmed = Rc::new(Cell::new(0usize));
     let cancelled = Rc::new(Cell::new(0usize));
-    let dialog = cx.new(|cx| {
-        let mut dialog = ConfirmDialog::new(
-            "test-confirm",
-            "Delete branch",
-            "This cannot be undone.",
-            "Delete",
-            "Keep",
-            cx,
-        );
-        let confirmed = confirmed.clone();
-        let cancelled = cancelled.clone();
-        dialog.set_on_confirm(move |_, _, _| confirmed.set(confirmed.get() + 1));
-        dialog.set_on_cancel(move |_, _, _| cancelled.set(cancelled.get() + 1));
-        dialog
-    });
+    let dialog = reentrant_confirm_dialog(cx, &confirmed, &cancelled);
     let (root, cx) = cx.add_window_view(|_, cx| ConfirmRoot {
         background_focus: cx.focus_handle(),
         graph_focus: cx.focus_handle(),
@@ -903,7 +889,9 @@ fn confirm_dialog_enter_confirms_escape_cancels_and_focus_returns(cx: &mut TestA
     click(cx, "test-background");
     assert_eq!(focus(cx), Some(background_focus.clone()));
 
-    dialog.update_in(cx, |dialog, window, cx| dialog.open_at(window, cx));
+    dialog.update_in(cx, |dialog, window, cx| {
+        dialog.open_at_with_return_focus(graph_focus.clone(), window, cx)
+    });
     cx.run_until_parked();
     assert!(dialog.read_with(cx, |dialog, _| dialog.is_open()));
     assert_eq!(
@@ -917,9 +905,11 @@ fn confirm_dialog_enter_confirms_escape_cancels_and_focus_returns(cx: &mut TestA
     assert!(!dialog.read_with(cx, |dialog, _| dialog.is_open()));
     assert_eq!(cancelled.get(), 1);
     assert_eq!(confirmed.get(), 0);
-    assert_eq!(focus(cx), Some(background_focus.clone()));
+    assert_eq!(focus(cx), Some(graph_focus.clone()));
 
-    dialog.update_in(cx, |dialog, window, cx| dialog.open_at(window, cx));
+    dialog.update_in(cx, |dialog, window, cx| {
+        dialog.open_at_with_return_focus(graph_focus.clone(), window, cx)
+    });
     cx.run_until_parked();
     cx.simulate_keystrokes("tab");
     cx.run_until_parked();
@@ -939,13 +929,25 @@ fn confirm_dialog_enter_confirms_escape_cancels_and_focus_returns(cx: &mut TestA
     cx.run_until_parked();
     assert_eq!(confirmed.get(), 1);
     assert!(!dialog.read_with(cx, |dialog, _| dialog.is_open()));
-    assert_eq!(focus(cx), Some(background_focus));
+    assert_eq!(focus(cx), Some(graph_focus.clone()));
 
+    // Enter on the panel (not a focused button) takes the dialog's default path.
+    dialog.update_in(cx, |dialog, window, cx| {
+        dialog.open_at_with_return_focus(graph_focus.clone(), window, cx);
+        window.focus(&dialog.container_focus_handle());
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(confirmed.get(), 2);
+    assert!(!dialog.read_with(cx, |dialog, _| dialog.is_open()));
+    assert_eq!(focus(cx), Some(graph_focus.clone()));
+
+    click(cx, "test-background");
     dialog.update_in(cx, |dialog, window, cx| {
         dialog.open_at_with_return_focus(graph_focus.clone(), window, cx)
     });
-    cx.run_until_parked();
-    cx.simulate_keystrokes("escape");
+    dialog.update_in(cx, |dialog, window, cx| dialog.hide(window, cx));
     cx.run_until_parked();
     assert!(!dialog.read_with(cx, |dialog, _| dialog.is_open()));
     assert_eq!(
@@ -953,16 +955,76 @@ fn confirm_dialog_enter_confirms_escape_cancels_and_focus_returns(cx: &mut TestA
         Some(graph_focus.clone()),
         "the explicit target wins over the control that opened the dialog"
     );
-    dialog.update_in(cx, |dialog, window, cx| {
-        dialog.hide(window, cx);
-        dialog.hide(window, cx);
-    });
+    click(cx, "test-background");
+    dialog.update_in(cx, |dialog, window, cx| dialog.hide(window, cx));
     cx.run_until_parked();
     assert_eq!(
         focus(cx),
-        Some(graph_focus),
-        "a second hide keeps the restored focus"
+        Some(background_focus),
+        "a second hide does not blur or steal focus"
     );
+}
+
+#[gpui::test]
+fn confirm_dialog_mouse_buttons_allow_reentry(cx: &mut TestAppContext) {
+    let confirmed = Rc::new(Cell::new(0usize));
+    let cancelled = Rc::new(Cell::new(0usize));
+    let dialog = reentrant_confirm_dialog(cx, &confirmed, &cancelled);
+    let (root, cx) = cx.add_window_view(|_, cx| ConfirmRoot {
+        background_focus: cx.focus_handle(),
+        graph_focus: cx.focus_handle(),
+        dialog: dialog.clone(),
+    });
+    let graph_focus = root.read_with(cx, |root, _| root.graph_focus.clone());
+
+    for (button, expected) in [
+        ("test-confirm-confirm", (1, 0)),
+        ("test-confirm-cancel", (1, 1)),
+    ] {
+        dialog.update_in(cx, |dialog, window, cx| {
+            dialog.open_at_with_return_focus(graph_focus.clone(), window, cx)
+        });
+        cx.run_until_parked();
+        click(cx, button);
+        assert_eq!((confirmed.get(), cancelled.get()), expected);
+        assert!(!dialog.read_with(cx, |dialog, _| dialog.is_open()));
+        assert_eq!(focus(cx), Some(graph_focus.clone()));
+    }
+}
+
+fn reentrant_confirm_dialog(
+    cx: &mut TestAppContext,
+    confirmed: &Rc<Cell<usize>>,
+    cancelled: &Rc<Cell<usize>>,
+) -> Entity<ConfirmDialog> {
+    cx.new(|cx| {
+        let mut dialog = ConfirmDialog::new(
+            "test-confirm",
+            "Delete branch",
+            "This cannot be undone.",
+            "Delete",
+            "Keep",
+            cx,
+        );
+        let listener = |calls: Rc<Cell<usize>>| {
+            let entity = cx.weak_entity();
+            move |_: &gpui::ClickEvent, window: &mut Window, cx: &mut gpui::App| {
+                entity
+                    .update(cx, |dialog, cx| {
+                        assert!(
+                            !dialog.is_open(),
+                            "the dialog closes before invoking its callback"
+                        );
+                        dialog.hide(window, cx);
+                    })
+                    .unwrap();
+                calls.set(calls.get() + 1);
+            }
+        };
+        dialog.set_on_confirm(listener(confirmed.clone()));
+        dialog.set_on_cancel(listener(cancelled.clone()));
+        dialog
+    })
 }
 
 struct ConfirmRoot {
@@ -982,6 +1044,7 @@ impl Render for ConfirmRoot {
                 "Background",
                 self.background_focus.clone(),
             ))
+            .child(div().track_focus(&self.graph_focus).child("Graph"))
             .child(self.dialog.clone())
     }
 }

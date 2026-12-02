@@ -124,10 +124,14 @@ impl TextInput {
         std::str::from_utf8(&self.content).expect("text input content is always valid UTF-8")
     }
 
-    /// The value a caller should read. Secret callers should prefer
-    /// [`Self::take_secret`] so the internal buffer can be cleared immediately.
+    /// Copy a plain field's value. Masked fields return an empty string;
+    /// [`Self::take_secret`] is the only way to extract their cleartext.
     pub fn value(&self) -> String {
-        self.text().to_string()
+        if self.masked {
+            String::new()
+        } else {
+            self.text().to_string()
+        }
     }
 
     pub fn set_value(&mut self, value: impl AsRef<str>, cx: &mut Context<Self>) {
@@ -387,19 +391,14 @@ impl TextInput {
 
     fn display_offset(&self, content_offset: usize) -> usize {
         if self.masked {
-            let clamped = content_offset.min(self.content.len());
+            let text = self.text();
+            let mut clamped = content_offset.min(text.len());
             // A selection produced by an older/buggy IME conversion must never
             // make masked rendering slice through a multi-byte scalar.
-            let clamped = if self.text().is_char_boundary(clamped) {
-                clamped
-            } else {
-                self.text()[..clamped]
-                    .char_indices()
-                    .next_back()
-                    .map(|(index, _)| index)
-                    .unwrap_or(0)
-            };
-            self.text()[..clamped].chars().count() * BULLET_LEN
+            while !text.is_char_boundary(clamped) {
+                clamped -= 1;
+            }
+            text[..clamped].chars().count() * BULLET_LEN
         } else {
             content_offset
         }
@@ -886,5 +885,21 @@ impl Render for TextInput {
 impl Focusable for TextInput {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus_handle.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[gpui::test]
+    fn masked_display_offset_clamps_inside_multibyte_character(cx: &mut gpui::TestAppContext) {
+        let input = cx.new(|cx| TextInput::new_secret("a日🔑", "Secret", "test-masked-offset", cx));
+        cx.read(|cx| {
+            let input = input.read(cx);
+            assert_eq!(input.display_offset(2), 3);
+            assert_eq!(input.display_offset(7), 6);
+            assert_eq!(input.display_offset(usize::MAX), 9);
+        });
     }
 }

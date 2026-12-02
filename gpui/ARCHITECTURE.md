@@ -128,14 +128,19 @@ Keyboard and focus conventions are shared across every widget:
 - `Escape` cancels the active modal or closes an open select.
 - `Tab` and `Shift-Tab` cycle focus inside a modal and wrap at the ends.
 - A modal paints a full-window occluding backdrop, so clicks never reach the
-  graph or panels below it, and restores the previous focus on close.
+  graph or panels below it. `Modal::open_at_with_return_focus` and
+  `ConfirmDialog::open_at_with_return_focus` require a focus handle to restore
+  on dismissal. Graph consumers must pass the mounted graph's focus handle,
+  even if a different control opened the dialog. Use `hide` to dismiss and
+  restore focus; hiding an already closed dialog leaves focus unchanged.
 
 `TextInput` is the canonical single-line and multi-line text field. It keeps
 the same IME composition, selection and cursor model as the original actions
 text field. `SecretInput` wraps it in masked mode: the cleartext never renders,
-`Debug`/`Display` are redacted, and [`SecretInput::take`] zeroes the backing
-allocation immediately. The actions feature keeps its existing behavior through
-a thin compatibility shim at `features/actions/text_field.rs`.
+`Debug`/`Display` are redacted, and only `SecretInput::take` returns the secret,
+zeroing the backing allocation immediately. The actions feature keeps its
+existing behavior through a thin compatibility shim at
+`features/actions/text_field.rs`.
 
 Adding a new widget follows three rules:
 

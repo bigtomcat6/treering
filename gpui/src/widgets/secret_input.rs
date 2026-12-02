@@ -3,8 +3,8 @@
 //! The widget wraps [`TextInput`] in masked mode, so it keeps the same
 //! selection, cursor and IME behavior while painting bullets. [`SecretInput`]
 //! deliberately implements `Debug` and `Display` as redacted strings; callers
-//! read the value through [`SecretInput::take`] (which zeroes the backing
-//! allocation) or [`SecretInput::value`] (an explicit copy).
+//! can only read the value through [`SecretInput::take`], which zeroes the
+//! backing allocation.
 
 use std::fmt;
 
@@ -30,10 +30,6 @@ impl SecretInput {
 
     pub fn focus_handle(&self, cx: &App) -> FocusHandle {
         self.inner.read(cx).focus_handle()
-    }
-
-    pub fn value(&self, cx: &App) -> String {
-        self.inner.read(cx).value()
     }
 
     pub fn set_value(&mut self, value: impl AsRef<str>, cx: &mut Context<Self>) {

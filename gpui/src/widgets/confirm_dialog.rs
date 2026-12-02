@@ -2,8 +2,8 @@
 //!
 //! Reuses the modal focus contract: the backdrop blocks clicks, `Tab` and
 //! `Shift-Tab` wrap between the cancel and confirm buttons, `Escape` cancels,
-//! `Enter` confirms unless the cancel button owns focus, and the focus target
-//! active when the dialog opened is restored when it closes.
+//! `Enter` confirms unless the cancel button owns focus, and closing restores
+//! focus to the target supplied when opening.
 
 use std::rc::Rc;
 
@@ -25,7 +25,6 @@ pub struct ConfirmDialog {
     container_focus: FocusHandle,
     confirm_focus: FocusHandle,
     cancel_focus: FocusHandle,
-    open: bool,
     return_focus: Option<FocusHandle>,
 }
 
@@ -49,7 +48,6 @@ impl ConfirmDialog {
             container_focus: cx.focus_handle(),
             confirm_focus: cx.focus_handle(),
             cancel_focus: cx.focus_handle(),
-            open: false,
             return_focus: None,
         }
     }
@@ -69,7 +67,7 @@ impl ConfirmDialog {
     }
 
     pub fn is_open(&self) -> bool {
-        self.open
+        self.return_focus.is_some()
     }
 
     pub fn return_focus(&self) -> Option<FocusHandle> {
@@ -88,72 +86,60 @@ impl ConfirmDialog {
         self.container_focus.clone()
     }
 
-    pub fn open_at(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let return_focus = window.focused(cx);
-        self.open_with_return_focus(return_focus, window, cx);
-    }
-
-    /// Open while restoring focus to an explicit target, independent of the
-    /// control that opened the dialog (for example the graph, not the panel
-    /// button that started the action).
+    /// Open with the focus target to restore on dismissal. For graph dialogs,
+    /// pass the mounted graph's focus handle, not the opener's.
     pub fn open_at_with_return_focus(
         &mut self,
         return_focus: FocusHandle,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.open_with_return_focus(Some(return_focus), window, cx);
-    }
-
-    fn open_with_return_focus(
-        &mut self,
-        return_focus: Option<FocusHandle>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.open {
+        if self.is_open() {
             return;
         }
-        self.return_focus = return_focus;
-        self.open = true;
+        self.return_focus = Some(return_focus);
         cx.notify();
         window.focus(&self.confirm_focus);
     }
 
+    /// Close and return the focus target to restore. Prefer [`Self::hide`]
+    /// when a window is available.
     pub fn close(&mut self, cx: &mut Context<Self>) -> Option<FocusHandle> {
-        if !self.open {
-            return None;
-        }
-        self.open = false;
-        let return_focus = self.return_focus.take();
+        let return_focus = self.return_focus.take()?;
         cx.notify();
-        return_focus
+        Some(return_focus)
     }
 
     pub fn hide(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // A second hide is a no-op rather than a blur of whatever currently
-        // owns focus.
-        if !self.open {
-            return;
-        }
-        match self.close(cx) {
-            Some(handle) => window.focus(&handle),
-            None => window.blur(),
+        if let Some(handle) = self.close(cx) {
+            window.focus(&handle);
         }
     }
 
     fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(listener) = self.on_confirm.clone() {
-            listener(&ClickEvent::default(), window, cx);
-        }
-        self.hide(window, cx);
+        self.finish(self.on_confirm.clone(), window, cx);
     }
 
     fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(listener) = self.on_cancel.clone() {
-            listener(&ClickEvent::default(), window, cx);
+        self.finish(self.on_cancel.clone(), window, cx);
+    }
+
+    fn finish(
+        &mut self,
+        listener: Option<ConfirmListener>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.is_open() {
+            return;
         }
         self.hide(window, cx);
+        if let Some(listener) = listener {
+            // The callback may update this dialog after GPUI releases the entity.
+            window.defer(cx, move |window, cx| {
+                listener(&ClickEvent::default(), window, cx);
+            });
+        }
     }
 
     fn cycle(&mut self, backwards: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -195,7 +181,7 @@ impl ConfirmDialog {
 
 impl Render for ConfirmDialog {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if !self.open {
+        if !self.is_open() {
             return div().into_any_element();
         }
         let id = self.id.clone();

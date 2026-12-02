@@ -3,8 +3,8 @@
 //! A modal paints a full-window occluding backdrop, so clicks never reach the
 //! graph or panels below it. `Tab` and `Shift-Tab` cycle inside the modal's
 //! registered focus handles and wrap at the ends. `Escape` cancels and closes;
-//! `Enter` activates the default button. The focus target that was active when
-//! the modal opened is restored when it closes.
+//! `Enter` activates the default button. Closing restores focus to the target
+//! supplied when opening.
 
 use std::rc::Rc;
 
@@ -32,7 +32,6 @@ pub struct Modal {
     container_focus: FocusHandle,
     primary_focus: FocusHandle,
     secondary_focus: FocusHandle,
-    open: bool,
     return_focus: Option<FocusHandle>,
     width: Pixels,
 }
@@ -54,7 +53,6 @@ impl Modal {
             container_focus: cx.focus_handle(),
             primary_focus: cx.focus_handle(),
             secondary_focus: cx.focus_handle(),
-            open: false,
             return_focus: None,
             width: px(480.0),
         }
@@ -110,7 +108,7 @@ impl Modal {
     }
 
     pub fn is_open(&self) -> bool {
-        self.open
+        self.return_focus.is_some()
     }
 
     pub fn return_focus(&self) -> Option<FocusHandle> {
@@ -149,35 +147,18 @@ impl Modal {
             .unwrap_or_else(|| self.container_focus.clone())
     }
 
-    pub fn open_at(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let return_focus = window.focused(cx);
-        self.open_with_return_focus(return_focus, window, cx);
-    }
-
-    /// Open while restoring focus to an explicit target, independent of the
-    /// control that opened the modal. Features that open a modal from a panel
-    /// or button can pass the graph's focus handle so closing always returns
-    /// to the graph.
+    /// Open with the focus target to restore on dismissal. For graph dialogs,
+    /// pass the mounted graph's focus handle, not the opener's.
     pub fn open_at_with_return_focus(
         &mut self,
         return_focus: FocusHandle,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.open_with_return_focus(Some(return_focus), window, cx);
-    }
-
-    fn open_with_return_focus(
-        &mut self,
-        return_focus: Option<FocusHandle>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.open {
+        if self.is_open() {
             return;
         }
-        self.return_focus = return_focus;
-        self.open = true;
+        self.return_focus = Some(return_focus);
         cx.notify();
         let handle = self.initial_focus();
         window.focus(&handle);
@@ -186,33 +167,27 @@ impl Modal {
     /// Close and return the focus target to restore. Callers with a window
     /// should move focus to it, or use [`Self::hide`].
     pub fn close(&mut self, cx: &mut Context<Self>) -> Option<FocusHandle> {
-        if !self.open {
-            return None;
-        }
-        self.open = false;
-        let return_focus = self.return_focus.take();
+        let return_focus = self.return_focus.take()?;
         cx.notify();
-        return_focus
+        Some(return_focus)
     }
 
     pub fn hide(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // Hiding an already-closed modal must not blur or steal focus. This
-        // also makes a listener that closes the modal before the key handler
-        // runs harmless.
-        if !self.open {
-            return;
-        }
-        match self.close(cx) {
-            Some(handle) => window.focus(&handle),
-            None => window.blur(),
+        if let Some(handle) = self.close(cx) {
+            window.focus(&handle);
         }
     }
 
     fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(listener) = self.on_cancel.clone() {
-            listener(&ClickEvent::default(), window, cx);
+        if !self.is_open() {
+            return;
         }
         self.hide(window, cx);
+        if let Some(listener) = self.on_cancel.clone() {
+            window.defer(cx, move |window, cx| {
+                listener(&ClickEvent::default(), window, cx);
+            });
+        }
     }
 
     fn activate_primary(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -280,7 +255,7 @@ fn cycle_focus(handles: &[FocusHandle], backwards: bool, window: &mut Window, cx
 
 impl Render for Modal {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if !self.open {
+        if !self.is_open() {
             return div().into_any_element();
         }
         let id = self.id.clone();
