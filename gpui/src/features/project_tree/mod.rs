@@ -27,7 +27,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions, TryLockError};
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -162,28 +162,112 @@ fn decode_sidebar_key(key: &str) -> Option<String> {
     String::from_utf8(decoded).ok()
 }
 
-fn read_sidebar_sorts(root: &Path) -> BTreeMap<String, RepoSort> {
+/// Upper bound for the one feature-owned preferences file. The real document
+/// is a short header plus one line per project, so this is generous while
+/// still refusing an unbounded or hostile read.
+const SIDEBAR_MAX_BYTES: usize = 256 * 1024;
+
+fn sidebar_preferences_error(message: &str) -> AppError {
+    AppError::new(
+        "",
+        ErrorCode::StorageFailed,
+        &format!("Sidebar preferences {message}"),
+        true,
+    )
+}
+
+fn sidebar_format_error() -> AppError {
+    sidebar_preferences_error("are invalid; they were not changed.")
+}
+
+/// Bounded, no-follow read of the one sidebar preferences file. Only a truly
+/// missing file is treated as empty; an unreadable, oversized, symlinked or
+/// malformed file is an error so an unrelated save cannot overwrite it.
+fn read_sidebar_bytes(root: &Path) -> Result<Option<Vec<u8>>, AppError> {
     let path = root.join(SIDEBAR_FILE);
-    let Ok(text) = fs::read_to_string(&path) else {
-        return BTreeMap::new();
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            // A dangling symlink reports NotFound on open; only a genuinely
+            // absent entry defaults empty.
+            return match fs::symlink_metadata(&path) {
+                Err(entry) if entry.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                _ => Err(sidebar_preferences_error("could not be read.")),
+            };
+        }
+        Err(_) => return Err(sidebar_preferences_error("could not be read.")),
     };
+    if !file
+        .metadata()
+        .map_err(|_| sidebar_preferences_error("could not be read."))?
+        .is_file()
+    {
+        return Err(sidebar_preferences_error("could not be read."));
+    }
+    let mut bytes = Vec::new();
+    file.take(SIDEBAR_MAX_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| sidebar_preferences_error("could not be read."))?;
+    if bytes.len() > SIDEBAR_MAX_BYTES {
+        return Err(sidebar_preferences_error("exceed the size limit."));
+    }
+    Ok(Some(bytes))
+}
+
+fn parse_sidebar_sorts(bytes: &[u8]) -> Result<BTreeMap<String, RepoSort>, AppError> {
+    let text = std::str::from_utf8(bytes).map_err(|_| sidebar_format_error())?;
     let mut lines = text.lines();
     if lines.next() != Some(SIDEBAR_HEADER) {
-        return BTreeMap::new();
+        return Err(sidebar_format_error());
     }
     let mut sorts = BTreeMap::new();
     for line in lines {
         let mut parts = line.splitn(3, '\t');
         let (Some("sort"), Some(key), Some(mode)) = (parts.next(), parts.next(), parts.next())
         else {
-            continue;
+            return Err(sidebar_format_error());
         };
-        if let (Some(key), Some(sort)) = (decode_sidebar_key(key), RepoSort::from_file_value(mode))
-        {
-            sorts.insert(key, sort);
+        let key = decode_sidebar_key(key).ok_or_else(sidebar_format_error)?;
+        let sort = RepoSort::from_file_value(mode).ok_or_else(sidebar_format_error)?;
+        if sorts.insert(key, sort).is_some() {
+            return Err(sidebar_format_error());
         }
     }
-    sorts
+    Ok(sorts)
+}
+
+fn read_sidebar_sorts(root: &Path) -> Result<BTreeMap<String, RepoSort>, AppError> {
+    match read_sidebar_bytes(root)? {
+        None => Ok(BTreeMap::new()),
+        Some(bytes) => parse_sidebar_sorts(&bytes),
+    }
+}
+
+fn sidebar_document(sorts: &BTreeMap<String, RepoSort>) -> String {
+    let mut document = format!("{SIDEBAR_HEADER}\n");
+    for (key, sort) in sorts {
+        document.push_str(&format!(
+            "sort\t{}\t{}\n",
+            encode_sidebar_key(key),
+            sort.file_value()
+        ));
+    }
+    document
+}
+
+#[cfg(test)]
+thread_local! {
+    static SIDEBAR_BEFORE_COMMIT: std::cell::RefCell<Option<Box<dyn FnOnce(&Path)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn set_sidebar_before_commit_for_test(hook: impl FnOnce(&Path) + 'static) {
+    SIDEBAR_BEFORE_COMMIT.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
 }
 
 fn write_sidebar_sort(root: &Path, key: &str, sort: RepoSort) -> Result<(), AppError> {
@@ -199,40 +283,69 @@ fn write_sidebar_sort(root: &Path, key: &str, sort: RepoSort) -> Result<(), AppE
                 true,
             )
         })?;
-    let mut sorts = read_sidebar_sorts(root);
+    // The whole existing document is read up front. A missing file is the
+    // only case that starts empty; a malformed or unreadable one stops the
+    // save before any temp file could replace it.
+    let original = read_sidebar_bytes(root)?;
+    let mut sorts = match &original {
+        None => BTreeMap::new(),
+        Some(bytes) => parse_sidebar_sorts(bytes)?,
+    };
     sorts.insert(key.to_string(), sort);
-    let mut document = format!("{SIDEBAR_HEADER}\n");
-    for (key, sort) in sorts {
-        document.push_str(&format!(
-            "sort\t{}\t{}\n",
-            encode_sidebar_key(&key),
-            sort.file_value()
-        ));
-    }
+    let document = sidebar_document(&sorts);
     let path = root.join(SIDEBAR_FILE);
-    // Rename is atomic within one directory; a failed write never truncates the
-    // last good sidebar preferences.
-    let temporary = root.join(format!("{SIDEBAR_FILE}.tmp"));
-    let written = (|| -> std::io::Result<()> {
+    // Open the directory before renaming so a directory we cannot sync fails
+    // while the old file is still intact.
+    let directory = File::open(root)
+        .map_err(|_| sidebar_preferences_error("directory could not be opened."))?;
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    let temporary = root.join(format!(
+        ".{SIDEBAR_FILE}.tmp-{}-{}",
+        std::process::id(),
+        SEQUENCE.fetch_add(1, Ordering::Relaxed)
+    ));
+    let write = (|| -> std::io::Result<()> {
         let mut file = OpenOptions::new()
             .write(true)
-            .create(true)
-            .truncate(true)
+            .create_new(true)
             .mode(0o600)
             .open(&temporary)?;
         file.write_all(document.as_bytes())?;
-        file.sync_all()?;
-        fs::rename(&temporary, &path)
+        file.sync_all()
     })();
-    written.map_err(|error| {
+    if write.is_err() {
         let _ = fs::remove_file(&temporary);
-        AppError::new(
-            "",
-            ErrorCode::StorageFailed,
-            &format!("Sidebar preferences could not be saved: {error}"),
-            true,
-        )
-    })
+        return Err(sidebar_preferences_error("could not be saved."));
+    }
+    #[cfg(test)]
+    SIDEBAR_BEFORE_COMMIT.with(|slot| {
+        if let Some(hook) = slot.borrow_mut().take() {
+            hook(&path);
+        }
+    });
+    // Re-read the destination after the temp file is durable. Another editor
+    // between this save's read and its rename makes the document differ; the
+    // save is refused rather than clobbering the newer content.
+    let destination_changed = match (&original, read_sidebar_bytes(root)) {
+        (None, Ok(None)) => false,
+        (Some(expected), Ok(Some(current))) => current != *expected,
+        _ => true,
+    };
+    if destination_changed {
+        let _ = fs::remove_file(&temporary);
+        return Err(sidebar_preferences_error(
+            "changed while saving; the save was refused. Reopen the sidebar and try again.",
+        ));
+    }
+    // Rename is atomic within one directory; a failed write never truncates the
+    // last good sidebar preferences.
+    if fs::rename(&temporary, &path).is_err() {
+        let _ = fs::remove_file(&temporary);
+        return Err(sidebar_preferences_error("could not be saved."));
+    }
+    directory
+        .sync_all()
+        .map_err(|_| sidebar_preferences_error("could not be saved."))
 }
 
 /// TreeRing's canonical desktop application-data namespace. The find toolbar
@@ -859,7 +972,7 @@ impl ProjectTreeBackend for CoreBackend {
 
     fn sidebar_sorts(&self) -> Result<BTreeMap<String, RepoSort>, AppError> {
         self.ensure_initialized()?;
-        Ok(read_sidebar_sorts(&self.data_dir))
+        read_sidebar_sorts(&self.data_dir)
     }
 
     fn set_sidebar_sort(&self, project_path: &str, sort: RepoSort) -> Result<(), AppError> {

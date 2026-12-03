@@ -1155,7 +1155,9 @@ fn keyboard_navigation_moves_over_visible_rows_and_opens_repositories(cx: &mut T
         panel.selected_row_is_repository("project_b", "repo_b1")
     });
     cx.simulate_keystrokes("enter");
-    wait_for(cx, &panel, |panel| panel.state_settled());
+    wait_for(cx, &panel, |panel| {
+        panel.pending_open_repository_for_test().is_none()
+    });
     assert_eq!(
         state.read_with(cx, |state, _| state.requested_path().to_path_buf()),
         PathBuf::from("/fixture/beta/zzz"),
@@ -2143,5 +2145,190 @@ fn repository_reorder_is_refused_in_derived_sort_modes_without_a_mode_write(
         panel.read_with(cx, |panel, _| panel.repository_sort("project_b")),
         project_tree::RepoSort::FullPath,
         "the drag must not silently switch to Manual"
+    );
+}
+
+const SIDEBAR_PREFERENCES_MAX_BYTES: usize = 256 * 1024;
+
+fn sidebar_file(data: &std::path::Path) -> PathBuf {
+    data.join("sidebar-v1")
+}
+
+fn hex_key(path: &str) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    std::path::Path::new(path)
+        .as_os_str()
+        .as_bytes()
+        .iter()
+        .flat_map(|byte| {
+            let digits = b"0123456789abcdef";
+            [
+                digits[(byte >> 4) as usize] as char,
+                digits[(byte & 0x0f) as usize] as char,
+            ]
+        })
+        .collect()
+}
+
+fn document(entries: &[(&str, &str)]) -> String {
+    let mut text = String::from("treering-sidebar-v1\n");
+    for (key, mode) in entries {
+        text.push_str(&format!("sort\t{}\t{}\n", hex_key(key), mode));
+    }
+    text
+}
+
+#[gpui::test]
+fn sidebar_preferences_absent_file_reads_as_empty(_cx: &mut TestAppContext) {
+    let temp = TempDir::new("prefs-missing");
+    let data = temp.path.join("data");
+    let backend = project_tree::CoreBackend::new(data.clone());
+    assert!(
+        backend.sidebar_sorts().expect("missing file is empty").is_empty(),
+        "only a missing sidebar-v1 defaults to empty"
+    );
+}
+
+#[gpui::test]
+fn sidebar_preferences_malformed_file_stays_authoritative_and_save_is_refused(
+    _cx: &mut TestAppContext,
+) {
+    let temp = TempDir::new("prefs-malformed");
+    let data = temp.path.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let path = sidebar_file(&data);
+    let original = "not-a-sidebar-file\n";
+    std::fs::write(&path, original).unwrap();
+    let backend = project_tree::CoreBackend::new(data.clone());
+    assert!(
+        backend.sidebar_sorts().is_err(),
+        "a malformed file must surface an error, not a silent empty map"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        original,
+        "a failed read must not rewrite or truncate the user's file"
+    );
+
+    let result = backend.set_sidebar_sort("/fixture/beta", project_tree::RepoSort::Name);
+    assert!(
+        result.is_err(),
+        "an unrelated mode save must not overwrite a malformed file"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        original,
+        "the malformed preference file is preserved byte for byte"
+    );
+}
+
+#[gpui::test]
+fn sidebar_preferences_read_is_bounded_and_rejects_oversized_documents(
+    _cx: &mut TestAppContext,
+) {
+    let temp = TempDir::new("prefs-oversized");
+    let data = temp.path.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let path = sidebar_file(&data);
+    let mut oversized = document(&[("/fixture/beta", "manual")]);
+    while oversized.len() <= SIDEBAR_PREFERENCES_MAX_BYTES {
+        oversized.push('#');
+    }
+    std::fs::write(&path, &oversized).unwrap();
+    let backend = project_tree::CoreBackend::new(data.clone());
+    assert!(
+        backend.sidebar_sorts().is_err(),
+        "an oversized preference file is rejected instead of being read whole"
+    );
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().len(),
+        oversized.len() as u64,
+        "the oversized file is left untouched"
+    );
+}
+
+#[gpui::test]
+fn sidebar_preferences_write_preserves_existing_entries(_cx: &mut TestAppContext) {
+    let temp = TempDir::new("prefs-preserve");
+    let data = temp.path.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let path = sidebar_file(&data);
+    std::fs::write(
+        &path,
+        document(&[("/fixture/alpha", "fullPath"), ("/fixture/beta", "name")]),
+    )
+    .unwrap();
+    let backend = project_tree::CoreBackend::new(data.clone());
+    backend
+        .set_sidebar_sort("/fixture/beta/child", project_tree::RepoSort::Manual)
+        .expect("valid save");
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains(&format!("sort\t{}\tfullPath", hex_key("/fixture/alpha"))));
+    assert!(text.contains(&format!("sort\t{}\tname", hex_key("/fixture/beta"))));
+    assert!(text.contains(&format!("sort\t{}\tmanual", hex_key("/fixture/beta/child"))));
+    assert!(text.starts_with("treering-sidebar-v1\n"));
+}
+
+#[gpui::test]
+fn sidebar_preferences_read_ignores_symlinks_and_rejects_unreadable_entries(
+    _cx: &mut TestAppContext,
+) {
+    use std::os::unix::fs::symlink;
+    let temp = TempDir::new("prefs-symlink");
+    let data = temp.path.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let outside = temp.path.join("outside");
+    std::fs::write(&outside, document(&[("/fixture/alpha", "name")])).unwrap();
+    let path = sidebar_file(&data);
+    symlink(&outside, &path).unwrap();
+    let backend = project_tree::CoreBackend::new(data.clone());
+    assert!(
+        backend.sidebar_sorts().is_err(),
+        "a symlink must not be followed as the preference file"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&outside).unwrap(),
+        document(&[("/fixture/alpha", "name")]),
+        "the symlink target is never read or rewritten"
+    );
+}
+
+#[gpui::test]
+fn sidebar_preferences_write_refuses_a_concurrent_external_change(
+    _cx: &mut TestAppContext,
+) {
+    let temp = TempDir::new("prefs-race");
+    let data = temp.path.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let path = sidebar_file(&data);
+    std::fs::write(
+        &path,
+        document(&[("/fixture/alpha", "name"), ("/fixture/beta", "manual")]),
+    )
+    .unwrap();
+    let backend = project_tree::CoreBackend::new(data.clone());
+    let concurrent = document(&[("/fixture/alpha", "fullPath"), ("/fixture/beta", "manual")]);
+    // Model another editor replacing the file between this save's read and
+    // its rename. The destination no longer matches what was read.
+    let rewrite = concurrent.clone();
+    let rewrite_path = path.clone();
+    project_tree::set_sidebar_before_commit_for_test(move |_| {
+        std::fs::write(&rewrite_path, &rewrite).unwrap();
+    });
+    let result = backend.set_sidebar_sort("/fixture/delta", project_tree::RepoSort::Name);
+    assert!(
+        result.is_err(),
+        "a save must not clobber a file changed after its read"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        concurrent,
+        "the concurrent file is preserved"
+    );
+    assert!(
+        !std::fs::read_dir(&data)
+            .unwrap()
+            .any(|entry| entry.unwrap().file_name().to_string_lossy().contains(".tmp-")),
+        "a refused save removes its temp file"
     );
 }
