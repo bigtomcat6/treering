@@ -281,6 +281,9 @@ struct ColumnDrag {
     column: Column,
     start_x: f32,
     start_width: f32,
+    /// The repository epoch the drag started in. A drag that outlives a
+    /// switch must not enqueue column widths for the new repository.
+    repo_epoch: u64,
 }
 
 pub struct GraphView {
@@ -1597,6 +1600,7 @@ impl GraphView {
             column,
             start_x: f32::from(event.position.x),
             start_width: self.columns.of(column),
+            repo_epoch: self.repo_epoch,
         });
         cx.notify();
     }
@@ -1626,8 +1630,10 @@ impl GraphView {
     }
 
     fn on_mouse_up(&mut self, _event: &MouseUpEvent, _window: &mut Window, cx: &mut Context<Self>) {
-        if self.drag.take().is_some() {
-            self.commit_columns(cx);
+        if let Some(drag) = self.drag.take() {
+            if drag.repo_epoch == self.repo_epoch {
+                self.commit_columns(cx);
+            }
             cx.notify();
         }
     }

@@ -1611,16 +1611,19 @@ fn chip(label: String, active: bool, enabled: bool, selector: String) -> gpui::S
 }
 
 fn saved_branch_filter(filter: &BranchFilter) -> treering_core::types::SavedBranchFilter {
+    let refs: Vec<Vec<u8>> = filter.exact_raw.iter().cloned().collect();
+    let globs: Vec<String> = filter.globs.iter().map(|glob| glob.wire().to_owned()).collect();
+    // Ambiguous display names are never persisted as ref identities. If a
+    // Branches request carried only names, the honest stored fallback is All.
     let mode = match filter.mode {
         filter::FilterMode::All => treering_core::types::SavedFilterMode::All,
         filter::FilterMode::Head => treering_core::types::SavedFilterMode::Head,
+        filter::FilterMode::Branches if refs.is_empty() && globs.is_empty() => {
+            treering_core::types::SavedFilterMode::All
+        }
         filter::FilterMode::Branches => treering_core::types::SavedFilterMode::Branches,
     };
-    treering_core::types::SavedBranchFilter {
-        mode,
-        refs: filter.exact_raw.iter().cloned().collect(),
-        globs: filter.globs.iter().map(|glob| glob.wire().to_owned()).collect(),
-    }
+    treering_core::types::SavedBranchFilter { mode, refs, globs }
 }
 
 fn graph_order_label(order: GraphOrder) -> &'static str {

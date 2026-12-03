@@ -335,7 +335,10 @@ fn validate_view(view: &SavedRepoView) -> Result<(), AppError> {
         return Err(error(ErrorCode::InvalidRequest, "保存的分支筛选引用过多"));
     }
     if view.branch_filter.refs.iter().any(|raw| {
-        raw.is_empty() || raw.len() > 512 || raw.iter().any(|byte| *byte == 0 || *byte < 0x20)
+        raw.is_empty()
+            || raw.len() > 512
+            || !raw.starts_with(b"refs/")
+            || raw.iter().any(|byte| *byte == 0 || *byte < 0x20)
     }) {
         return Err(error(ErrorCode::InvalidRequest, "保存的分支筛选引用不合法"));
     }
