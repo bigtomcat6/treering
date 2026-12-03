@@ -329,6 +329,76 @@ fn mounted_mixed_compare_swaps_through_the_published_query() {
     );
 }
 
+#[test]
+fn mounted_details_keep_the_published_page_during_retained_refresh() {
+    with_mounted_fixture(
+        "mounted_details_keep_the_published_page_during_retained_refresh",
+        exercise_retained_refresh,
+    );
+}
+
+fn exercise_retained_refresh(cx: &mut TestAppContext, home: &Path, jobs: Jobs) {
+    let repo = TestRepo::new(home.join("repo"));
+    repo.write("a.txt", b"one\n");
+    repo.commit("base", 1_700_000_000);
+    repo.write("b.txt", b"two\n");
+    repo.commit("second", 1_700_000_060);
+    let head = repo.git(&["rev-parse", "HEAD"], None);
+    let session = CoreSession::open_in(home.join("data")).unwrap();
+    let repo_id = open_registered(&session, &repo.root).unwrap();
+    let (window, cx) = cx.add_window_view(|window, cx| {
+        WindowView::new_launch_with_session(None, session.clone(), jobs.clone(), window, cx)
+    });
+    let state = window.read_with(cx, |view, _| view.state());
+    state.update(cx, |state, cx| {
+        state.open_session_repo(repo.root.clone(), repo_id, None, cx)
+    });
+    wait_for(cx, "initial page", |cx| state.read_with(cx, |s, _| s.core_graph().is_some()));
+    let before = view_token(&state, cx);
+    let file = file_selector(&before, "A", "b.txt");
+    wait_selector(cx, file);
+    let (old_graph, old_query) = state.read_with(cx, |s, _| (s.graph().unwrap(), s.core_graph().unwrap()));
+    let (tx, rx) = mpsc::channel();
+    let _subscription = state.update(cx, |_, cx| {
+        cx.subscribe_self(move |_, event: &AppEvent, _| {
+            if matches!(event, AppEvent::ActionRequested(_)) { let _ = tx.send(()); }
+        })
+    });
+    right_click(cx, file);
+    let menu = cx.debug_bounds("detail-file-menu-item").unwrap().center();
+    // Queue a real diff result without servicing its foreground receiver.
+    // Start refresh and paint synchronously before either reply can deliver.
+    click(cx, file);
+    expect(cx, "detail-diff-loading");
+    wait_for_workers_without_pumping(&jobs);
+    state.update(cx, |s, cx| s.refresh_now(cx));
+    let pending = view_token(&state, cx);
+    assert_ne!(pending, before);
+    state.read_with(cx, |s, _| {
+        assert!(s.graph_stale());
+        assert!(Arc::ptr_eq(&s.graph().unwrap(), &old_graph));
+        assert!(Arc::ptr_eq(&s.core_graph().unwrap(), &old_query));
+    });
+    cx.update(|window, cx| window.draw(cx).clear());
+    expect(cx, file);
+    absent(cx, file_selector(&pending, "A", "b.txt"));
+    absent(cx, selector(format!("detail-loading-{pending}")));
+    cx.simulate_click(menu, Modifiers::none());
+    assert!(rx.try_recv().is_err(), "retired file menu requested a reset");
+    absent(cx, diff_result_selector(&before, "b.txt", "text"));
+
+    wait_for(cx, "replacement page", |cx| state.read_with(cx, |s, _| {
+        !s.graph_stale() && s.core_graph().is_some_and(|g| g.query_id != old_query.query_id)
+    }));
+    let after = view_token(&state, cx);
+    assert_ne!(after, pending);
+    wait_selector(cx, selector(format!("detail-commit-{after}-{head}")));
+    absent(cx, diff_result_selector(&after, "b.txt", "text"));
+    click(cx, file_selector(&after, "A", "b.txt"));
+    wait_selector(cx, diff_result_selector(&after, "b.txt", "text"));
+    session.shutdown();
+}
+
 fn with_mounted_fixture(test: &'static str, exercise: fn(&mut TestAppContext, &Path, Jobs)) {
     if let Some(home) = std::env::var_os(CHILD) {
         let home = PathBuf::from(home);

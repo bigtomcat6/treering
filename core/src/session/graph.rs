@@ -24,7 +24,7 @@ pub struct GraphLease {pub epoch:u64,pub generation:u64,pub requested_count:usiz
 pub(crate) enum BoundChange {
     Tree {#[allow(dead_code)] comparison:Comparison,change:NativeChange},
     Range {from:String,to:String,change:NativeChange},
-    Worktree {#[allow(dead_code)] base:String,change:NativeChange},
+    Worktree {base:String,change:NativeChange,recreated:bool},
     Untracked {path:Vec<u8>,mode:String},
 }
 #[derive(Clone,Debug)]

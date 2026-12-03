@@ -1,11 +1,13 @@
-use std::collections::HashSet;
-use std::ffi::OsString;
-use std::os::unix::ffi::OsStringExt;
+use std::collections::{HashMap,HashSet};
+use std::ffi::{CStr,CString,OsString};
+use std::os::unix::ffi::{OsStrExt,OsStringExt};
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path,PathBuf};
+use std::time::Duration;
 
-use crate::types::{AppError,ChangeStatus,ErrorCode,ObjectFormat,Warning};
-use super::{Runner,GitExec,Repo,Budget,WorktreeGuard};
+use crate::types::{AppError,ChangeStatus,DiffStatus,ErrorCode,ObjectFormat,ObjectKind,Warning};
+use super::{Runner,GitExec,Repo,Budget,NativeChange,RawSide,WorktreeBytes,WorktreeGuard};
+use super::process::{error,ProcessOutput,ProcessPolicy,GIT_ARGS};
 
 const CHANGES_LIMIT:usize=10_000;
 const LIST_CAP:usize=16*1024*1024;
@@ -14,7 +16,7 @@ const UNTRACKED_CAP:usize=16*1024*1024;
 const PATCH_CAP:usize=2*1024*1024;
 
 #[derive(Debug)]
-pub(crate) struct UncommittedData {pub(crate) tracked:Vec<super::details::NativeChange>,pub(crate) untracked:Vec<(Vec<u8>,String)>,pub(crate) warnings:Vec<Warning>}
+pub(crate) struct UncommittedData {pub(crate) tracked:Vec<NativeChange>,pub(crate) recreated:Vec<NativeChange>,pub(crate) untracked:Vec<(Vec<u8>,String)>,pub(crate) warnings:Vec<Warning>}
 
 fn malformed(message:&str)->AppError {super::process::error(ErrorCode::ParseError,message)}
 fn nul<'a>(rest:&mut &'a [u8])->Result<&'a [u8],AppError> {
@@ -113,29 +115,49 @@ pub(crate) fn read_uncommitted(r:&Runner,g:&GitExec,repo:&Repo,guard:&WorktreeGu
     super::details::accept_diff_output(&stats,&mut warnings)?;
     super::details::pair_numstat(&stats.stdout,&mut tracked)?;
     let mut untracked_files=Vec::new();
+    let mut recreated=Vec::new();
     if untracked {
         let args=guard.guarded(&[OsString::from("ls-files"),OsString::from("--others"),OsString::from("--exclude-standard"),OsString::from("-z")]);
         let output=super::history::run(r,g,repo,&args,&[],UNTRACKED_CAP,30,b)?;
         if output.status!=0||!output.stderr.is_empty() {return Err(super::history::failed(&output));}
         let body=if output.stdout.is_empty(){&[][..]}else{output.stdout.strip_suffix(&[0]).ok_or_else(||malformed("Missing untracked path NUL"))?};
         let mut total=0usize;
+        let indexed_paths:HashMap<_,_>=tracked.iter().enumerate().flat_map(|(i,change)| {
+            [&change.from,&change.to].into_iter().flatten().map(move |side|(side.path.as_slice(),i))
+        }).collect();
+        let mut replaced=HashSet::new();
         if !body.is_empty() {
             for path in body.split(|b|*b==0) {
                 if path.is_empty() {return Err(malformed("Empty untracked path"));}
                 super::validate_tree_path(path)?;
                 total=total.checked_add(1).ok_or_else(||super::process::error(ErrorCode::OutputLimit,"Untracked path count overflow"))?;
-                if untracked_files.len()<CHANGES_LIMIT {
+                if let Some(&i)=indexed_paths.get(path) {
+                    let change=&tracked[i];
+                    if !replaced.insert(i)||change.status!=if reverse {ChangeStatus::A}else{ChangeStatus::D} {
+                        return Err(error(ErrorCode::DiffMismatch,"Cannot reconcile an untracked path that overlaps a rename or another indexed change"));
+                    }
+                    let commit=commit_side(change,reverse).expect("indexed commit side");
+                    let mode=untracked_mode(&repo.root,path)?.ok_or_else(recreated_mismatch)?;
+                    if let Some(change)=recreated_change(r,g,repo,guard,commit,&mode,reverse,b)? {
+                        recreated.push(change);
+                    }
+                } else if untracked_files.len()<CHANGES_LIMIT {
                     if let Some(mode)=untracked_mode(&repo.root,path)? {untracked_files.push((path.to_vec(),mode));}
                 }
             }
         }
+        let mut i=0;
+        tracked.retain(|_| {let keep=!replaced.contains(&i);i+=1;keep});
         if total>CHANGES_LIMIT {warnings.push(Warning{code:"filesTruncated".into(),message:"未跟踪文件过多，已截断到 10000 项".into()});}
     }
-    Ok(UncommittedData{tracked,untracked:untracked_files,warnings})
+    Ok(UncommittedData{tracked,recreated,untracked:untracked_files,warnings})
 }
 pub(crate) fn untracked_mode(root:&Path,path:&[u8])->Result<Option<String>,AppError> {
     let full=root.join(OsString::from_vec(path.to_vec()));
-    let metadata=match std::fs::symlink_metadata(&full) {
+    inspect_file_mode(&full)
+}
+fn inspect_file_mode(full:&Path)->Result<Option<String>,AppError> {
+    let metadata=match std::fs::symlink_metadata(full) {
         Ok(metadata)=>metadata,
         Err(e) if e.kind()==std::io::ErrorKind::NotFound=>return Ok(None),
         Err(e)=>return Err(super::process::error(ErrorCode::GitFailed,&format!("Cannot inspect untracked path: {e}"))),
@@ -144,6 +166,118 @@ pub(crate) fn untracked_mode(root:&Path,path:&[u8])->Result<Option<String>,AppEr
     if kind.is_symlink() {Ok(Some("120000".into()))}
     else if kind.is_file() {Ok(Some(if metadata.permissions().mode()&0o111!=0 {"100755".into()}else{"100644".into()}))}
     else {Ok(None)}
+}
+
+pub(crate) fn verify_untracked(r:&Runner,g:&GitExec,repo:&Repo,guard:&WorktreeGuard,path:&[u8],mode:&str,b:&Budget)->Result<(),AppError> {
+    let full=super::validate_worktree_path(&repo.root,path)?;
+    let args=guard.guarded(&["ls-files".into(),"--others".into(),"--exclude-standard".into(),"-z".into(),"--".into(),OsString::from_vec(path.to_vec())]);
+    let output=super::strict_run(r,g,repo,&args,&[],1024*1024,10,b)?;
+    if output.status!=0||!output.stderr.is_empty() {return Err(super::strict_failed(&output));}
+    if output.stdout.strip_suffix(&[0])!=Some(path)||inspect_file_mode(&full)?.as_deref()!=Some(mode) {
+        return Err(recreated_mismatch());
+    }
+    Ok(())
+}
+
+fn recreated_mismatch()->AppError {error(ErrorCode::DiffMismatch,"Selected change does not match the constrained comparison")}
+fn recreated_limit()->AppError {error(ErrorCode::OutputLimit,"Cannot verify an untracked replacement: one side exceeds the 2 MiB read limit")}
+fn commit_side(change:&NativeChange,reverse:bool)->Option<&RawSide> {if reverse {change.to.as_ref()}else{change.from.as_ref()}}
+
+fn recreated_bytes(r:&Runner,g:&GitExec,repo:&Repo,guard:&WorktreeGuard,path:&[u8],mode:&str,b:&Budget)->Result<(Vec<u8>,String),AppError> {
+    verify_untracked(r,g,repo,guard,path,mode,b)?;
+    let WorktreeBytes::Bytes(bytes)=super::read_worktree_bytes(&repo.root,path,PATCH_CAP)? else {return Err(recreated_limit());};
+    let args=["hash-object".into(),"--no-filters".into(),"--stdin".into()];
+    let out=super::strict_run(r,g,repo,&args,&bytes,128,10,b)?;
+    if out.status!=0||!out.stderr.is_empty() {return Err(super::strict_failed(&out));}
+    let oid=full_oid(out.stdout.strip_suffix(b"\n").ok_or_else(||malformed("Missing blob hash terminator"))?,repo.format)?;
+    Ok((bytes,oid))
+}
+
+pub(crate) fn read_recreated_bytes(r:&Runner,g:&GitExec,repo:&Repo,guard:&WorktreeGuard,side:&RawSide,b:&Budget)->Result<Vec<u8>,AppError> {
+    let (bytes,oid)=recreated_bytes(r,g,repo,guard,&side.path,&side.mode,b)?;
+    if oid!=side.oid {return Err(recreated_mismatch());}
+    Ok(bytes)
+}
+
+fn recreated_change(r:&Runner,g:&GitExec,repo:&Repo,guard:&WorktreeGuard,commit:&RawSide,mode:&str,reverse:bool,b:&Budget)->Result<Option<NativeChange>,AppError> {
+    if !matches!((commit.mode.as_str(),mode),("100644"|"100755","100644"|"100755")|("120000","120000")) {
+        return Err(error(ErrorCode::DiffMismatch,"Cannot compare an untracked replacement across these entry types"));
+    }
+    let (bytes,oid)=recreated_bytes(r,g,repo,guard,&commit.path,mode,b)?;
+    if oid==commit.oid&&mode==commit.mode {return Ok(None);}
+    let worktree=RawSide{path:commit.path.clone(),mode:mode.into(),oid,kind:ObjectKind::Blob};
+    let (scratch,paths)=recreated_pair(r,g,repo,commit,&worktree,&bytes,reverse,b)?;
+    let out=snapshot_diff(r,g,repo,&scratch,&paths,true,b)?;
+    let suffix=[b"\t\0".as_slice(),paths[0].as_bytes(),b"\0",paths[1].as_bytes(),b"\0"].concat();
+    let counts=out.stdout.strip_suffix(suffix.as_slice()).ok_or_else(||malformed("Unexpected untracked replacement numstat paths"))?;
+    let i=counts.iter().position(|byte|*byte==b'\t').ok_or_else(||malformed("Missing replacement numstat counts"))?;
+    let (a,d)=(&counts[..i],&counts[i+1..]);
+    let (additions,deletions)=if (a,d)==(b"-",b"-") {(None,None)}else{(Some(super::details::count(a)?),Some(super::details::count(d)?))};
+    let (from,to)=if reverse {(worktree,commit.clone())}else{(commit.clone(),worktree)};
+    Ok(Some(NativeChange{status:ChangeStatus::M,from:Some(from),to:Some(to),similarity:None,additions,deletions}))
+}
+
+// Sandboxed plain files let Git compare the verified bytes without adding
+// either side to the repository's index or object store. Git emits a/ and b/
+// directly from these exact raw paths, not from a rewritten patch.
+struct DiffScratch(PathBuf);
+impl Drop for DiffScratch {fn drop(&mut self) {let _=std::fs::remove_dir_all(&self.0);}}
+fn scratch_error(e:std::io::Error)->AppError {error(ErrorCode::GitFailed,&format!("Cannot prepare private untracked comparison files: {e}"))}
+
+fn recreated_pair(r:&Runner,g:&GitExec,repo:&Repo,commit:&RawSide,worktree:&RawSide,bytes:&[u8],reverse:bool,b:&Budget)->Result<(DiffScratch,[OsString;2]),AppError> {
+    let old=super::compare::read_blob_bytes(r,g,repo,&commit.oid,b)?.ok_or_else(recreated_limit)?;
+    let temp=std::env::temp_dir().canonicalize().map_err(scratch_error)?;
+    if [&repo.root,&repo.git_dir,&repo.common_dir].iter().any(|root|temp.starts_with(root)) {
+        return Err(error(ErrorCode::InvalidFile,"The temporary directory for this comparison must be outside the repository"));
+    }
+    let mut name=CString::new(temp.join("treering-diff-XXXXXX").as_os_str().as_bytes()).map_err(|_|malformed("Invalid temporary directory path"))?.into_bytes_with_nul();
+    // mkdtemp creates an exclusive 0700 directory and changes only the Xs.
+    let dir=unsafe {libc::mkdtemp(name.as_mut_ptr().cast())};
+    if dir.is_null() {return Err(scratch_error(std::io::Error::last_os_error()));}
+    let scratch=DiffScratch(PathBuf::from(OsString::from_vec(unsafe {CStr::from_ptr(dir)}.to_bytes().to_vec())));
+    let sides=if reverse {[(worktree,bytes),(commit,old.as_slice())]}else{[(commit,old.as_slice()),(worktree,bytes)]};
+    let paths=[b"a/",b"b/"].map(|prefix|OsString::from_vec([prefix.as_slice(),commit.path.as_slice()].concat()));
+    for ((side,bytes),path) in sides.into_iter().zip(&paths) {
+        let file=scratch.0.join(path);
+        std::fs::create_dir_all(file.parent().unwrap()).map_err(scratch_error)?;
+        if side.mode=="120000" {
+            std::os::unix::fs::symlink(OsString::from_vec(bytes.to_vec()),&file).map_err(scratch_error)?;
+        } else {
+            std::fs::write(&file,bytes).map_err(scratch_error)?;
+            std::fs::set_permissions(&file,std::fs::Permissions::from_mode(if side.mode=="100755" {0o700}else{0o600})).map_err(scratch_error)?;
+        }
+    }
+    Ok((scratch,paths))
+}
+
+fn snapshot_diff(r:&Runner,g:&GitExec,repo:&Repo,scratch:&DiffScratch,paths:&[OsString;2],stats:bool,b:&Budget)->Result<ProcessOutput,AppError> {
+    let mut args:Vec<OsString>=GIT_ARGS.iter().map(OsString::from).collect();
+    // The verified Git dir supplies the object format (including SHA-256);
+    // --no-index reads only the two sandboxed paths, with helpers disabled.
+    args.extend(["--git-dir".into(),repo.git_dir.as_os_str().to_owned(),"--work-tree".into(),scratch.0.as_os_str().to_owned()]);
+    args.extend(["-c","diff.mnemonicPrefix=false","diff","--no-index","--no-prefix","--no-relative","--no-color","--no-ext-diff","--no-textconv","--no-renames","--diff-algorithm=myers"].map(OsString::from));
+    args.extend(if stats {["--numstat","-z"]}else{["-p","--unified=3"]}.map(OsString::from));
+    args.push("--".into());args.extend_from_slice(paths);
+    let out=r.run(&g.path,&scratch.0,&args,&[],ProcessPolicy{timeout:Duration::from_secs(15),stdout_cap:PATCH_CAP,stderr_cap:64*1024},b)?;
+    if out.status!=1||!out.stderr.is_empty()||out.stdout.is_empty() {return Err(super::strict_failed(&out));}
+    Ok(out)
+}
+
+pub(crate) fn read_recreated_diff(r:&Runner,g:&GitExec,repo:&Repo,guard:&WorktreeGuard,change:&NativeChange,reverse:bool,decoder:&crate::encoding::TextDecoder,b:&Budget)->Result<(DiffStatus,Option<String>,Vec<Warning>),AppError> {
+    let commit=commit_side(change,reverse).ok_or_else(recreated_mismatch)?;
+    let worktree=commit_side(change,!reverse).ok_or_else(recreated_mismatch)?;
+    let bytes=read_recreated_bytes(r,g,repo,guard,worktree,b)?;
+    let warnings=guard.warnings().to_vec();
+    if change.additions.is_none() {return Ok((DiffStatus::Binary,None,warnings));}
+    let (scratch,paths)=recreated_pair(r,g,repo,commit,worktree,&bytes,reverse,b)?;
+    match snapshot_diff(r,g,repo,&scratch,&paths,false,b) {
+        Err(e) if super::diff::patch_stdout_limit(&e)=>Ok((DiffStatus::TooLarge,None,warnings)),
+        Err(e)=>Err(e),
+        Ok(out)=>match decoder.decode(out.stdout) {
+            Some(patch)=>Ok((DiffStatus::Text,Some(patch),warnings)),
+            None=>Ok((DiffStatus::UnsupportedEncoding,None,warnings)),
+        },
+    }
 }
 pub(crate) fn read_worktree_diff(r:&Runner,g:&GitExec,repo:&Repo,guard:&WorktreeGuard,base:&str,change:&super::details::NativeChange,reverse:bool,decoder:&crate::encoding::TextDecoder,b:&Budget)->Result<(crate::types::DiffStatus,Option<String>,Vec<Warning>),AppError> {
     crate::types::validate_oid(base,repo.format).map_err(|_|super::process::error(ErrorCode::InvalidOid,"Invalid uncommitted base commit ID"))?;

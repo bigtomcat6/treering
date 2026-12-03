@@ -82,7 +82,6 @@ pub(super) struct DetailsPanel {
     diff: DiffState,
     file_view: FileView,
     compact_folders: bool,
-    preferences_epoch: u64,
     closed_folders: BTreeSet<String>,
     selected_file: Option<usize>,
     compare_pair: Option<(RowTarget, RowTarget)>,
@@ -124,7 +123,6 @@ impl DetailsPanel {
         );
         let jobs = state.read_with(cx, |state, _| state.jobs());
         let preferences = state.read_with(cx, |state, _| state.preferences());
-        let preferences_epoch = state.read_with(cx, |state, _| state.preferences_epoch());
         let file_view = match preferences.details.file_view {
             treering_core::types::FileView::Tree => FileView::Tree,
             treering_core::types::FileView::List => FileView::List,
@@ -142,7 +140,6 @@ impl DetailsPanel {
             diff: DiffState::Idle,
             file_view,
             compact_folders: preferences.details.compact_folders,
-            preferences_epoch,
             closed_folders: BTreeSet::new(),
             selected_file: None,
             compare_pair: None,
@@ -159,10 +156,7 @@ impl DetailsPanel {
 
     fn live_key(&self, cx: &mut Context<Self>) -> Option<SelectionKey> {
         let compare_swapped = self.compare_swapped;
-        selection_key(
-            self.state
-                .read_with(cx, |state, _| detail_key(state, compare_swapped)),
-        )
+        self.state.read_with(cx, |state, _| detail_key(state, compare_swapped))
     }
 
     fn refresh_selection(&mut self, state: &Entity<AppState>, cx: &mut Context<Self>) {
@@ -174,6 +168,28 @@ impl DetailsPanel {
         }
         let compare_swapped = self.compare_swapped;
         let key = state.read_with(cx, |state, _| detail_key(state, compare_swapped));
+        if let (Some(waiting), Some(shown)) = (&key, &self.selection)
+            && waiting.query_id.is_none()
+            && shown.query_id.is_some()
+            && waiting.repo_epoch == shown.repo_epoch
+            && waiting.selection_epoch == shown.selection_epoch
+            && waiting.target == shown.target
+            && state.read_with(cx, |state, _| state.graph().is_some())
+            && matches!(self.details, DetailState::Ready(_))
+        {
+            // Keep the useful read-only view with its original key. No click
+            // or reply carrying that key can pass the live-page gate.
+            self.diff_slot.invalidate();
+            let had_menu = self.file_menu.take().is_some();
+            if matches!(self.diff, DiffState::Loading) {
+                self.diff = DiffState::Idle;
+                self.selected_file = None;
+                cx.notify();
+            } else if had_menu {
+                cx.notify();
+            }
+            return;
+        }
         if key == self.selection {
             return;
         }
@@ -186,15 +202,15 @@ impl DetailsPanel {
         self.file_menu = None;
         self.closed_folders.clear();
         if let Some(key) = key {
-            let (path, session, repo) = state.read_with(cx, |state, _| {
+            let (path, session, session_backed) = state.read_with(cx, |state, _| {
                 (
                     state.requested_path().to_path_buf(),
                     state.session(),
-                    state.repo_session().cloned(),
+                    state.repo_session().is_some(),
                 )
             });
             self.details = DetailState::Loading;
-            self.start_details(key, path, session, repo, cx);
+            self.start_details(key, path, session, session_backed, cx);
         }
         cx.notify();
     }
@@ -204,15 +220,15 @@ impl DetailsPanel {
         key: SelectionKey,
         path: PathBuf,
         session: Option<Arc<CoreSession>>,
-        repo: Option<crate::session::RepoSession>,
+        session_backed: bool,
         cx: &mut Context<Self>,
     ) {
         let jobs = self.jobs.clone();
         let loader = self.detail_loader.clone();
         let target = key.target.clone();
-        let session_backed = session.is_some() && repo.is_some();
-        if let (Some(session), Some(repo), Some(query_id)) = (session, repo, key.query_id.clone()) {
-            let repo_id = repo.repo_id;
+        if let (Some(session), Some(repo_id), Some(query_id)) =
+            (session, key.repo_id.clone(), key.query_id.clone())
+        {
             self.details_slot.start(
                 &jobs,
                 cx,
@@ -274,7 +290,7 @@ impl DetailsPanel {
             return;
         }
         let key = action_key;
-        let (comparison, label, path, session, repo) = {
+        let (comparison, label, path, session) = {
             let DetailState::Ready(view) = &self.details else {
                 return;
             };
@@ -286,36 +302,30 @@ impl DetailsPanel {
             if change.identity != identity {
                 return;
             }
-            let (path, session, repo) = self.state.read_with(cx, |state, _| {
-                (
-                    state.requested_path().to_path_buf(),
-                    state.session(),
-                    state.repo_session().cloned(),
-                )
+            let (path, session) = self.state.read_with(cx, |state, _| {
+                (state.requested_path().to_path_buf(), state.session())
             });
             (
                 view.comparison.clone(),
                 view.comparison_label(),
                 path,
                 session,
-                repo,
             )
         };
         self.selected_file = Some(index);
         self.diff = DiffState::Loading;
         let jobs = self.jobs.clone();
         let loader = self.diff_loader.clone();
-        match (identity, session, repo, key.query_id.clone()) {
+        match (identity, session, key.repo_id.clone(), key.query_id.clone()) {
             (
                 ChangeIdentity::Bound {
                     details_id,
                     file_id,
                 },
                 Some(session),
-                Some(repo),
+                Some(repo_id),
                 Some(query_id),
             ) => {
-                let repo_id = repo.repo_id;
                 self.diff_slot.start(
                     &jobs,
                     cx,
@@ -463,10 +473,12 @@ impl DetailsPanel {
         cx: &mut Context<Self>,
     ) {
         self.preferences_busy = false;
+        if !matches!(result, Err(JobError::Shutdown)) {
+            self.state.update(cx, |state, cx| state.adopt_session_preferences(cx));
+        }
         match result {
             Ok(Ok((_preferences, warning))) => {
                 self.state.update(cx, |state, cx| {
-                    state.adopt_session_preferences(cx);
                     if let Some(warning) = warning {
                         state.post_status(warning, crate::app_state::StatusTone::Info, cx);
                     }
@@ -497,13 +509,7 @@ impl DetailsPanel {
         if self.preferences_busy || !details_patch_is_empty(&self.pending_preferences) {
             return;
         }
-        let (epoch, details_preferences) = self.state.read_with(cx, |state, _| {
-            (state.preferences_epoch(), state.preferences().details)
-        });
-        if epoch == self.preferences_epoch {
-            return;
-        }
-        self.preferences_epoch = epoch;
+        let details_preferences = self.state.read_with(cx, |state, _| state.preferences().details);
         let file_view = match details_preferences.file_view {
             treering_core::types::FileView::Tree => FileView::Tree,
             treering_core::types::FileView::List => FileView::List,
@@ -714,9 +720,9 @@ fn compare_end_label(end: &CompareEnd) -> String {
 /// they are `None`, so the panel waits instead of reading the previous query
 /// under the new graph revision.
 fn detail_key(state: &AppState, compare_swapped: bool) -> Option<SelectionKey> {
-    let (repo_id, query_id) = match published_page(state) {
-        Some((repo_id, query_id)) => (Some(repo_id), Some(query_id)),
-        None => (None, None),
+    let (graph_revision, repo_id, query_id) = match state.current_details_page() {
+        Some((revision, repo_id, query_id)) => (revision, Some(repo_id.to_owned()), Some(query_id.to_owned())),
+        None => (state.graph_revision(), None, None),
     };
     let compare = state
         .compare()
@@ -751,26 +757,12 @@ fn detail_key(state: &AppState, compare_swapped: bool) -> Option<SelectionKey> {
     Some(SelectionKey {
         repo_epoch: state.repo_epoch(),
         selection_epoch,
-        graph_revision: state.graph_revision(),
+        graph_revision,
         target,
         repo_id,
         query_id,
         compare_swapped: state.compare().is_some() && compare_swapped,
     })
-}
-
-/// The session identities of the currently published page: the displayed graph
-/// and the retained core result must both exist and the retained query id must
-/// still match the repo session. Anything else means a refresh or replacement
-/// is in progress.
-fn published_page(state: &AppState) -> Option<(String, String)> {
-    let core_graph = state.core_graph()?;
-    state.graph()?;
-    let repo = state.repo_session()?;
-    if repo.query_id.as_deref() != Some(core_graph.query_id.as_str()) {
-        return None;
-    }
-    Some((repo.repo_id.clone(), core_graph.query_id.clone()))
 }
 
 /// Resolve one comparison into ordered core endpoints, without changing AppState.
@@ -828,10 +820,6 @@ fn compare_endpoints_current(state: &AppState, from: &RowTarget, to: &RowTarget)
         RowTarget::Uncommitted => true,
     };
     commit_displayed(from) && commit_displayed(to)
-}
-
-fn selection_key(key: Option<SelectionKey>) -> Option<SelectionKey> {
-    key
 }
 
 fn job_error(error: JobError) -> String {

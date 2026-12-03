@@ -303,6 +303,73 @@ fn mixed_compare_swaps_patches_and_rebinds_files() {
 }
 
 #[test]
+fn mixed_compare_reconciles_an_untracked_path_present_in_the_base() {
+    for format in [ObjectFormat::Sha1, ObjectFormat::Sha256] {
+        check_mixed_recreation(format);
+    }
+}
+
+fn check_mixed_recreation(format: ObjectFormat) {
+    let t = TestRepo::new(format);
+    t.write(b"a.txt", b"before\n");
+    t.write(b"same.txt", b"same\n");
+    let base = t.commit("base");
+    let blob = t.oid("HEAD:a.txt");
+    t.git(&["rm", "a.txt", "same.txt"]);
+    t.git(&["commit", "-m", "remove files"]);
+    t.write(b"a.txt", b"after one\nafter two\n");
+    t.write(b"same.txt", b"same\n");
+    t.write(b"loose.txt", b"unrelated untracked file\n");
+    let o = open(&t);
+    let query = o.load().query_id;
+    let snapshot = common::RepoSnapshot::capture(&t);
+
+    let forward = o.details(&query, compare_uncommitted(&base));
+    assert_eq!(forward.files.len(), 2, "one modification and one untracked file: {:?}", forward.files);
+    assert_eq!(find_file(&forward.files, "loose.txt").status, ChangeFileStatus::U);
+    let f = find_file(&forward.files, "a.txt");
+    assert_eq!((f.status, f.additions, f.deletions), (ChangeFileStatus::M, Some(2), Some(1)));
+    assert_eq!(f.from.as_ref().unwrap().object_oid.as_deref(), Some(blob.as_str()));
+    assert_eq!(f.to.as_ref().unwrap().object_oid, None);
+    let diff = o.diff(&query, &forward.details_id, &f.file_id);
+    assert_eq!((&diff.from, &diff.to), (&f.from, &f.to));
+    let patch = diff.patch.unwrap();
+    assert!(patch.starts_with("diff --git a/a.txt b/a.txt\n"), "{patch}");
+    assert!(patch.contains("\n-before\n+after one\n+after two\n"), "{patch}");
+
+    let reverse = o.details(&query, compare_from_worktree(&base));
+    assert_eq!(reverse.files.len(), 2, "{:?}", reverse.files);
+    assert_eq!(find_file(&reverse.files, "loose.txt").status, ChangeFileStatus::D);
+    let r = find_file(&reverse.files, "a.txt");
+    assert_eq!((r.status, r.additions, r.deletions), (ChangeFileStatus::M, Some(1), Some(2)));
+    assert_eq!((&r.from, &r.to), (&f.to, &f.from));
+    assert_ne!(r.file_id, f.file_id);
+    assert_eq!(o.diff_result(&query, &forward.details_id, &f.file_id).unwrap_err().code, ErrorCode::StaleSession);
+    assert_eq!(o.diff_result(&query, &reverse.details_id, &f.file_id).unwrap_err().code, ErrorCode::InvalidFile);
+    let diff = o.diff(&query, &reverse.details_id, &r.file_id);
+    assert_eq!((&diff.from, &diff.to), (&r.from, &r.to));
+    let patch = diff.patch.unwrap();
+    assert!(patch.starts_with("diff --git a/a.txt b/a.txt\n"), "{patch}");
+    assert!(patch.contains("\n-after one\n-after two\n+before\n"), "{patch}");
+    assert_eq!(common::RepoSnapshot::capture(&t), snapshot);
+    let content = o.service.get_file_content(FileContentRequest {
+        request_id: "replacement-content".into(), repo_id: o.repo.repo_id.clone(), query_id: query.clone(),
+        details_id: reverse.details_id.clone(), file_id: r.file_id.clone(), side: FileSideKind::From,
+    }).unwrap();
+    assert_eq!(content.content.as_deref(), Some("after one\nafter two\n"));
+    assert_eq!(content.object_oid, None);
+    t.write(b"a.txt", b"updated one\nupdated two\n");
+    assert_eq!(o.diff_result(&query, &reverse.details_id, &r.file_id).unwrap_err().code, ErrorCode::DiffMismatch);
+
+    let mut options = graph_options();
+    options.show_untracked = false;
+    let query = o.load_selection(GraphSelection::All, options, 100).query_id;
+    let hidden = o.details(&query, compare_uncommitted(&base));
+    assert_eq!(hidden.files.len(), 2);
+    assert_eq!(find_file(&hidden.files, "a.txt").status, ChangeFileStatus::D);
+}
+
+#[test]
 fn compare_rejections() {
     let h = history();
     let side = add_side_branch(&h.t, &h.a, &h.main);

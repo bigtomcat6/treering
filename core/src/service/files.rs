@@ -2,7 +2,7 @@
 use std::ffi::OsString;
 use std::os::unix::ffi::{OsStrExt,OsStringExt};
 
-use crate::git::{Budget,GitExec,Repo,RawSide,Runner,WorktreeBytes,WorktreeGuard,WorkingPath,display_bytes,find_working_path,read_blob_text,read_worktree_bytes,read_working_diff,strict_failed,strict_run,untracked_mode,validate_tree_path,validate_worktree_path};
+use crate::git::{Budget,RawSide,WorktreeBytes,WorktreeGuard,WorkingPath,display_bytes,find_working_path,read_blob_text,read_recreated_bytes,read_worktree_bytes,read_working_diff,validate_tree_path,verify_untracked};
 use crate::session::BoundChange;
 use crate::types::*;
 
@@ -92,20 +92,6 @@ fn checked_worktree_path(root:&std::path::Path,path:&[u8])->Result<std::path::Pa
     if !full.is_absolute() {return Err(error(ErrorCode::InvalidFile,"文件在工作区中已不存在"));}
     Ok(full)
 }
-fn verify_untracked(r:&Runner,g:&GitExec,repo:&Repo,guard:&WorktreeGuard,path:&[u8],mode:&str,b:&Budget)->Result<(),AppError> {
-    validate_worktree_path(&repo.root,path)?;
-    let path_arg=OsString::from_vec(path.to_vec());
-    let args=guard.guarded(&[OsString::from("ls-files"),OsString::from("--others"),OsString::from("--exclude-standard"),OsString::from("-z"),OsString::from("--"),path_arg]);
-    let output=strict_run(r,g,repo,&args,&[],1024*1024,10,b)?;
-    if output.status!=0||!output.stderr.is_empty() {return Err(strict_failed(&output));}
-    let body=if output.stdout.is_empty(){&[][..]}else{output.stdout.strip_suffix(&[0]).ok_or_else(||error(ErrorCode::ParseError,"Missing untracked path NUL"))?};
-    let listed=!body.is_empty()&&body.split(|byte|*byte==0).count()==1&&body==path;
-    if !listed {return Err(error(ErrorCode::DiffMismatch,"Selected change does not match the constrained comparison"));}
-    let actual_mode=untracked_mode(&repo.root,path)?.ok_or_else(||error(ErrorCode::DiffMismatch,"Selected change does not match the constrained comparison"))?;
-    if actual_mode!=*mode {return Err(error(ErrorCode::DiffMismatch,"Selected change does not match the constrained comparison"));}
-    Ok(())
-}
-
 impl Service {
     pub fn get_file_content(&self,request:FileContentRequest)->Result<FileContentResult,AppError> {
         let request_id=request.request_id.clone();
@@ -127,7 +113,7 @@ impl Service {
                             (status,content,Some(side.oid.clone()),display_path)
                         }
                     },
-                    BoundChange::Worktree {change,..}=>{
+                    BoundChange::Worktree {change,recreated,..}=>{
                         let side=side_of(change,request.side).ok_or_else(side_missing)?;
                         let display_path=display_path(&side.path);
                         let worktree=request.side==worktree_side;
@@ -137,10 +123,18 @@ impl Service {
                         }
                         else {
                             let (status,content)=if worktree {
-                                metadata_gated(&self.runner,&git,&repo,&budget,&mut invalid_metadata,||Ok(match read_worktree_bytes(&repo.root,&side.path,CONTENT_CAP)? {
-                                    WorktreeBytes::TooLarge=>(DiffStatus::TooLarge,None),
-                                    WorktreeBytes::Bytes(bytes)=>bytes_status(bytes,&decoder),
-                                }))?
+                                metadata_gated(&self.runner,&git,&repo,&budget,&mut invalid_metadata,||{
+                                    if *recreated {
+                                        let global=self.current_user_env().map(|env|env.global_config_files()).unwrap_or_default();
+                                        let guard=WorktreeGuard::load(&self.runner,&git,&repo,&global,&budget)?;
+                                        let bytes=read_recreated_bytes(&self.runner,&git,&repo,&guard,side,&budget)?;
+                                        return Ok(bytes_status(bytes,&decoder));
+                                    }
+                                    Ok(match read_worktree_bytes(&repo.root,&side.path,CONTENT_CAP)? {
+                                        WorktreeBytes::TooLarge=>(DiffStatus::TooLarge,None),
+                                        WorktreeBytes::Bytes(bytes)=>bytes_status(bytes,&decoder),
+                                    })
+                                })?
                             }else{
                                 metadata_gated(&self.runner,&git,&repo,&budget,&mut invalid_metadata,||read_blob_text(&self.runner,&git,&repo,&side.oid,&decoder,&budget))?
                             };

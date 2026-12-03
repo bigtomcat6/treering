@@ -104,11 +104,12 @@ pub(super) fn render_panel(panel: &mut DetailsPanel, cx: &mut Context<DetailsPan
             ));
         }
         DetailState::Loading => {
+            let loading_selector = format!("detail-loading-{view_token}");
             root = root.child(status_text(
                 "detail-loading",
                 "Loading change details…",
                 DIM,
-            ));
+            ).debug_selector(move || loading_selector));
         }
         DetailState::Failed(message) => {
             root = root.child(status_text("detail-failed", message, ERROR));
