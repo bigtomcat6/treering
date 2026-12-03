@@ -1,9 +1,6 @@
 //! Pure comparison-direction rules.
 //!
-//! Core reads a range only as `commit → commit` or `commit → working tree`;
-//! it rejects a working-tree endpoint as the old side. This module decides the
-//! one direction a retained pair may be read in, so a title, file sides and
-//! diff cannot disagree. It has no GPUI, state or repository dependency.
+//! Order the endpoints before asking core to read the comparison.
 
 /// One endpoint of a retained comparison. `Unsupported` is a stash or any
 /// other endpoint the details range cannot represent.
@@ -14,19 +11,18 @@ pub(super) enum End {
     Unsupported,
 }
 
-/// The direction a read may use. Commit-to-commit keeps both endpoints; a
-/// mixed pair can only be read with the commit as the old side.
+/// The ordered endpoints of a read.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Direction {
     Commits { from: String, to: String },
     CommitToWorktree { commit: String },
+    WorktreeToCommit { commit: String },
 }
 
 /// Resolve one stored pair. A commit pair defaults to the graph's old-to-new
 /// order (the lower row is older) and `swapped` flips it on every click. A
-/// mixed pair is always returned in the one supported direction, so `swapped`
-/// cannot relabel the working tree as the old side. `position` returns a
-/// commit's displayed row index when it is in the published page.
+/// mixed pair defaults to commit-to-worktree. `position` returns a commit's
+/// displayed row index when it is in the published page.
 pub(super) fn resolve(
     from: &End,
     to: &End,
@@ -46,8 +42,11 @@ pub(super) fn resolve(
         let End::Commit(oid) = commit else {
             return None;
         };
-        return Some(Direction::CommitToWorktree {
-            commit: oid.clone(),
+        let commit = oid.clone();
+        return Some(if swapped {
+            Direction::WorktreeToCommit { commit }
+        } else {
+            Direction::CommitToWorktree { commit }
         });
     }
     let (End::Commit(from_oid), End::Commit(to_oid)) = (from, to) else {

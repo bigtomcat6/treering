@@ -35,7 +35,16 @@ pub(crate) struct ChangeBinding {pub(crate) details_id:String,pub(crate) query_i
 #[derive(Clone,Debug)]
 pub struct ChangeLease {pub epoch:u64,pub generation:u64,pub change_generation:u64}
 #[derive(Debug)]
-pub(crate) enum ChangeWork {Commit{oid:String},Stash{entry:StashEntry},Uncommitted{untracked:bool},Compare{from:String,to:Option<String>,untracked:bool}}
+pub(crate) enum ChangeWork {
+    Commit{oid:String},Stash{entry:StashEntry},Uncommitted{untracked:bool},
+    Compare{from:String,to:String},
+    CompareWorktree{base:String,target:ResolvedChangeTarget,untracked:bool},
+}
+impl ResolvedChangeTarget {
+    pub(crate) fn worktree_is_from(&self)->bool {
+        matches!(self,Self::Compare{from:CompareEnd::Uncommitted,to:CompareEnd::Commit{..}})
+    }
+}
 #[derive(Debug)]
 pub(crate) struct CandidateFile {pub(crate) status:ChangeFileStatus,pub(crate) change:BoundChange,pub(crate) additions:Option<u64>,pub(crate) deletions:Option<u64>,pub(crate) similarity:Option<u8>}
 #[derive(Debug)]
@@ -184,14 +193,18 @@ impl Session {
         if !self.graph.query.as_ref().is_some_and(|q|q.result.query_id==query_id) {return Err(error(ErrorCode::StaleSession,"Query identifier is no longer active"));}
         let details_id=self.fresh("details2")?;
         let comparison=c.comparison;
+        let reverse=c.target.worktree_is_from();
         let mut files=HashMap::new();let mut order=Vec::with_capacity(c.files.len());let mut output=Vec::with_capacity(c.files.len());
         for candidate in c.files {
             let file_id=self.fresh("file2")?;
             let (from,to)=match &candidate.change {
                 BoundChange::Tree {change,..}=>(change.from.as_ref().map(|side|change_side(side,false)).transpose()?,change.to.as_ref().map(|side|change_side(side,false)).transpose()?),
                 BoundChange::Range {change,..}=>(change.from.as_ref().map(|side|change_side(side,false)).transpose()?,change.to.as_ref().map(|side|change_side(side,false)).transpose()?),
-                BoundChange::Worktree {change,..}=>(change.from.as_ref().map(|side|change_side(side,false)).transpose()?,change.to.as_ref().map(|side|change_side(side,true)).transpose()?),
-                BoundChange::Untracked {path,mode}=>(None,Some(untracked_side(path,mode)?)),
+                BoundChange::Worktree {change,..}=>(change.from.as_ref().map(|side|change_side(side,reverse)).transpose()?,change.to.as_ref().map(|side|change_side(side,!reverse)).transpose()?),
+                BoundChange::Untracked {path,mode}=>{
+                    let side=Some(untracked_side(path,mode)?);
+                    if reverse {(side,None)}else{(None,side)}
+                },
             };
             output.push(ChangeFile{file_id:file_id.clone(),status:candidate.status,from,to,additions:candidate.additions,deletions:candidate.deletions,similarity:candidate.similarity.map(u64::from)});
             order.push(file_id.clone());
@@ -232,7 +245,7 @@ impl Session {
             ResolvedChangeTarget::Stash {oid,base_oid,..} => Ok((repo,base_oid.clone(),Some(oid.clone()))),
             ResolvedChangeTarget::Uncommitted {head_oid} => Ok((repo,head_oid.clone(),None)),
             ResolvedChangeTarget::Compare {from,to} => {
-                let CompareEnd::Commit {oid:from}=from else {return Err(error(ErrorCode::InvalidRequest,"比较不能以未提交为起点"));};
+                let CompareEnd::Commit {oid:from}=from else {return Err(error(ErrorCode::InvalidRequest,"目录 diff 不支持从工作区到提交的比较"));};
                 let to=match to {CompareEnd::Commit {oid}=>Some(oid.clone()),CompareEnd::Uncommitted=>None};
                 Ok((repo,from.clone(),to))
             },
@@ -399,19 +412,24 @@ fn resolve_change_work(target:&ChangeTarget,q:&GraphQuery,format:ObjectFormat)->
         },
         ChangeTarget::Uncommitted=>Ok(ChangeWork::Uncommitted{untracked:q.options.show_untracked}),
         ChangeTarget::Compare{from,to}=>{
-            let CompareEnd::Commit{oid:from}=from else {return Err(error(ErrorCode::InvalidRequest,"比较不能以未提交为起点"))};
-            validate_oid(from,format).map_err(|_|error(ErrorCode::InvalidOid,"Change target requires a full commit OID"))?;
-            let to=match to {
-                CompareEnd::Commit{oid:to}=>{
-                    validate_oid(to,format).map_err(|_|error(ErrorCode::InvalidOid,"Change target requires a full commit OID"))?;
-                    if from==to {return Err(error(ErrorCode::InvalidRequest,"比较两端不能相同"));}
-                    Some(to.clone())
-                },
-                CompareEnd::Uncommitted=>None,
-            };
-            if !q.displayed.contains(from) {return Err(error(ErrorCode::InvalidOid,"Commit is not displayed in this query"));}
-            if let Some(to)=&to {if !q.displayed.contains(to) {return Err(error(ErrorCode::InvalidOid,"Commit is not displayed in this query"));}}
-            Ok(ChangeWork::Compare{from:from.clone(),to,untracked:q.options.show_untracked})
+            for end in [from,to] {
+                if let CompareEnd::Commit{oid}=end {
+                    validate_oid(oid,format).map_err(|_|error(ErrorCode::InvalidOid,"Change target requires a full commit OID"))?;
+                }
+            }
+            if from==to {return Err(error(ErrorCode::InvalidRequest,"比较两端不能相同"));}
+            for end in [from,to] {
+                if let CompareEnd::Commit{oid}=end {
+                    if !q.displayed.contains(oid) {return Err(error(ErrorCode::InvalidOid,"Commit is not displayed in this query"));}
+                }
+            }
+            match (from,to) {
+                (CompareEnd::Commit{oid:from},CompareEnd::Commit{oid:to})=>Ok(ChangeWork::Compare{from:from.clone(),to:to.clone()}),
+                (CompareEnd::Commit{oid},CompareEnd::Uncommitted)|(CompareEnd::Uncommitted,CompareEnd::Commit{oid})=>Ok(ChangeWork::CompareWorktree {
+                    base:oid.clone(),target:ResolvedChangeTarget::Compare{from:from.clone(),to:to.clone()},untracked:q.options.show_untracked,
+                }),
+                (CompareEnd::Uncommitted,CompareEnd::Uncommitted)=>Err(error(ErrorCode::InvalidRequest,"比较两端不能相同")),
+            }
         },
     }
 }

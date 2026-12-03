@@ -67,7 +67,7 @@ fn working_base(change:&BoundChange)->Result<(String,Vec<u8>),AppError> {
         BoundChange::Worktree {..}|BoundChange::Untracked {..}=>Err(error(ErrorCode::InvalidRequest,"未提交的改动不能与工作区比较")),
     }
 }
-fn open_relative(change:&BoundChange)->Result<(Option<String>,Vec<u8>),AppError> {
+fn open_relative(change:&BoundChange,reverse:bool)->Result<(Option<String>,Vec<u8>),AppError> {
     match change {
         BoundChange::Tree {comparison,change}=>{
             let side=change.to.as_ref().or(change.from.as_ref()).ok_or_else(||error(ErrorCode::InvalidFile,"文件在工作区中已不存在"))?;
@@ -79,7 +79,8 @@ fn open_relative(change:&BoundChange)->Result<(Option<String>,Vec<u8>),AppError>
             Ok((Some(to.clone()),side.path.clone()))
         },
         BoundChange::Worktree {change,..}=>{
-            let side=change.to.as_ref().or(change.from.as_ref()).ok_or_else(||error(ErrorCode::InvalidFile,"文件在工作区中已不存在"))?;
+            let side=if reverse {change.from.as_ref()}else{change.to.as_ref().or(change.from.as_ref())};
+            let side=side.ok_or_else(||error(ErrorCode::InvalidFile,"文件在工作区中已不存在"))?;
             Ok((None,side.path.clone()))
         },
         BoundChange::Untracked {path,..}=>Ok((None,path.clone())),
@@ -110,7 +111,8 @@ impl Service {
         let request_id=request.request_id.clone();
         let result=(|| {
             validate_id(&request.request_id,64).map_err(|code|error(code,"Invalid identifier"))?;
-            let (git,repo,bound,epoch)={let s=self.lock()?;let git=Self::git(&s)?;let (repo,_target,bound,_options)=s.bound_file(&request.repo_id,&request.query_id,&request.details_id,&request.file_id)?;(git,repo,bound,s.epoch)};
+            let (git,repo,target,bound,epoch)={let s=self.lock()?;let git=Self::git(&s)?;let (repo,target,bound,_options)=s.bound_file(&request.repo_id,&request.query_id,&request.details_id,&request.file_id)?;(git,repo,target,bound,s.epoch)};
+            let worktree_side=if target.worktree_is_from() {FileSideKind::From}else{FileSideKind::To};
             let budget=Budget::rpc();
             let decoder=crate::encoding::TextDecoder::from_setting("utf8");
             let mut invalid_metadata=false;
@@ -128,27 +130,25 @@ impl Service {
                     BoundChange::Worktree {change,..}=>{
                         let side=side_of(change,request.side).ok_or_else(side_missing)?;
                         let display_path=display_path(&side.path);
+                        let worktree=request.side==worktree_side;
+                        let object_oid=(!worktree).then(||side.oid.clone());
                         if side.kind==ObjectKind::Gitlink {
-                            let object_oid=match request.side {FileSideKind::From=>Some(side.oid.clone()),FileSideKind::To=>None};
                             (DiffStatus::Submodule,None,object_oid,display_path)
                         }
                         else {
-                            let (status,content)=match request.side {
-                                FileSideKind::From=>metadata_gated(&self.runner,&git,&repo,&budget,&mut invalid_metadata,||read_blob_text(&self.runner,&git,&repo,&side.oid,&decoder,&budget))?,
-                                FileSideKind::To=>{
-                                    let path=side.path.clone();
-                                    metadata_gated(&self.runner,&git,&repo,&budget,&mut invalid_metadata,||Ok(match read_worktree_bytes(&repo.root,&path,CONTENT_CAP)? {
-                                        WorktreeBytes::TooLarge=>(DiffStatus::TooLarge,None),
-                                        WorktreeBytes::Bytes(bytes)=>bytes_status(bytes,&decoder),
-                                    }))?
-                                },
+                            let (status,content)=if worktree {
+                                metadata_gated(&self.runner,&git,&repo,&budget,&mut invalid_metadata,||Ok(match read_worktree_bytes(&repo.root,&side.path,CONTENT_CAP)? {
+                                    WorktreeBytes::TooLarge=>(DiffStatus::TooLarge,None),
+                                    WorktreeBytes::Bytes(bytes)=>bytes_status(bytes,&decoder),
+                                }))?
+                            }else{
+                                metadata_gated(&self.runner,&git,&repo,&budget,&mut invalid_metadata,||read_blob_text(&self.runner,&git,&repo,&side.oid,&decoder,&budget))?
                             };
-                            let object_oid=match request.side {FileSideKind::From=>Some(side.oid.clone()),FileSideKind::To=>None};
                             (status,content,object_oid,display_path)
                         }
                     },
                     BoundChange::Untracked {path,mode}=>{
-                        if request.side==FileSideKind::From {return Err(side_missing());}
+                        if request.side!=worktree_side {return Err(side_missing());}
                         let display_path=display_path(path);
                         let path=path.clone();let mode=mode.clone();
                         let (status,content)=metadata_gated(&self.runner,&git,&repo,&budget,&mut invalid_metadata,||{
@@ -245,12 +245,12 @@ impl Service {
         let result=(|| {
             validate_id(&request.request_id,64).map_err(|code|error(code,"Invalid identifier"))?;
             let opener=self.opener.lock().unwrap_or_else(|p|p.into_inner()).clone().ok_or_else(||error(ErrorCode::NotConfigured,"文件打开器未初始化"))?;
-            let (git,repo,bound,epoch)={let s=self.lock()?;let git=Self::git(&s)?;let (repo,_target,bound,_options)=s.bound_file(&request.repo_id,&request.query_id,&request.details_id,&request.file_id)?;(git,repo,bound,s.epoch)};
+            let (git,repo,target,bound,epoch)={let s=self.lock()?;let git=Self::git(&s)?;let (repo,target,bound,_options)=s.bound_file(&request.repo_id,&request.query_id,&request.details_id,&request.file_id)?;(git,repo,target,bound,s.epoch)};
             let budget=Budget::rpc();
             let mut invalid_metadata=false;
             let response:Result<std::path::PathBuf,AppError>=(|| {
                 metadata_gated(&self.runner,&git,&repo,&budget,&mut invalid_metadata,|| {
-                    let (commit,relative)=open_relative(&bound.change)?;
+                    let (commit,relative)=open_relative(&bound.change,target.worktree_is_from())?;
                     let mut path=checked_worktree_path(&repo.root,&relative)?;
                     if std::fs::symlink_metadata(&path).is_err() {
                         if let Some(commit)=commit {

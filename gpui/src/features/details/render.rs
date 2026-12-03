@@ -39,21 +39,19 @@ pub(super) fn render_panel(panel: &mut DetailsPanel, cx: &mut Context<DetailsPan
         .text_color(rgb(TEXT));
 
     let view_token = panel.view_token();
-    let selected_label = panel
-        .selection
-        .as_ref()
-        .map(|key| key.target.short_label())
-        .unwrap_or_else(|| "no selection".to_string());
+    let selected_label = match &panel.details {
+        DetailState::Ready(view) => view.target.short_label(),
+        _ => panel.selection.as_ref().map_or_else(
+            || "no selection".to_string(),
+            |key| match &key.target {
+                DetailTarget::Compare { .. } => String::new(),
+                target => target.short_label(),
+            },
+        ),
+    };
     let header_title = panel.header_title();
     let header_selector = format!("detail-title-{header_title}");
-    let selected_selector = format!(
-        "detail-selected-{}",
-        panel
-            .selection
-            .as_ref()
-            .map(|key| key.target.short_label())
-            .unwrap_or_else(|| "none".to_string())
-    );
+    let selected_selector = format!("detail-selected-{selected_label}");
     root = root.child(
         div()
             .h(px(HEADER_HEIGHT))
@@ -337,10 +335,7 @@ fn render_summary(view: &DetailView, view_token: &str) -> impl IntoElement {
     summary
 }
 
-/// Header controls for the retained comparison. For two commits "Swap"
-/// inverts the effective direction; for a commit-to-working-tree range the
-/// control is absent because core can only read the commit as the old side,
-/// and a label says so instead of offering a click that cannot work.
+/// Header controls for the retained comparison.
 fn render_compare_controls(panel: &DetailsPanel, cx: &mut Context<DetailsPanel>) -> Div {
     let selector = format!(
         "detail-compare-controls-{}",
@@ -357,16 +352,7 @@ fn render_compare_controls(panel: &DetailsPanel, cx: &mut Context<DetailsPanel>)
             })
             .unwrap_or_else(|| "none".to_string())
     );
-    let reversible = panel
-        .selection
-        .as_ref()
-        .is_some_and(|key| super::compare_can_reverse(&key.target));
-    let hint = if reversible {
-        "Showing the left endpoint as old and the right endpoint as new."
-    } else {
-        "The working tree is always the new side; this comparison cannot be reversed."
-    };
-    let mut controls = div()
+    div()
         .debug_selector(move || selector)
         .flex()
         .flex_row()
@@ -376,9 +362,8 @@ fn render_compare_controls(panel: &DetailsPanel, cx: &mut Context<DetailsPanel>)
         .py_1()
         .border_t_1()
         .border_color(rgb(0x2b3037))
-        .text_xs();
-    if reversible {
-        controls = controls.child(
+        .text_xs()
+        .child(
             div()
                 .id("detail-compare-swap")
                 .debug_selector(|| "detail-compare-swap".to_string())
@@ -392,9 +377,7 @@ fn render_compare_controls(panel: &DetailsPanel, cx: &mut Context<DetailsPanel>)
                     panel.swap_compare(cx);
                 }))
                 .child(SharedString::from("Swap")),
-        );
-    }
-    controls
+        )
         .child(
             div()
                 .id("detail-compare-clear")
@@ -410,7 +393,11 @@ fn render_compare_controls(panel: &DetailsPanel, cx: &mut Context<DetailsPanel>)
                 }))
                 .child(SharedString::from("Clear comparison")),
         )
-        .child(div().text_color(rgb(DIM)).child(SharedString::from(hint)))
+        .child(
+            div()
+                .text_color(rgb(DIM))
+                .child("Showing the left endpoint as old and the right endpoint as new."),
+        )
 }
 
 fn short_oid_for_compare_end(end: &treering_core::types::CompareEnd) -> String {
@@ -810,7 +797,7 @@ fn render_file_menu(
 fn side_row(
     selector: &'static str,
     label: &'static str,
-    side: Option<&treering_core::types::FileSide>,
+    side: Option<&treering_core::types::ChangeSide>,
 ) -> Div {
     let value = match side {
         None => "absent".to_string(),

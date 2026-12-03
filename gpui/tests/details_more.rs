@@ -18,9 +18,39 @@ use treering::session::CoreSession;
 use treering::view::WindowView;
 use treering_core::types::{Action, GraphSelection, LoadGraphRequest, Preferences};
 
+#[path = "../src/features/details/direction.rs"]
+mod direction;
+
+#[test]
+fn mixed_pair_swap_uses_a_different_ordered_request() {
+    use direction::{resolve, End};
+
+    let commit = End::Commit("fixture-commit".into());
+    let worktree = End::Uncommitted;
+    let forward = resolve(&commit, &worktree, false, |_| Some(0)).unwrap();
+    assert_eq!(
+        resolve(&worktree, &commit, false, |_| Some(0)),
+        Some(forward.clone())
+    );
+    let reverse = resolve(&commit, &worktree, true, |_| Some(0)).unwrap();
+    assert_eq!(
+        resolve(&worktree, &commit, true, |_| Some(0)),
+        Some(reverse.clone())
+    );
+    assert_ne!(forward, reverse);
+    assert_eq!(
+        resolve(&commit, &worktree, false, |_| Some(0)),
+        Some(forward)
+    );
+    assert_eq!(resolve(&worktree, &worktree, false, |_| Some(0)), None);
+    assert_eq!(
+        resolve(&End::Unsupported, &worktree, true, |_| Some(0)),
+        None
+    );
+}
+
 static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 const CHILD: &str = "TREERING_DETAILS_MORE_CHILD";
-const TEST: &str = "mounted_details_compare_message_reset_and_preferences";
 
 struct TestRepo {
     root: PathBuf,
@@ -35,7 +65,8 @@ impl TestRepo {
     }
 
     fn git(&self, args: &[&str], date: Option<i64>) -> String {
-        let mut command = Command::new("git");
+        let mut command =
+            Command::new(std::env::var_os("TEST_GIT").unwrap_or_else(|| "git".into()));
         command
             .current_dir(&self.root)
             .args(args)
@@ -270,6 +301,21 @@ fn menu_selector(token: &str) -> &'static str {
 
 #[test]
 fn mounted_details_compare_message_reset_and_preferences() {
+    with_mounted_fixture(
+        "mounted_details_compare_message_reset_and_preferences",
+        exercise_mounted_details,
+    );
+}
+
+#[test]
+fn mounted_mixed_compare_swaps_through_the_published_query() {
+    with_mounted_fixture(
+        "mounted_mixed_compare_swaps_through_the_published_query",
+        exercise_mixed_compare,
+    );
+}
+
+fn with_mounted_fixture(test: &'static str, exercise: fn(&mut TestAppContext, &Path, Jobs)) {
     if let Some(home) = std::env::var_os(CHILD) {
         let home = PathBuf::from(home);
         let home_for_run = home.clone();
@@ -279,8 +325,8 @@ fn mounted_details_compare_message_reset_and_preferences() {
             0,
             &mut |dispatcher, _| {
                 let workers = JoinWorkers(Jobs::default());
-                let mut cx = TestAppContext::build(dispatcher, Some(TEST));
-                exercise_mounted_details(&mut cx, &home_for_run, workers.0.clone());
+                let mut cx = TestAppContext::build(dispatcher, Some(test));
+                exercise(&mut cx, &home_for_run, workers.0.clone());
                 cx.executor().forbid_parking();
                 cx.quit();
                 cx.run_until_parked();
@@ -306,7 +352,7 @@ fn mounted_details_compare_message_reset_and_preferences() {
     std::fs::create_dir_all(&repo).expect("create repository fixture");
     std::fs::create_dir_all(&data).expect("create data fixture");
     let child = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", TEST, "--nocapture"])
+        .args(["--exact", test, "--nocapture"])
         .env(CHILD, &home.0)
         .env("HOME", &home.0)
         .env_remove("XDG_CONFIG_HOME")
@@ -320,6 +366,163 @@ fn mounted_details_compare_message_reset_and_preferences() {
         String::from_utf8_lossy(&child.stdout),
         String::from_utf8_lossy(&child.stderr),
     );
+}
+
+fn exercise_mixed_compare(cx: &mut TestAppContext, home: &Path, jobs: Jobs) {
+    use treering::graph::rows::RowKind;
+    use treering_core::types::{
+        ChangeDetailsRequest, ChangeDiffRequest, ChangeTarget, CompareEnd, ErrorCode,
+    };
+
+    let repo = TestRepo::new(home.join("repo"));
+    repo.write("tracked.txt", b"base line\n");
+    repo.commit("base", 1_700_000_000);
+    let head = repo.git(&["rev-parse", "HEAD"], None);
+    repo.write("tracked.txt", b"working line\n");
+    repo.write("loose.txt", b"loose line\n");
+    let session = CoreSession::open_in(home.join("data")).expect("session");
+    let repo_id = open_registered(&session, &repo.root).expect("open fixture repo");
+    let (window, cx) = cx.add_window_view(|window, cx| {
+        WindowView::new_launch_with_session(None, session.clone(), jobs.clone(), window, cx)
+    });
+    let state = window.read_with(cx, |view, _| view.state());
+    let graph = window.read_with(cx, |view, _| view.graph());
+    state.update(cx, |state, cx| {
+        state.open_session_repo(repo.root.clone(), repo_id.clone(), None, cx)
+    });
+
+    let row_index = |cx: &mut VisualTestContext, kind| {
+        graph.read_with(cx, |view, _| {
+            view.rows().iter().position(|row| row.kind() == kind)
+        })
+    };
+    wait_for(cx, "published uncommitted row", |cx| {
+        row_index(cx, RowKind::Uncommitted).is_some()
+    });
+    let commit_row = selector(format!(
+        "treering-row-{}",
+        row_index(cx, RowKind::Commit).unwrap()
+    ));
+    let worktree_row = selector(format!(
+        "treering-row-{}",
+        row_index(cx, RowKind::Uncommitted).unwrap()
+    ));
+    wait_selector(cx, commit_row);
+    click(cx, commit_row);
+    wait_selector(cx, worktree_row);
+    let bounds = cx.debug_bounds(worktree_row).unwrap();
+    cx.simulate_click(
+        point(bounds.origin.x + px(300.), bounds.center().y),
+        Modifiers {
+            platform: cfg!(target_os = "macos"),
+            control: !cfg!(target_os = "macos"),
+            ..Modifiers::none()
+        },
+    );
+    cx.run_until_parked();
+    let pair = (
+        RowTarget::Commit { oid: head.clone() },
+        RowTarget::Uncommitted,
+    );
+    assert_eq!(
+        state.read_with(cx, |state, _| state.compare().cloned()),
+        Some(pair.clone())
+    );
+    let query_id = state.read_with(cx, |state, _| state.core_graph().unwrap().query_id.clone());
+
+    let forward = format!(
+        "{}-compare-{}-Working tree",
+        view_token(&state, cx),
+        short(&head)
+    );
+    let reverse = format!(
+        "{}-compare-Working tree-{}",
+        view_token(&state, cx),
+        short(&head)
+    );
+    let forward_title = title_selector(&format!("Comparing {} → Working tree", short(&head)));
+    let reverse_title = title_selector(&format!("Comparing Working tree → {}", short(&head)));
+    let check_patch = |cx: &mut VisualTestContext, token: &str, status, path, kind, line| {
+        let file = file_selector(token, status, path);
+        wait_selector(cx, file);
+        click(cx, file);
+        wait_selector(cx, diff_result_selector(token, path, "text"));
+        wait_selector(
+            cx,
+            selector(format!("detail-diff-line-{token}-{kind}-{line}")),
+        );
+    };
+    wait_selector(cx, forward_title);
+    check_patch(cx, &forward, "U", "loose.txt", "add", "+loose line");
+    check_patch(cx, &forward, "M", "tracked.txt", "add", "+working line");
+    click(cx, "detail-compare-swap");
+    wait_selector(cx, reverse_title);
+    assert_eq!(
+        state.read_with(cx, |state, _| state.compare().cloned()),
+        Some(pair.clone())
+    );
+    check_patch(cx, &reverse, "M", "tracked.txt", "del", "-working line");
+    check_patch(cx, &reverse, "D", "loose.txt", "del", "-loose line");
+    // Capture a real binding for the currently displayed direction on the same
+    // query. The UI does not expose its own opaque details/file IDs.
+    let old = session
+        .change_details(
+            ChangeDetailsRequest {
+                request_id: "before-swap-back".into(),
+                repo_id: repo_id.clone(),
+                query_id: query_id.clone(),
+                target: ChangeTarget::Compare {
+                    from: CompareEnd::Uncommitted,
+                    to: CompareEnd::Commit { oid: head },
+                },
+            },
+            Default::default(),
+        )
+        .unwrap();
+    let old_file = old
+        .files
+        .iter()
+        .find(|file| {
+            file.from
+                .as_ref()
+                .is_some_and(|side| side.display_path == "loose.txt")
+        })
+        .unwrap();
+    let previous_diff = ChangeDiffRequest {
+        request_id: "previous-file".into(),
+        repo_id,
+        query_id: query_id.clone(),
+        details_id: old.details_id.clone(),
+        file_id: old_file.file_id.clone(),
+    };
+    assert!(session
+        .change_diff(previous_diff.clone(), Default::default())
+        .is_ok());
+
+    click(cx, "detail-compare-swap");
+    wait_selector(cx, forward_title);
+    check_patch(cx, &forward, "M", "tracked.txt", "add", "+working line");
+    wait_selector(cx, file_selector(&forward, "U", "loose.txt"));
+    right_click(cx, file_selector(&forward, "U", "loose.txt"));
+    absent(cx, menu_selector(&forward));
+    assert_eq!(
+        state.read_with(cx, |state, _| state.compare().cloned()),
+        Some(pair)
+    );
+    assert_eq!(
+        state.read_with(cx, |state, _| state.core_graph().unwrap().query_id.clone()),
+        query_id
+    );
+    assert_eq!(
+        session
+            .change_diff(previous_diff, Default::default())
+            .unwrap_err()
+            .code,
+        ErrorCode::StaleSession
+    );
+    click(cx, "detail-compare-clear");
+    wait_selector(cx, title_selector("Commit details"));
+    session.shutdown();
 }
 
 fn exercise_mounted_details(cx: &mut TestAppContext, home: &Path, jobs: Jobs) {
@@ -541,6 +744,11 @@ fn exercise_mounted_details(cx: &mut TestAppContext, home: &Path, jobs: Jobs) {
         &mut cx,
         selector(format!("detail-file-view-{body_token}-list")),
     );
+    wait_for(&mut cx, "file view saved", |cx| {
+        state.read_with(cx, |state, _| {
+            state.preferences().details.file_view == treering_core::types::FileView::List
+        })
+    });
     let saved = session
         .reload_preferences()
         .expect("reload details preferences");
@@ -557,6 +765,9 @@ fn exercise_mounted_details(cx: &mut TestAppContext, home: &Path, jobs: Jobs) {
         &mut cx,
         selector(format!("detail-compact-folders-{body_token}-off")),
     );
+    wait_for(&mut cx, "compact preference saved", |cx| {
+        state.read_with(cx, |state, _| !state.preferences().details.compact_folders)
+    });
     let saved = session
         .reload_preferences()
         .expect("reload compact preference");
@@ -571,7 +782,10 @@ fn exercise_mounted_details(cx: &mut TestAppContext, home: &Path, jobs: Jobs) {
     // back-to-back so a second write is queued behind the first.
     let body_token = view_token(&state, &mut cx);
     click(&mut cx, "detail-view-toggle");
-    click(&mut cx, "detail-compact-toggle");
+    click(
+        &mut cx,
+        selector(format!("detail-compact-folders-{body_token}-off")),
+    );
     wait_selector(
         &mut cx,
         selector(format!("detail-file-view-{body_token}-tree")),
@@ -580,9 +794,6 @@ fn exercise_mounted_details(cx: &mut TestAppContext, home: &Path, jobs: Jobs) {
         &mut cx,
         selector(format!("detail-compact-folders-{body_token}-on")),
     );
-    // With compacting on the single-child chain is one merged row, not two.
-    expect(&mut cx, folder_selector(&body_token, "dir/deep", true));
-    absent(&mut cx, folder_selector(&body_token, "dir", true));
     wait_for_workers_without_pumping(&jobs);
     wait_for(&mut cx, "preference writes adopted", |cx| {
         state.read_with(cx, |state, _| {
@@ -602,6 +813,13 @@ fn exercise_mounted_details(cx: &mut TestAppContext, home: &Path, jobs: Jobs) {
         saved.preferences.details.compact_folders,
         "a pending click must not lose its field"
     );
+    // Wait for the file list to repaint after the confirmed preferences.
+    // With compacting on the single-child chain is one merged row, not two.
+    let merged = folder_selector(&body_token, "dir/deep", true);
+    let split = folder_selector(&body_token, "dir", true);
+    wait_for(&mut cx, "confirmed compact folder list", |cx| {
+        cx.debug_bounds(merged).is_some() && cx.debug_bounds(split).is_none()
+    });
 
     // An external sparse patch from another panel reaches this mounted panel
     // through PreferencesChanged.
@@ -1003,9 +1221,8 @@ fn stash_and_uncommitted_details_honor_the_untracked_part() {
                 .is_none_or(|side| side.display_path != "work-untracked.txt")
     }));
 
-    // A commit-to-working-tree comparison is a core-supported target. T8's
-    // panel maps it from AppState.compare; AppState itself still rejects an
-    // uncommitted compare endpoint, so this is the load-level contract only.
+    // Confirm the session also includes untracked files when comparing a
+    // displayed commit with the working tree directly.
     let head = repo.git(&["rev-parse", "HEAD"], None);
     let page = session
         .load_graph(

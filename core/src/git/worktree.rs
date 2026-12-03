@@ -56,6 +56,9 @@ fn worktree_side(path:&[u8],mode_bytes:&[u8],id:&[u8],format:ObjectFormat)->Resu
     Ok(Some(super::details::RawSide{path:path.to_vec(),mode:std::str::from_utf8(mode_bytes).unwrap().into(),oid:"0".repeat(match format {ObjectFormat::Sha1=>40,ObjectFormat::Sha256=>64}),kind:object_kind(mode_bytes)?}))
 }
 pub(crate) fn parse_raw_worktree(bytes:&[u8],format:ObjectFormat)->Result<Vec<super::details::NativeChange>,AppError> {
+    parse_ordered_raw_worktree(bytes,format,false)
+}
+fn parse_ordered_raw_worktree(bytes:&[u8],format:ObjectFormat,reverse:bool)->Result<Vec<super::details::NativeChange>,AppError> {
     if bytes.len()>LIST_CAP {return Err(super::process::error(ErrorCode::OutputLimit,"Worktree raw list exceeded byte limit"));}
     let mut rest=bytes;let mut changes=Vec::new();let mut seen=HashSet::new();
     while !rest.is_empty() {
@@ -75,7 +78,11 @@ pub(crate) fn parse_raw_worktree(bytes:&[u8],format:ObjectFormat)->Result<Vec<su
             },_=>return Err(malformed("Unknown raw status or score")),
         };
         let old=nul(&mut rest)?;let new=if status==ChangeStatus::R {nul(&mut rest)?}else{old};
-        let from=old_side(old,h[0],h[2],format)?;let to=worktree_side(new,h[1],h[3],format)?;
+        let (from,to)=if reverse {
+            (worktree_side(old,h[0],h[2],format)?,old_side(new,h[1],h[3],format)?)
+        }else{
+            (old_side(old,h[0],h[2],format)?,worktree_side(new,h[1],h[3],format)?)
+        };
         let valid=match status {ChangeStatus::A=>from.is_none()&&to.is_some(),ChangeStatus::D=>from.is_some()&&to.is_none(),ChangeStatus::M|ChangeStatus::T|ChangeStatus::R=>from.is_some()&&to.is_some()};
         if !valid {return Err(malformed("Raw status/null sides disagree"));}
         if let (Some(a),Some(b))=(&from,&to) {
@@ -88,20 +95,21 @@ pub(crate) fn parse_raw_worktree(bytes:&[u8],format:ObjectFormat)->Result<Vec<su
     }
     Ok(changes)
 }
-pub(crate) fn worktree_args(guard:&WorktreeGuard,base:&str,raw:bool,paths:&[OsString])->Vec<OsString> {
+fn worktree_args(guard:&WorktreeGuard,base:&str,raw:bool,paths:&[OsString],reverse:bool)->Vec<OsString> {
     let mut values:Vec<OsString>=vec![format!("--attr-source={base}").into(),"diff-index".into(),"--no-ext-diff".into(),"--no-textconv".into(),"--find-renames=50%".into(),"-l200".into(),"--no-color".into(),"--no-relative".into(),"--ignore-submodules=dirty".into()];
     values.push(if raw {"--raw".into()}else{"--numstat".into()});values.push("-z".into());
     if raw {values.push("--no-abbrev".into());}
+    if reverse {values.push("-R".into());}
     values.push(base.into());values.push("--".into());values.extend(paths.iter().cloned());
     guard.guarded(&values)
 }
-pub(crate) fn read_uncommitted(r:&Runner,g:&GitExec,repo:&Repo,guard:&WorktreeGuard,base:&str,untracked:bool,b:&Budget)->Result<UncommittedData,AppError> {
+pub(crate) fn read_uncommitted(r:&Runner,g:&GitExec,repo:&Repo,guard:&WorktreeGuard,base:&str,untracked:bool,reverse:bool,b:&Budget)->Result<UncommittedData,AppError> {
     crate::types::validate_oid(base,repo.format).map_err(|_|super::process::error(ErrorCode::InvalidOid,"Invalid uncommitted base commit ID"))?;
     let mut warnings=Vec::new();
-    let raw=super::history::run(r,g,repo,&worktree_args(guard,base,true,&[]),&[],LIST_CAP,10,b)?;
+    let raw=super::history::run(r,g,repo,&worktree_args(guard,base,true,&[],reverse),&[],LIST_CAP,10,b)?;
     super::details::accept_diff_output(&raw,&mut warnings)?;
-    let mut tracked=parse_raw_worktree(&raw.stdout,repo.format)?;
-    let stats=super::history::run(r,g,repo,&worktree_args(guard,base,false,&[]),&[],NUMSTAT_CAP,10,b)?;
+    let mut tracked=parse_ordered_raw_worktree(&raw.stdout,repo.format,reverse)?;
+    let stats=super::history::run(r,g,repo,&worktree_args(guard,base,false,&[],reverse),&[],NUMSTAT_CAP,10,b)?;
     super::details::accept_diff_output(&stats,&mut warnings)?;
     super::details::pair_numstat(&stats.stdout,&mut tracked)?;
     let mut untracked_files=Vec::new();
@@ -137,14 +145,14 @@ pub(crate) fn untracked_mode(root:&Path,path:&[u8])->Result<Option<String>,AppEr
     else if kind.is_file() {Ok(Some(if metadata.permissions().mode()&0o111!=0 {"100755".into()}else{"100644".into()}))}
     else {Ok(None)}
 }
-pub(crate) fn read_worktree_diff(r:&Runner,g:&GitExec,repo:&Repo,guard:&WorktreeGuard,base:&str,change:&super::details::NativeChange,decoder:&crate::encoding::TextDecoder,b:&Budget)->Result<(crate::types::DiffStatus,Option<String>,Vec<Warning>),AppError> {
+pub(crate) fn read_worktree_diff(r:&Runner,g:&GitExec,repo:&Repo,guard:&WorktreeGuard,base:&str,change:&super::details::NativeChange,reverse:bool,decoder:&crate::encoding::TextDecoder,b:&Budget)->Result<(crate::types::DiffStatus,Option<String>,Vec<Warning>),AppError> {
     crate::types::validate_oid(base,repo.format).map_err(|_|super::process::error(ErrorCode::InvalidOid,"Invalid uncommitted base commit ID"))?;
     let paths=change_paths(change)?;
     let mut warnings=guard.warnings().to_vec();
-    let raw=super::history::run(r,g,repo,&worktree_args(guard,base,true,&paths),&[],LIST_CAP,10,b)?;
+    let raw=super::history::run(r,g,repo,&worktree_args(guard,base,true,&paths,reverse),&[],LIST_CAP,10,b)?;
     super::details::accept_diff_output(&raw,&mut warnings)?;
-    let mut actual=parse_raw_worktree(&raw.stdout,repo.format)?;
-    let stats=super::history::run(r,g,repo,&worktree_args(guard,base,false,&paths),&[],NUMSTAT_CAP,10,b)?;
+    let mut actual=parse_ordered_raw_worktree(&raw.stdout,repo.format,reverse)?;
+    let stats=super::history::run(r,g,repo,&worktree_args(guard,base,false,&paths,reverse),&[],NUMSTAT_CAP,10,b)?;
     super::details::accept_diff_output(&stats,&mut warnings)?;
     super::details::pair_numstat(&stats.stdout,&mut actual)?;
     super::verify_selected_change(&actual,change)?;
@@ -152,10 +160,12 @@ pub(crate) fn read_worktree_diff(r:&Runner,g:&GitExec,repo:&Repo,guard:&Worktree
         return Ok((crate::types::DiffStatus::Submodule,None,warnings));
     }
     if change.additions.is_none()&&change.deletions.is_none() {return Ok((crate::types::DiffStatus::Binary,None,warnings));}
-    let mut args=worktree_args(guard,base,true,&paths);
+    let mut args=worktree_args(guard,base,true,&paths,reverse);
     args.retain(|arg|arg!="--raw"&&arg!="-z"&&arg!="--no-abbrev");
     let boundary=args.iter().position(|arg|arg=="--").ok_or_else(||malformed("Missing worktree diff boundary"))?;
-    args.splice(boundary..boundary,["-p","--unified=3","--diff-algorithm=myers","--src-prefix=a/","--dst-prefix=b/"].iter().map(OsString::from));
+    // Git swaps the configured prefixes with -R; keep a/ on the left.
+    let (src,dst)=if reverse {("--src-prefix=b/","--dst-prefix=a/")}else{("--src-prefix=a/","--dst-prefix=b/")};
+    args.splice(boundary..boundary,["-p","--unified=3","--diff-algorithm=myers",src,dst].iter().map(OsString::from));
     match super::history::run(r,g,repo,&args,&[],PATCH_CAP,15,b) {
         Err(e) if super::diff::patch_stdout_limit(&e)=>Ok((crate::types::DiffStatus::TooLarge,None,warnings)),
         Err(e)=>Err(e),

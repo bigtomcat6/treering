@@ -326,7 +326,6 @@ impl DetailsPanel {
                             &query_id,
                             &details_id,
                             &file_id,
-                            &comparison,
                             label,
                             cancel,
                         )
@@ -335,6 +334,11 @@ impl DetailsPanel {
                 );
             }
             (ChangeIdentity::Native(raw), _, _, _) => {
+                let Some(comparison) = comparison else {
+                    self.diff = DiffState::Failed("Diff comparison is no longer available.".into());
+                    cx.notify();
+                    return;
+                };
                 self.diff_slot.start(
                     &jobs,
                     cx,
@@ -541,11 +545,10 @@ impl DetailsPanel {
 
     pub(super) fn header_title(&self) -> String {
         match self.selection.as_ref().map(|key| &key.target) {
-            Some(DetailTarget::Compare { from, to }) => format!(
-                "Comparing {} → {}",
-                compare_end_label(from),
-                compare_end_label(to)
-            ),
+            Some(DetailTarget::Compare { .. }) => match &self.details {
+                DetailState::Ready(view) => format!("Comparing {}", view.target.short_label()),
+                _ => "Comparing…".to_string(),
+            },
             Some(DetailTarget::Stash { .. }) => "Stash details".to_string(),
             Some(DetailTarget::Uncommitted) => "Uncommitted changes".to_string(),
             _ => "Commit details".to_string(),
@@ -556,32 +559,13 @@ impl DetailsPanel {
     /// never rewritten: orientation is panel-local, so each click alternates and
     /// a genuinely new pair starts from the graph's old-to-new order again.
     pub(super) fn swap_compare(&mut self, cx: &mut Context<Self>) {
-        let Some((from, to)) = self
-            .state
-            .read_with(cx, |state, _| state.compare().cloned())
-        else {
-            return;
-        };
-        if matches!(from, RowTarget::Uncommitted) || matches!(to, RowTarget::Uncommitted) {
-            self.state.update(cx, |state, cx| {
-                state.post_status(
-                    "A working-tree comparison is always read from the commit to the working tree; reversing it needs core support that is not available.",
-                    crate::app_state::StatusTone::Info,
-                    cx,
-                );
-            });
-            return;
-        }
-        if matches!(from, RowTarget::Stash { .. }) || matches!(to, RowTarget::Stash { .. }) {
-            return;
-        }
-        if !matches!(from, RowTarget::Commit { .. }) || !matches!(to, RowTarget::Commit { .. }) {
+        let live = self.live_key(cx);
+        if live != self.selection
+            || !live.is_some_and(|key| matches!(key.target, DetailTarget::Compare { .. }))
+        {
             return;
         }
         self.compare_swapped = !self.compare_swapped;
-        // Force one fresh read for the new direction instead of accepting the
-        // current frame's rows.
-        self.selection = None;
         let state = self.state.clone();
         self.refresh_selection(&state, cx);
     }
@@ -789,14 +773,7 @@ fn published_page(state: &AppState) -> Option<(String, String)> {
     Some((repo.repo_id.clone(), core_graph.query_id.clone()))
 }
 
-/// Resolve one comparison into the read direction the model may request.
-///
-/// Core reads a range as `commit → commit` or `commit → working tree`; it
-/// rejects a working-tree endpoint as the old side. A commit-to-commit pair
-/// defaults to the graph's old-to-new order and flips with `swapped`. A mixed
-/// pair is always shown in the one supported direction, so the title, the file
-/// sides/status and the diff cannot disagree. Stash endpoints and two working
-/// trees have no core-readable range at all.
+/// Resolve one comparison into ordered core endpoints, without changing AppState.
 fn ordered_compare_target(
     from: &RowTarget,
     to: &RowTarget,
@@ -814,6 +791,10 @@ fn ordered_compare_target(
             from: CompareEnd::Commit { oid: commit },
             to: CompareEnd::Uncommitted,
         }),
+        direction::Direction::WorktreeToCommit { commit } => Some(DetailTarget::Compare {
+            from: CompareEnd::Uncommitted,
+            to: CompareEnd::Commit { oid: commit },
+        }),
     }
 }
 
@@ -823,19 +804,6 @@ fn row_target_end(target: &RowTarget) -> direction::End {
         RowTarget::Uncommitted => direction::End::Uncommitted,
         RowTarget::Stash { .. } => direction::End::Unsupported,
     }
-}
-
-/// Whether one stored comparison can be reversed in the UI. Core cannot read a
-/// working-tree endpoint as the old side, so the swap control is only offered
-/// for two commits.
-fn compare_can_reverse(target: &DetailTarget) -> bool {
-    matches!(
-        target,
-        DetailTarget::Compare {
-            from: CompareEnd::Commit { .. },
-            to: CompareEnd::Commit { .. },
-        }
-    )
 }
 
 fn merge_details_patch(target: &mut DetailsPatch, patch: DetailsPatch) {

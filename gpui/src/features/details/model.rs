@@ -18,8 +18,8 @@ use treering_core::git::{
 };
 use treering_core::types::{
     AppError, ChangeDetailsRequest, ChangeDetailsResult, ChangeDiffRequest, ChangeDiffResult,
-    ChangeFileStatus, ChangeStatus, ChangeTarget, CompareEnd, Comparison, ComparisonFrom,
-    ComparisonTo, DiffResult, DiffStatus, FileSide, GitCommitDetails, ResolvedChangeTarget,
+    ChangeFileStatus, ChangeSide, ChangeStatus, ChangeTarget, CompareEnd, Comparison,
+    ComparisonFrom, ComparisonTo, DiffStatus, FileSide, GitCommitDetails, ResolvedChangeTarget,
     SignatureInfo, SignatureStatus, Warning,
 };
 
@@ -38,7 +38,7 @@ pub(super) struct DetailView {
     /// The commit metadata when the target has one. A commit-to-workspace
     /// comparison and an uncommitted target have no commit metadata.
     pub commit: Option<GitCommitDetails>,
-    pub comparison: Comparison,
+    pub comparison: Option<Comparison>,
     pub changes: Vec<ChangeView>,
     pub warnings: Vec<Warning>,
     pub signature: Option<SignatureInfo>,
@@ -92,7 +92,11 @@ impl DetailView {
     /// `comparison_text`, which would print an empty hash.
     pub(super) fn comparison_label(&self) -> String {
         match &self.target {
-            ResolvedDetailTarget::Commit { .. } => comparison_text(&self.comparison),
+            ResolvedDetailTarget::Commit { .. } => self
+                .comparison
+                .as_ref()
+                .map(comparison_text)
+                .unwrap_or_default(),
             ResolvedDetailTarget::Stash {
                 base_oid,
                 untracked_oid,
@@ -186,10 +190,8 @@ pub(super) enum ChangeIdentity {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct DiffData {
-    pub result: DiffResult,
-    /// Display-only context for the diff header. The exact comparison used by
-    /// the read stays in `result.comparison`; this label describes targets
-    /// such as the working tree that `Comparison` cannot represent.
+    pub result: ChangeDiffResult,
+    /// Display-only context from the resolved details target.
     pub label: String,
     pub lines: Vec<DiffLine>,
 }
@@ -318,7 +320,7 @@ pub(super) fn load_details(
             oid: details.commit.hash.clone(),
         },
         commit: Some(details.commit),
-        comparison: details.comparison,
+        comparison: Some(details.comparison),
         changes,
         warnings,
         signature,
@@ -345,12 +347,28 @@ pub(super) fn load_diff(
     if cancel.is_cancelled() {
         return Err(CANCELLED.into());
     }
-    let lines = result.patch.as_deref().map(parse_patch).unwrap_or_default();
-    Ok(DiffData {
-        label: comparison_text(&result.comparison),
-        result,
-        lines,
-    })
+    let label = comparison_text(&result.comparison);
+    Ok(diff_data(
+        ChangeDiffResult {
+            from: result.from.map(legacy_diff_side),
+            to: result.to.map(legacy_diff_side),
+            status: result.status,
+            patch: result.patch,
+            warnings: result.warnings,
+        },
+        label,
+    ))
+}
+
+fn legacy_diff_side(side: FileSide) -> ChangeSide {
+    ChangeSide {
+        display_path: side.display_path,
+        display_components: side.display_components,
+        path_encoding: side.path_encoding,
+        mode: side.mode,
+        object_kind: side.object_kind,
+        object_oid: Some(side.object_oid),
+    }
 }
 
 /// Read one change target through the retained core query. The signature is
@@ -399,67 +417,6 @@ fn resolved_detail_target(target: ResolvedChangeTarget) -> ResolvedDetailTarget 
     }
 }
 
-/// The comparison for one resolved target. A commit target uses the commit's
-/// first parent (or the empty tree for a root); a stash uses its recorded base;
-/// an uncommitted target and a compare target have no single first parent, so
-/// they keep the left endpoint. This value is display-only: every diff read
-/// uses the core-bound details/file identity.
-fn detail_comparison(target: &ResolvedDetailTarget, result: &ChangeDetailsResult) -> Comparison {
-    let commit_oid = result
-        .commit
-        .as_ref()
-        .map(|commit| commit.hash.clone())
-        .unwrap_or_default();
-    match target {
-        ResolvedDetailTarget::Commit { .. } | ResolvedDetailTarget::Stash { .. } => {
-            match result
-                .commit
-                .as_ref()
-                .and_then(|commit| commit.parents.first())
-            {
-                Some(parent) => Comparison {
-                    from: ComparisonFrom::Commit {
-                        oid: parent.clone(),
-                    },
-                    to: ComparisonTo::Commit {
-                        oid: commit_oid.clone(),
-                    },
-                    parent_index: None,
-                },
-                None => Comparison {
-                    from: ComparisonFrom::EmptyTree,
-                    to: ComparisonTo::Commit {
-                        oid: commit_oid.clone(),
-                    },
-                    parent_index: None,
-                },
-            }
-        }
-        ResolvedDetailTarget::Uncommitted { head_oid } => Comparison {
-            from: ComparisonFrom::Commit {
-                oid: head_oid.clone(),
-            },
-            to: ComparisonTo::Commit {
-                oid: head_oid.clone(),
-            },
-            parent_index: None,
-        },
-        ResolvedDetailTarget::Compare { from, to } => Comparison {
-            from: match from {
-                CompareEnd::Commit { oid } => ComparisonFrom::Commit { oid: oid.clone() },
-                CompareEnd::Uncommitted => ComparisonFrom::EmptyTree,
-            },
-            to: match to {
-                CompareEnd::Commit { oid } => ComparisonTo::Commit { oid: oid.clone() },
-                CompareEnd::Uncommitted => ComparisonTo::Commit {
-                    oid: commit_oid.clone(),
-                },
-            },
-            parent_index: None,
-        },
-    }
-}
-
 fn detail_view_from_core(result: ChangeDetailsResult) -> Result<DetailView, String> {
     let target = resolved_detail_target(result.target.clone());
     let commit = result.commit.as_ref().map(|commit| GitCommitDetails {
@@ -471,7 +428,16 @@ fn detail_view_from_core(result: ChangeDetailsResult) -> Result<DetailView, Stri
         body: commit.body.clone(),
         date: commit.author_date,
     });
-    let comparison = detail_comparison(&target, &result);
+    let comparison = commit.as_ref().map(|commit| Comparison {
+        from: match commit.parents.first() {
+            Some(oid) => ComparisonFrom::Commit { oid: oid.clone() },
+            None => ComparisonFrom::EmptyTree,
+        },
+        to: ComparisonTo::Commit {
+            oid: commit.hash.clone(),
+        },
+        parent_index: None,
+    });
     let changes = result
         .files
         .iter()
@@ -541,7 +507,6 @@ pub(super) fn load_session_diff(
     query_id: &str,
     details_id: &str,
     file_id: &str,
-    comparison: &Comparison,
     label: String,
     cancel: CancelToken,
 ) -> Result<DiffData, String> {
@@ -557,31 +522,16 @@ pub(super) fn load_session_diff(
             cancel,
         )
         .map_err(|error| error.message)?;
-    diff_data_from_core(result, comparison, label)
+    Ok(diff_data(result, label))
 }
 
-fn diff_data_from_core(
-    result: ChangeDiffResult,
-    comparison: &Comparison,
-    label: String,
-) -> Result<DiffData, String> {
+fn diff_data(result: ChangeDiffResult, label: String) -> DiffData {
     let lines = result.patch.as_deref().map(parse_patch).unwrap_or_default();
-    Ok(DiffData {
-        result: DiffResult {
-            comparison: comparison.clone(),
-            from: result
-                .from
-                .as_ref()
-                .map(core_side_to_file_side)
-                .transpose()?,
-            to: result.to.as_ref().map(core_side_to_file_side).transpose()?,
-            status: result.status,
-            patch: result.patch,
-            warnings: result.warnings,
-        },
+    DiffData {
+        result,
         label,
         lines,
-    })
+    }
 }
 
 pub(super) fn short_oid(oid: &str) -> &str {
@@ -921,10 +871,13 @@ pub(super) fn diff_note(diff: &DiffData) -> Option<DiffNote> {
     }
 }
 
-pub(super) fn side_meta(side: &FileSide) -> String {
+pub(super) fn side_meta(side: &ChangeSide) -> String {
     let kind = match side.object_kind {
         treering_core::types::ObjectKind::Blob => "blob",
         treering_core::types::ObjectKind::Gitlink => "gitlink",
     };
-    format!("mode {} · {kind} {}", side.mode, side.object_oid)
+    match &side.object_oid {
+        Some(oid) => format!("mode {} · {kind} {oid}", side.mode),
+        None => format!("mode {} · {kind}", side.mode),
+    }
 }
