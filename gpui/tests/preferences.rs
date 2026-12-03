@@ -1,9 +1,10 @@
 //! Mounted coverage for the preferences panel and About.
 //!
-//! Most cases build the panel through the feature's injectable seam. One case
-//! renders the real `WindowView` with the production registration, proving the
-//! Cmd+, open/focus path, the typed About request and coexistence with the
-//! existing actions overlay.
+//! Most cases build the panel through the feature's injectable seam. Two cases
+//! render the real `WindowView` with the production registration: a session-less
+//! window proves the Cmd+, open/focus path, the typed About request and
+//! coexistence with the existing actions overlay, while a writable
+//! session-backed window proves the restore confirmation's keyboard ownership.
 //!
 //! Every test builds a fresh temporary HOME/data directory and no saved
 //! preferences file. Run with DISPLAY and WAYLAND_DISPLAY unset.
@@ -1384,21 +1385,14 @@ fn mounted_window_opens_preferences_and_keeps_the_actions_overlay_usable(
     );
     assert_no_context_target(cx, &target_rx, "preferences open after dismissing actions");
 
-    // The restore confirmation is another keyboard-owning layer inside this
-    // panel: the find shortcut must not steal its focus either.
-    click(cx, "preferences-restore-timeline");
-    wait_for_selector(cx, "preferences-restore-dialog-panel", "restore dialog");
-    let restore_focus = cx
-        .update(|window, cx| window.focused(cx))
-        .expect("restore confirmation owns focus");
-    cx.simulate_keystrokes("secondary-f");
-    redraw(cx);
-    assert_eq!(
-        cx.update(|window, cx| window.focused(cx)),
-        Some(restore_focus),
-        "the find shortcut must not steal focus from the restore confirmation"
+    // This window has no application session, so the panel is read-only and
+    // deliberately offers no Restore defaults action. The restore
+    // confirmation's focus contract is covered by the writable mounted case
+    // below.
+    assert!(
+        state.read_with(cx, |state, _| state.session().is_none()),
+        "the no-session fixture must stay read-only"
     );
-    click(cx, "preferences-restore-dialog-cancel");
 
     // Escape reaches that still-open preferences layer and closes it; the
     // same row becomes reachable again, proving the closed layer contributes
@@ -1429,4 +1423,65 @@ fn mounted_window_opens_preferences_and_keeps_the_actions_overlay_usable(
     // Escape closes the About panel.
     cx.simulate_keystrokes("escape");
     wait_for_focus(cx, &graph_focus, "focus restored after About panel");
+}
+
+/// Writable production-registration fixture for the restore confirmation.
+///
+/// The mounted case above has no application session, so its preferences panel
+/// is deliberately read-only and renders no Restore defaults action. This case
+/// supplies a writable session through the production launch path and proves
+/// the same keyboard-owning layer contract inside the restore confirmation.
+#[gpui::test]
+fn writable_mounted_window_restore_confirmation_keeps_the_find_shortcut_out(
+    cx: &mut TestAppContext,
+) {
+    let temp = TempDir::new("mounted-restore");
+    let session = CoreSession::open_in(temp.0.join("data")).expect("fresh writable session");
+    assert_eq!(session.storage_mode(), StorageMode::Writable);
+    let jobs = Jobs::default();
+    let (window, cx) = cx.add_window_view(|window, cx| {
+        WindowView::new_launch_with_session(None, session.clone(), jobs.clone(), window, cx)
+    });
+    let state = window.read_with(cx, |view, _| view.state());
+    assert!(state.read_with(cx, |state, _| state.session().is_some()));
+    let graph_focus = cx
+        .update(|window, cx| window.focused(cx))
+        .expect("the graph owns initial keyboard focus");
+
+    // The writable production window renders the gear and the editable
+    // Timeline panel, including its Restore defaults action.
+    wait_for_selector(cx, "find-preferences", "production preferences gear");
+    click(cx, "find-preferences");
+    let panel_focus =
+        wait_for_focus_change(cx, Some(&graph_focus), "writable preferences focus");
+    wait_for_selector(
+        cx,
+        "preferences-restore-timeline",
+        "writable Timeline restore action",
+    );
+
+    // The restore confirmation is a keyboard-owning layer inside this panel:
+    // the configured find shortcut must not steal its focus.
+    click(cx, "preferences-restore-timeline");
+    wait_for_selector(cx, "preferences-restore-dialog-panel", "restore dialog");
+    let restore_focus = cx
+        .update(|window, cx| window.focused(cx))
+        .expect("restore confirmation owns focus");
+    cx.simulate_keystrokes("secondary-f");
+    redraw(cx);
+    assert_eq!(
+        cx.update(|window, cx| window.focused(cx)),
+        Some(restore_focus),
+        "the find shortcut must not steal focus from the restore confirmation"
+    );
+
+    // Cancel returns the keyboard to the still-visible panel; a single Escape
+    // then closes it and restores the graph focus.
+    click(cx, "preferences-restore-dialog-cancel");
+    redraw(cx);
+    wait_for_focus(cx, &panel_focus, "restore cancel returns focus to the panel");
+    cx.simulate_keystrokes("escape");
+    wait_for_focus(cx, &graph_focus, "focus restored after writable preferences panel");
+    jobs.join_after_exit();
+    session.shutdown();
 }
