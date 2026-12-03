@@ -3559,6 +3559,17 @@ impl ProjectTreePanel {
         else {
             return;
         };
+        // A derived sort is a view over the same identities. A drag cannot
+        // define an order while Name/FullPath decides the sequence, and it
+        // must never flip the stored mode to Manual as a side effect.
+        if self.repository_sort_for(project) != RepoSort::Manual {
+            self.set_notice(
+                "Switch this project to Manual sort before dragging repositories.",
+                Tone::Info,
+                cx,
+            );
+            return;
+        }
         let mut visible: Vec<String> = self
             .visible_repositories(tree, project)
             .into_iter()
@@ -3598,6 +3609,14 @@ impl ProjectTreePanel {
         else {
             return;
         };
+        if self.repository_sort_for(project) != RepoSort::Manual {
+            self.set_notice(
+                "Switch this project to Manual sort before reordering repositories.",
+                Tone::Info,
+                cx,
+            );
+            return;
+        }
         let mut visible: Vec<String> = self
             .visible_repositories(tree, project)
             .into_iter()
@@ -3643,6 +3662,23 @@ impl ProjectTreePanel {
             );
             return;
         }
+        let Some(project) = self
+            .projects
+            .iter()
+            .find(|project| project.project_id == project_id)
+        else {
+            return;
+        };
+        // Reordering only defines the Manual sequence. A derived mode keeps
+        // its stored mode and never rewrites it as a reorder side effect.
+        if self.repository_sort_for(project) != RepoSort::Manual {
+            self.set_notice(
+                "Switch this project to Manual sort before reordering repositories.",
+                Tone::Info,
+                cx,
+            );
+            return;
+        }
         let Some(tree) = self.trees.get(project_id) else {
             return;
         };
@@ -3666,14 +3702,6 @@ impl ProjectTreePanel {
                 }
             })
             .collect();
-        let Some(project_path) = self
-            .projects
-            .iter()
-            .find(|project| project.project_id == project_id)
-            .map(|project| project.display_path.clone())
-        else {
-            return;
-        };
         if order
             == tree
                 .repositories
@@ -3686,50 +3714,30 @@ impl ProjectTreePanel {
         let Some(backend) = self.backend.clone() else {
             return;
         };
+        // The mode file already says Manual here; only the order is written.
+        // A rejected order therefore leaves the stored mode untouched.
         let id = project_id.to_string();
         self.state_inflight = true;
         self.menu = None;
         self.notice = None;
-        // Reordering is the Manual mode by definition; the mode write and the
-        // order write share one serialized worker.
-        let previous_sort = self.sorts.get(&project_path).copied();
-        self.sorts.insert(project_path.clone(), RepoSort::Manual);
-        self.sorts_epoch = self.sorts_epoch.wrapping_add(1);
         let jobs = self.app.read_with(cx, |state, _| state.jobs());
-        let sort_key = project_path.clone();
-        let callback_key = project_path.clone();
         self.state_slot.start(
             &jobs,
             cx,
-            move |_| {
-                backend.set_sidebar_sort(&sort_key, RepoSort::Manual)?;
-                backend.reorder_repositories(&id, &order)
-            },
+            move |_| backend.reorder_repositories(&id, &order),
             move |panel, result, cx| {
                 panel.state_inflight = false;
                 match result {
                     Ok(Ok(snapshot)) => {
                         panel.adopt_snapshot(snapshot, cx);
                     }
-                    Ok(Err(error)) => {
-                        if let Some(previous) = previous_sort {
-                            panel.sorts.insert(callback_key.clone(), previous);
-                        } else {
-                            panel.sorts.remove(&callback_key);
-                        }
-                        panel.set_notice(
-                            format!("Could not save the repository order: {}", error.message),
-                            Tone::Error,
-                            cx,
-                        );
-                    }
+                    Ok(Err(error)) => panel.set_notice(
+                        format!("Could not save the repository order: {}", error.message),
+                        Tone::Error,
+                        cx,
+                    ),
                     Err(JobError::Shutdown) => {}
                     Err(error) => {
-                        if let Some(previous) = previous_sort {
-                            panel.sorts.insert(callback_key.clone(), previous);
-                        } else {
-                            panel.sorts.remove(&callback_key);
-                        }
                         let text = job_error(error);
                         panel.set_notice(text, Tone::Error, cx);
                     }

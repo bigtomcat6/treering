@@ -2043,3 +2043,105 @@ fn search_discovers_hidden_rows_in_matching_collapsed_projects(cx: &mut TestAppC
         "a matching hidden repository inside a collapsed project is discovered"
     );
 }
+
+#[gpui::test]
+fn repository_reorder_is_refused_in_derived_sort_modes_without_a_mode_write(
+    cx: &mut TestAppContext,
+) {
+    let store = Fake::store();
+    let backend = Fake::instance(store);
+    let fake = backend.clone();
+    let state = state_for(cx);
+    let (panel, cx) = mount_panel(cx, state, backend.clone());
+    load(cx, &panel);
+    wait_for(cx, &panel, |panel| panel.state_settled());
+
+    for expected in [project_tree::RepoSort::Name] {
+        right_click(cx, "treering-project-tree-project-project_b");
+        click(cx, "treering-project-tree-sort-name-project_b");
+        wait_for(cx, &panel, |panel| {
+            panel.repository_sort("project_b") == expected && panel.state_settled()
+        });
+        let before = panel.read_with(cx, |panel, _| panel.visible_repository_ids("project_b"));
+        let writes = fake.sort_writes.load(Ordering::SeqCst);
+        assert!(
+            writes > 0,
+            "the explicit sort transition still writes the mode file"
+        );
+
+        // Select the repository row, then try to reorder it. Name is a
+        // derived view, not an order, so this must be refused.
+        right_click(cx, "treering-project-tree-repo-project_b-repo_b2");
+        wait_for(cx, &panel, |panel| {
+            panel.selected_row_is_repository("project_b", "repo_b2")
+        });
+        cx.simulate_keystrokes("alt-up");
+        wait_for(cx, &panel, |panel| panel.state_settled());
+        assert_eq!(
+            panel.read_with(cx, |panel, _| panel.visible_repository_ids("project_b")),
+            before,
+            "a derived sort mode must not produce a different repository order"
+        );
+        assert_eq!(
+            panel.read_with(cx, |panel, _| panel.repository_sort("project_b")),
+            expected,
+            "the derived mode is unchanged"
+        );
+        assert_eq!(
+            fake.sort_writes.load(Ordering::SeqCst),
+            writes,
+            "refused reorder must not rewrite the stored mode"
+        );
+        assert!(
+            panel.read_with(cx, |panel, _| panel
+                .notice_text_for_test()
+                .is_some_and(|text| text.contains("Manual"))),
+            "the refusal must explain that reordering needs Manual mode"
+        );
+    }
+
+    // Dragging in derived mode is refused the same way.
+    right_click(cx, "treering-project-tree-project-project_b");
+    click(cx, "treering-project-tree-sort-full-path-project_b");
+    wait_for(cx, &panel, |panel| {
+        panel.repository_sort("project_b") == project_tree::RepoSort::FullPath && panel.state_settled()
+    });
+    let before = panel.read_with(cx, |panel, _| panel.visible_repository_ids("project_b"));
+    let from = cx
+        .debug_bounds("treering-project-tree-repo-project_b-repo_b2")
+        .expect("source repository");
+    let to = cx
+        .debug_bounds("treering-project-tree-repo-project_b-repo_b1")
+        .expect("target repository");
+    cx.simulate_mouse_down(
+        point(from.origin.x + px(8.0), from.origin.y + px(8.0)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    cx.simulate_mouse_move(
+        point(from.origin.x + px(8.0), from.origin.y + px(16.0)),
+        Some(MouseButton::Left),
+        Modifiers::none(),
+    );
+    cx.simulate_mouse_move(
+        point(to.origin.x + px(8.0), to.origin.y + px(8.0)),
+        Some(MouseButton::Left),
+        Modifiers::none(),
+    );
+    cx.simulate_mouse_up(
+        point(to.origin.x + px(8.0), to.origin.y + px(8.0)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    wait_for(cx, &panel, |panel| panel.state_settled());
+    assert_eq!(
+        panel.read_with(cx, |panel, _| panel.visible_repository_ids("project_b")),
+        before,
+        "a drag in a derived mode must not reorder rows"
+    );
+    assert_eq!(
+        panel.read_with(cx, |panel, _| panel.repository_sort("project_b")),
+        project_tree::RepoSort::FullPath,
+        "the drag must not silently switch to Manual"
+    );
+}
