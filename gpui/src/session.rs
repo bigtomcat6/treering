@@ -27,7 +27,7 @@ use treering_core::askpass::AskpassBroker;
 use treering_core::exec::UserEnv;
 use treering_core::git::{DiscoveryEnv, Runner};
 use treering_core::notice::{Notice, Notifier};
-use treering_core::service::Service;
+use treering_core::service::{Service, SettingsWriteError};
 use treering_core::types::{
     AppError, GetSettingsRequest, Preferences, PreferencesPatch, SettingsResult,
     UpdateSettingsRequest,
@@ -315,6 +315,15 @@ impl CoreSession {
         &self,
         patch: PreferencesPatch,
     ) -> Result<(Preferences, Option<String>), SessionError> {
+        self.update_preferences_with_outcome(patch)
+            .map_err(|failure| SessionError::Storage(failure.error.message))
+    }
+
+    /// Save as above, retaining the store's per-attempt replacement verdict.
+    pub fn update_preferences_with_outcome(
+        &self,
+        patch: PreferencesPatch,
+    ) -> Result<(Preferences, Option<String>), SettingsWriteError> {
         self.update_preferences_with(patch, || {})
     }
 
@@ -322,7 +331,7 @@ impl CoreSession {
         &self,
         patch: PreferencesPatch,
         before_store: impl FnOnce(),
-    ) -> Result<(Preferences, Option<String>), SessionError> {
+    ) -> Result<(Preferences, Option<String>), SettingsWriteError> {
         // Serialize writes and cache publication, but never hold the cache
         // lock across store I/O: foreground adoption reads only this cache.
         let _writer = self.preferences_writer.lock().unwrap_or_else(|p| p.into_inner());
@@ -330,7 +339,7 @@ impl CoreSession {
             before_store();
             let saved = self
                 .service
-                .update_settings(UpdateSettingsRequest {
+                .update_settings_with_outcome(UpdateSettingsRequest {
                     request_id: "session-save".into(),
                     changes: patch,
                 });
@@ -339,11 +348,13 @@ impl CoreSession {
                     self.cache_preferences(saved.preferences.clone());
                     Ok((saved.preferences, None))
                 }
-                Err(error) => {
-                    // A failed directory sync can still have committed the
-                    // replacement. Core's effective snapshot decides.
-                    let _ = self.reload_preferences_locked();
-                    Err(SessionError::Storage(error.message))
+                Err(failure) => {
+                    // Publish only this attempt's actual replacement, still
+                    // under the same writer lock. A rejection has no update.
+                    if let Some(replacement) = &failure.replacement {
+                        self.cache_preferences(replacement.as_ref().clone());
+                    }
+                    Err(failure)
                 }
             }
         } else {

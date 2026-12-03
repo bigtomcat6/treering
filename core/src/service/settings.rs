@@ -40,6 +40,21 @@ fn read_only() -> AppError {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum UserEnvSource { Process, Fixed }
 
+/// In-process failure verdict for one settings save, not part of the wire API.
+#[derive(Debug)]
+pub struct SettingsWriteError {
+    pub error: AppError,
+    /// Present only if this attempt replaced the file but could not confirm
+    /// durability. Captured from the same locked store as the write verdict.
+    pub replacement: Option<Box<Preferences>>,
+}
+
+impl From<AppError> for SettingsWriteError {
+    fn from(error: AppError) -> Self {
+        Self { error, replacement: None }
+    }
+}
+
 impl Service {
     /// Binds the data directory, creating it (0700) when missing, and opens the
     /// native preference store. A second bind is rejected.
@@ -113,6 +128,10 @@ impl Service {
     }
 
     pub fn update_settings(&self, req: UpdateSettingsRequest) -> Result<SettingsResult, AppError> {
+        self.update_settings_with_outcome(req).map_err(|failure| failure.error)
+    }
+
+    pub fn update_settings_with_outcome(&self, req: UpdateSettingsRequest) -> Result<SettingsResult, SettingsWriteError> {
         // Reject every typed value before preparing a scan-generation change or
         // touching the file. The commit coordinator serializes tree state
         // changes, scan admission and depth-changing preference saves. Lock
@@ -120,7 +139,7 @@ impl Service {
         // settings and tree.
         validate_patch(&req.changes)?;
         let _commit = self.tree.commit.lock().unwrap_or_else(|p| p.into_inner());
-        if self.is_project_tree_read_only() { return Err(read_only()); }
+        if self.is_project_tree_read_only() { return Err(read_only().into()); }
         let requested_depth = requested_scan_depth(&req.changes);
         let old_depth = {
             let binding = self.settings.lock().unwrap_or_else(|p| p.into_inner());
@@ -146,8 +165,13 @@ impl Service {
         if committed && depth_plan.is_some() && new_depth != old_depth {
             self.tree.apply_depth_change(depth_plan.expect("checked depth plan"));
         }
-        outcome?;
-        Ok(result)
+        match outcome {
+            Ok(()) => Ok(result),
+            Err(error) => Err(SettingsWriteError {
+                error,
+                replacement: committed.then(|| Box::new(result.preferences)),
+            }),
+        }
     }
 
     /// Current preferences snapshot; defaults when the data directory is not bound.
@@ -243,6 +267,35 @@ mod tests {
     fn read_depth(service: &Service) -> u8 {
         service.get_settings(GetSettingsRequest { request_id: "get".into() }).unwrap()
             .preferences.discovery.scan_depth
+    }
+
+    #[test]
+    fn settings_write_outcome_tracks_this_attempt_not_an_equal_or_later_value() {
+        let data = TestRepo::empty();
+        let service = Service::new(Runner::new(), env());
+        service.bind_data_dir(data.root.clone()).unwrap();
+        let save = |scan_depth| service.update_settings_with_outcome(UpdateSettingsRequest {
+            request_id: "depth".into(),
+            changes: PreferencesPatch {
+                discovery: Some(DiscoveryPatch { scan_depth: Some(scan_depth) }),
+                ..PreferencesPatch::default()
+            },
+        });
+
+        save(5).unwrap();
+        crate::store::fail_next_save_before_rename();
+        let rejected = save(5).unwrap_err();
+        assert_eq!(read_depth(&service), 5);
+        assert_eq!(rejected.error.code, ErrorCode::StorageFailed);
+        assert!(rejected.replacement.is_none());
+
+        crate::store::fail_next_directory_sync();
+        let sync_failed = save(7).unwrap_err();
+        assert_eq!(sync_failed.error.code, ErrorCode::StorageFailed);
+        assert_eq!(read_depth(&service), 7);
+        save(9).unwrap();
+        assert_eq!(sync_failed.replacement.unwrap().discovery.scan_depth, 7);
+        assert_eq!(read_depth(&service), 9);
     }
 
     #[test]

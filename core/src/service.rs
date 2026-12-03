@@ -22,6 +22,7 @@ mod repo_names;
 mod settings;
 use crate::settings::SettingsState;
 use settings::UserEnvSource;
+pub use settings::SettingsWriteError;
 pub use project_tree::TreeScanLease;
 #[cfg(debug_assertions)]
 pub use project_tree::test_support as project_tree_test_support;

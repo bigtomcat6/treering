@@ -2,13 +2,11 @@
 //! confirmed core snapshot every control is reconciled against.
 //!
 //! The panel owns only its widgets and queue. It writes one sparse patch at a
-//! time through [`CoreSession::update_preferences`]; on the foreground it adopts
-//! the newest confirmed values once through [`AppState::adopt_session_preferences`].
-//! A failed write never publishes a captured snapshot back into the shared
-//! session: the writer re-reads the store on its own thread and the foreground
-//! only reads the confirmed cache. The affected control is reconciled from that
-//! authoritative state, the failure disposition stays visible for unrelated
-//! saves, and the patch is never retried silently.
+//! time through [`CoreSession::update_preferences_with_outcome`]; the foreground
+//! adopts the latest confirmed values through [`AppState::adopt_session_preferences`].
+//! A failed write reports whether that attempt replaced the file; the foreground
+//! only reads the session's confirmed cache. The failure disposition stays
+//! visible for unrelated saves, and the patch is never retried silently.
 
 use std::cell::Cell;
 use std::collections::VecDeque;
@@ -56,20 +54,12 @@ pub(crate) enum FailureDisposition {
     ReplacedDurabilityUnconfirmed,
 }
 
-/// One side of the writer seam. Tests inject this seam to emulate committed,
-/// pre-commit and session-less failures without touching the native store.
-#[derive(Clone)]
+/// Worker verdict only: confirmed values stay in the writer-ordered cache.
 pub(crate) enum WriteOutcome {
-    Saved(Preferences),
-    /// The write was reported as failed. `authoritative` is the value the
-    /// writer verified by reading the store back on its own thread: the
-    /// committed replacement for a post-rename durability failure, or the
-    /// unchanged value for a pre-commit failure. The foreground must never
-    /// publish this captured snapshot back into the shared session.
+    Saved,
     Failed {
         message: String,
         disposition: FailureDisposition,
-        authoritative: Preferences,
     },
 }
 
@@ -85,6 +75,7 @@ pub(crate) struct Controls {
     pub(crate) restore: Vec<(Section, FocusHandle)>,
     pub(crate) close: FocusHandle,
     pub(crate) confirm: Option<Entity<ConfirmDialog>>,
+    _choice_focus_subscriptions: Vec<Subscription>,
 }
 
 struct QueuedSave {
@@ -179,7 +170,7 @@ impl PreferencesPanel {
         let focus = cx.focus_handle();
         let window_handle = window.window_handle();
         let syncing = Rc::new(Cell::new(false));
-        let controls = Controls::build(&confirmed, &syncing, cx);
+        let controls = Controls::build(&confirmed, &syncing, window, cx);
 
         let observer_state = state.clone();
         let state_subscription = cx.subscribe(
@@ -355,9 +346,10 @@ impl PreferencesPanel {
         // the visible section. A stale open flag on a hidden row must never
         // swallow Escape; switching sections closes those dropdowns.
         let dropdown_owns_escape = self.controls.choices.iter().any(|(field, select)| {
+            let select = select.read(cx);
             field.section() == self.section
-                && select.read(cx).is_open()
-                && select.read(cx).focus_handle().is_focused(window)
+                && select.is_open()
+                && select.focus_handle().contains_focused(window, cx)
         });
         if dropdown_owns_escape {
             return false;
@@ -545,30 +537,16 @@ impl PreferencesPanel {
         }
         self.saving = false;
         match result {
-            Ok(WriteOutcome::Saved(preferences)) => {
-                // Adopt the verified authoritative committed state exactly once.
-                if !self.adopt_authoritative(cx) {
-                    self.confirmed = preferences;
-                }
+            Ok(WriteOutcome::Saved) => {
+                self.adopt_authoritative(cx);
                 self.clear_error(field);
                 self.apply_display(cx);
                 if self.queue.is_empty() {
                     self.mark_all();
                 }
             }
-            Ok(WriteOutcome::Failed {
-                message,
-                disposition,
-                authoritative,
-            }) => {
-                // The writer never publishes its captured snapshot back into
-                // the shared session: on main the session reloads its own
-                // authoritative cache under the writer lock before returning.
-                // The foreground only reads that cache (no disk I/O), so a
-                // newer writer's state cannot be overwritten here.
-                if !self.adopt_authoritative(cx) {
-                    self.confirmed = authoritative;
-                }
+            Ok(WriteOutcome::Failed { message, disposition }) => {
+                self.adopt_authoritative(cx);
                 self.set_error(field, message, disposition);
                 self.apply_display(cx);
                 if self.queue.is_empty() {
@@ -581,8 +559,8 @@ impl PreferencesPanel {
                     JobError::Disconnected => "Settings worker stopped without a result.".into(),
                     JobError::Shutdown => "Settings saving stopped during shutdown.".into(),
                 };
-                // A slot failure is not a store verdict: the confirmed cache is
-                // still the last known state and nothing was replaced.
+                // A slot failure has no store verdict. Keep the last confirmed
+                // preferences; do not claim a replacement.
                 self.adopt_authoritative(cx);
                 self.set_error(field, message, FailureDisposition::NotSaved);
                 self.apply_display(cx);
@@ -596,14 +574,11 @@ impl PreferencesPanel {
         cx.notify();
     }
 
-    fn adopt_authoritative(&mut self, cx: &mut Context<Self>) -> bool {
+    fn adopt_authoritative(&mut self, cx: &mut Context<Self>) {
         if self.app.read_with(cx, |state, _| state.session().is_some()) {
             self.app
                 .update(cx, |state, cx| state.adopt_session_preferences(cx));
             self.confirmed = self.app.read_with(cx, |state, _| state.preferences());
-            true
-        } else {
-            false
         }
     }
 
@@ -962,35 +937,18 @@ fn session_writer(session: Option<Arc<CoreSession>>) -> SaveFn {
                     "Preferences are read-only because this window has no application session."
                         .into(),
                 disposition: FailureDisposition::NotSaved,
-                authoritative: Preferences::default(),
             };
         };
-        match session.update_preferences(patch.clone()) {
-            Ok((preferences, _warning)) => WriteOutcome::Saved(preferences),
-            Err(error) => {
-                // Main's session reloads the authoritative cache under its
-                // writer lock before returning this error, so this is the
-                // newest confirmed snapshot; no foreground caller reads disk.
-                let authoritative = session.preferences();
-                // Interim disposition, derived only from the authoritative
-                // snapshot: if applying this patch there is already a no-op,
-                // the replacement (or an identical concurrent value) landed
-                // and only power-loss durability is unconfirmed. Otherwise the
-                // attempt changed nothing. A typed writer verdict is still the
-                // correct home for this distinction.
-                let mut candidate = authoritative.clone();
-                candidate.apply_patch(&patch);
-                let disposition = if candidate == authoritative {
+        match session.update_preferences_with_outcome(patch) {
+            Ok(_) => WriteOutcome::Saved,
+            Err(failure) => WriteOutcome::Failed {
+                message: failure.error.message,
+                disposition: if failure.replacement.is_some() {
                     FailureDisposition::ReplacedDurabilityUnconfirmed
                 } else {
                     FailureDisposition::NotSaved
-                };
-                WriteOutcome::Failed {
-                    message: error.message().to_string(),
-                    disposition,
-                    authoritative,
-                }
-            }
+                },
+            },
         }
     })
 }
@@ -1005,6 +963,7 @@ impl Controls {
     fn build(
         confirmed: &Preferences,
         syncing: &Rc<Cell<bool>>,
+        window: &mut Window,
         cx: &mut Context<PreferencesPanel>,
     ) -> Self {
         let mut bools = Vec::with_capacity(BoolField::ALL.len());
@@ -1015,6 +974,16 @@ impl Controls {
         for field in ChoiceField::ALL {
             choices.push((field, select(field, confirmed, syncing, cx)));
         }
+        let choice_focus_subscriptions = choices
+            .iter()
+            .map(|(_, select)| {
+                select.update(cx, |select, cx| {
+                    cx.on_focus_out(&select.focus_handle(), window, |select, _, _, cx| {
+                        select.close(cx);
+                    })
+                })
+            })
+            .collect();
         let mut ints = Vec::with_capacity(IntField::ALL.len());
         for field in IntField::ALL {
             ints.push((field, stepper(field, confirmed, syncing, cx)));
@@ -1035,6 +1004,7 @@ impl Controls {
             restore,
             close: cx.focus_handle(),
             confirm: None,
+            _choice_focus_subscriptions: choice_focus_subscriptions,
         }
     }
 }

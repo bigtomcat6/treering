@@ -938,13 +938,11 @@ fn pre_commit_failure_rolls_back_without_claiming_a_replacement(cx: &mut TestApp
         cx.new(|cx| AppState::new_launch_with_session(None, session.clone(), jobs.clone(), cx));
     let calls = Arc::new(AtomicUsize::new(0));
     let counted = calls.clone();
-    let writer_session = session.clone();
     let writer: SaveFn = Arc::new(move |_patch| {
         counted.fetch_add(1, Ordering::SeqCst);
         WriteOutcome::Failed {
             message: "simulated pre-commit failure".into(),
             disposition: FailureDisposition::NotSaved,
-            authoritative: writer_session.preferences(),
         }
     });
     let (panel, cx) = cx.add_window_view(|window, cx| {
@@ -979,6 +977,46 @@ fn pre_commit_failure_rolls_back_without_claiming_a_replacement(cx: &mut TestApp
 }
 
 #[gpui::test]
+fn rejected_save_does_not_claim_a_prior_writers_equal_value(cx: &mut TestAppContext) {
+    let (temp, session, state, panel, cx) = harness(cx, "equal-prior-write", unknown_about());
+    open(&panel, Section::Paging, cx);
+
+    // Another preferences owner saves the same value before the panel submits
+    // its still-unconfirmed edit. Changing the file bytes forces the panel's
+    // real store attempt to reject before rename, regardless of permissions.
+    let prior = treering_core::types::PagingPatch {
+        initial_count: Some(2_500),
+        ..Default::default()
+    };
+    session
+        .update_preferences(PreferencesPatch {
+            paging: Some(prior),
+            ..Default::default()
+        })
+        .unwrap();
+    let file = preferences_file(&temp);
+    let mut edited = fs::read(&file).unwrap();
+    edited.push(b'\n');
+    fs::write(&file, &edited).unwrap();
+
+    panel.update(cx, |panel, cx| {
+        panel.set_int_for_test(IntField::PagingInitial, 2_500, cx)
+    });
+    settle(&panel, cx);
+    assert_eq!(fs::read(file).unwrap(), edited);
+    assert_eq!(
+        state.read_with(cx, |state, _| state.preferences().paging.initial_count),
+        2_500,
+        "the prior writer's confirmed value remains visible"
+    );
+    assert_eq!(
+        panel_error_disposition(&panel, cx, "paging.initialCount"),
+        Some(FailureDisposition::NotSaved),
+        "an equal value does not mean this attempt replaced the file"
+    );
+}
+
+#[gpui::test]
 fn post_commit_failure_adopts_the_authoritative_value_without_a_second_write(
     cx: &mut TestAppContext,
 ) {
@@ -993,18 +1031,15 @@ fn post_commit_failure_adopts_the_authoritative_value_without_a_second_write(
     let writer: SaveFn = Arc::new(move |patch| {
         counted.fetch_add(1, Ordering::SeqCst);
         // Emulate the store's committed-then-error path: the replacement lands,
-        // then durability is reported as unconfirmed. Production reads the
-        // committed state back and returns it here as `authoritative`.
-        let committed = writer_session
+        // then durability is reported as unconfirmed.
+        writer_session
             .update_preferences(patch)
-            .expect("emulated committed replacement")
-            .0;
+            .expect("emulated committed replacement");
         WriteOutcome::Failed {
             message:
                 "Preference file was replaced but the directory sync failed; durability is unconfirmed."
                     .into(),
             disposition: FailureDisposition::ReplacedDurabilityUnconfirmed,
-            authoritative: committed,
         }
     });
     let (panel, cx) = cx.add_window_view(|window, cx| {
@@ -1046,7 +1081,7 @@ fn post_commit_failure_adopts_the_authoritative_value_without_a_second_write(
 }
 
 #[gpui::test]
-fn failed_save_never_reinstalls_a_captured_old_snapshot(cx: &mut TestAppContext) {
+fn failed_save_adopts_the_newer_writers_confirmed_value(cx: &mut TestAppContext) {
     let temp = TempDir::new("stale-snapshot");
     let session = CoreSession::open_in(temp.0.join("data")).expect("fresh session");
     let jobs = Jobs::default();
@@ -1054,9 +1089,7 @@ fn failed_save_never_reinstalls_a_captured_old_snapshot(cx: &mut TestAppContext)
         cx.new(|cx| AppState::new_launch_with_session(None, session.clone(), jobs.clone(), cx));
     let writer_session = session.clone();
     let writer: SaveFn = Arc::new(move |_patch| {
-        // A slower writer captured the old value, then another owner committed
-        // a newer one before this failure reached the foreground.
-        let captured = writer_session.preferences();
+        // Another owner commits a newer value before the failed delivery.
         let paging = treering_core::types::PagingPatch {
             initial_count: Some(3_100),
             ..treering_core::types::PagingPatch::default()
@@ -1070,7 +1103,6 @@ fn failed_save_never_reinstalls_a_captured_old_snapshot(cx: &mut TestAppContext)
         WriteOutcome::Failed {
             message: "simulated failure after a later write".into(),
             disposition: FailureDisposition::NotSaved,
-            authoritative: captured,
         }
     });
     let (panel, cx) = cx.add_window_view(|window, cx| {
@@ -1482,6 +1514,24 @@ fn writable_mounted_window_restore_confirmation_keeps_the_find_shortcut_out(
     wait_for_focus(cx, &panel_focus, "restore cancel returns focus to the panel");
     cx.simulate_keystrokes("escape");
     wait_for_focus(cx, &graph_focus, "focus restored after writable preferences panel");
+
+    // Reentering a Select after tabbing away must not revive an open list.
+    cx.simulate_keystrokes("secondary-,");
+    wait_for_focus(cx, &panel_focus, "preferences reopens for dropdown traversal");
+    click(cx, "preferences-timeline.dateDisplay");
+    wait_for_selector(
+        cx,
+        "preferences-timeline.dateDisplay-option-0",
+        "open Date Display list",
+    );
+    let select_focus = wait_for_focus_change(cx, Some(&panel_focus), "Date Display focus");
+    cx.simulate_keystrokes("tab");
+    let next = wait_for_focus_change(cx, Some(&select_focus), "Tab leaves Date Display");
+    assert_ne!(next, graph_focus, "Tab stays inside preferences");
+    cx.simulate_keystrokes("shift-tab");
+    wait_for_focus(cx, &select_focus, "Shift-Tab returns to Date Display");
+    cx.simulate_keystrokes("escape");
+    wait_for_focus(cx, &graph_focus, "Escape closes the panel, not a stale list");
     jobs.join_after_exit();
     session.shutdown();
 }
