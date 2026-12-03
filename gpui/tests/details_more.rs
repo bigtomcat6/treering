@@ -12,7 +12,6 @@ use std::time::Duration;
 
 use gpui::{point, px, Entity, Modifiers, MouseButton, TestAppContext, VisualTestContext};
 use treering::app_state::{AppEvent, AppState, RowTarget};
-use treering::data::{repo_graph_from_result, LoadedGraph};
 use treering::jobs::Jobs;
 use treering::session::CoreSession;
 use treering::view::WindowView;
@@ -636,49 +635,16 @@ fn exercise_mounted_details(cx: &mut TestAppContext, home: &Path, jobs: Jobs) {
         "a fresh details fixture must not start with saved preferences"
     );
     let repo_id = open_registered(&session, &repo.root).expect("open fixture repo");
-    let mut options = Preferences::default().graph_options();
-    options.show_stashes = false;
-    options.show_uncommitted = false;
-    options.show_untracked = false;
-    let page = session
-        .load_graph(
-            LoadGraphRequest::Load {
-                request_id: "details-more".into(),
-                repo_id: repo_id.clone(),
-                selection: GraphSelection::All,
-                options: options.clone(),
-                count: 10,
-            },
-            Default::default(),
-        )
-        .expect("initial page");
-    let refs = session
-        .retained_native_refs(&repo_id, &page.query_id)
-        .expect("captured refs");
-    let view = repo_graph_from_result(&page, &refs, &repo.root.display().to_string(), false)
-        .expect("graph projection");
 
     let (window, mut cx) = cx.add_window_view(|window, cx| {
         WindowView::new_launch_with_session(None, session.clone(), jobs.clone(), window, cx)
     });
     let state = window.read_with(cx, |view, _| view.state());
     state.update(cx, |state, cx| {
-        state.open_session_repo(
-            repo.root.clone(),
-            repo_id.clone(),
-            Some(page.query_id.clone()),
-            cx,
-        );
-        let revision = state.graph_revision();
-        assert!(state.publish_session_graph(
-            revision,
-            LoadedGraph {
-                view,
-                result: Arc::new(page),
-                native_refs: refs,
-            },
-            cx
-        ));
+        state.open_session_repo(repo.root.clone(), repo_id.clone(), None, cx);
+    });
+    wait_for(cx, "initial page", |cx| {
+        state.read_with(cx, |s, _| s.core_graph().is_some() && s.graph().is_some() && s.has_restored_view())
     });
 
     let initial = view_token(&state, &mut cx);
@@ -830,16 +796,34 @@ fn exercise_mounted_details(cx: &mut TestAppContext, home: &Path, jobs: Jobs) {
     );
     wait_for(&mut cx, "file view saved", |cx| {
         state.read_with(cx, |state, _| {
-            state.preferences().details.file_view == treering_core::types::FileView::List
+            state.repository_view().file_view == treering_core::types::FileViewType::List
+                && state.view_save_count() > 0
+                && data.join("repo-states.json").exists()
         })
     });
+    // The file view is repository-scoped: it changes here without rewriting
+    // every other repository's global default.
+    assert_eq!(
+        state.read_with(cx, |state, _| state.preferences().details),
+        treering_core::types::DetailsPreferences {
+            file_view: treering_core::types::FileView::Tree,
+            compact_folders: true,
+        },
+        "a session-backed file view toggle must not change the global default"
+    );
     let saved = session
         .reload_preferences()
         .expect("reload details preferences");
     assert_eq!(
         saved.preferences.details.file_view,
-        treering_core::types::FileView::List,
-        "the file view toggle must persist through the session"
+        treering_core::types::FileView::Tree,
+        "the global preference file keeps its default"
+    );
+    let stored_view = std::fs::read_to_string(data.join("repo-states.json"))
+        .expect("saved repository view");
+    assert!(
+        stored_view.contains("\"fileView\":\"list\""),
+        "the repository store owns the file view: {stored_view}"
     );
     click(
         &mut cx,
@@ -861,9 +845,10 @@ fn exercise_mounted_details(cx: &mut TestAppContext, home: &Path, jobs: Jobs) {
     );
 
     // --- preference writes are ordered, sparse and adopt external changes --
-    // The nested file and a compact chain make the view-mode assertions real
-    // row assertions rather than only a toggle label. Both toggles are clicked
-    // back-to-back so a second write is queued behind the first.
+    // The file view is repository-scoped (switched above) while the compact
+    // toggle still writes the shared details preference. Click the view back
+    // to the tree and flip compact off -> on back-to-back, so the compact
+    // write is queued behind the earlier global write.
     let body_token = view_token(&state, &mut cx);
     click(&mut cx, "detail-view-toggle");
     click(
@@ -881,8 +866,15 @@ fn exercise_mounted_details(cx: &mut TestAppContext, home: &Path, jobs: Jobs) {
     wait_for_workers_without_pumping(&jobs);
     wait_for(&mut cx, "preference writes adopted", |cx| {
         state.read_with(cx, |state, _| {
-            state.preferences().details.file_view == treering_core::types::FileView::Tree
+            state.repository_view().file_view == treering_core::types::FileViewType::Tree
                 && state.preferences().details.compact_folders
+        })
+    });
+    wait_for(&mut cx, "repository file view saved", |cx| {
+        state.read_with(cx, |state, _| {
+            state.repository_view().file_view == treering_core::types::FileViewType::Tree
+                && std::fs::read_to_string(data.join("repo-states.json"))
+                    .is_ok_and(|contents| contents.contains("\"fileView\":\"tree\""))
         })
     });
     let saved = session
@@ -891,7 +883,7 @@ fn exercise_mounted_details(cx: &mut TestAppContext, home: &Path, jobs: Jobs) {
     assert_eq!(
         saved.preferences.details.file_view,
         treering_core::types::FileView::Tree,
-        "the last click of a rapid pair must win in the store"
+        "the repository-scoped view must not rewrite the global default"
     );
     assert!(
         saved.preferences.details.compact_folders,
@@ -932,9 +924,9 @@ fn exercise_mounted_details(cx: &mut TestAppContext, home: &Path, jobs: Jobs) {
         "clicking the first folder row must close the merged dir/deep chain"
     );
 
-    // The external patch below switches to the list view, so the tree folder
-    // stays closed for the remainder of this window without affecting later
-    // list-mode assertions.
+    // The external patch below belongs to the shared details preference. The
+    // repository's explicit file view must survive it, while the compact
+    // toggle (which has no repository override) adopts the new global value.
 
     // An external sparse patch from another panel reaches this mounted panel
     // through PreferencesChanged.
@@ -954,15 +946,28 @@ fn exercise_mounted_details(cx: &mut TestAppContext, home: &Path, jobs: Jobs) {
     });
     wait_selector(
         &mut cx,
-        selector(format!("detail-file-view-{body_token}-list")),
-    );
-    wait_selector(
-        &mut cx,
         selector(format!("detail-compact-folders-{body_token}-off")),
     );
+    state.read_with(cx, |state, _| {
+        assert_eq!(
+            state.preferences().details.file_view,
+            treering_core::types::FileView::List,
+            "the external patch reaches the shared preference"
+        );
+        assert_eq!(
+            state.repository_view().file_view,
+            treering_core::types::FileViewType::Tree,
+            "a global default change must not replace this repository's view"
+        );
+        assert_eq!(
+            state.effective_file_view(),
+            treering_core::types::FileViewType::Tree,
+            "the repository override stays the effective view"
+        );
+    });
     expect(
         &mut cx,
-        label_selector(&body_token, "list", "dir/deep/one.txt"),
+        folder_selector(&body_token, "dir/deep", false),
     );
 
     // --- a deletion has no destination revision and must not offer a reset --
@@ -1103,58 +1108,29 @@ fn exercise_mounted_details(cx: &mut TestAppContext, home: &Path, jobs: Jobs) {
     right_click(&mut cx, file_selector(&compare, "A", "c.txt"));
     absent(&mut cx, menu_selector(&compare));
 
-    // --- a remounted window adopts the saved presentation preferences ------
-    // Read one more retained page for the new window; the first window has
-    // finished its core reads, so replacing the session query is safe here.
-    let reloaded = session
-        .load_graph(
-            LoadGraphRequest::Load {
-                request_id: "details-more-remount".into(),
-                repo_id: repo_id.clone(),
-                selection: GraphSelection::All,
-                options: Preferences::default().graph_options(),
-                count: 10,
-            },
-            Default::default(),
-        )
-        .expect("remount page");
-    let reloaded_refs = session
-        .retained_native_refs(&repo_id, &reloaded.query_id)
-        .expect("remount refs");
-    let reloaded_view = repo_graph_from_result(
-        &reloaded,
-        &reloaded_refs,
-        &repo.root.display().to_string(),
-        false,
-    )
-    .expect("remount projection");
+    // --- a remounted window restores the repository view -------------------
+    // A fresh window against the same store must restore the repository's own
+    // saved file view. The global default was changed to List above, so only a
+    // real repository restore can explain the tree view seen here.
     let mut app = cx.cx.clone();
     let (window_two, cx2) = app.add_window_view(|window, cx| {
         WindowView::new_launch_with_session(None, session.clone(), jobs.clone(), window, cx)
     });
     let state_two = window_two.read_with(cx2, |view, _| view.state());
     state_two.update(cx2, |state, cx| {
-        state.open_session_repo(
-            repo.root.clone(),
-            repo_id.clone(),
-            Some(reloaded.query_id.clone()),
-            cx,
-        );
-        let revision = state.graph_revision();
-        assert!(state.publish_session_graph(
-            revision,
-            LoadedGraph {
-                view: reloaded_view,
-                result: Arc::new(reloaded),
-                native_refs: reloaded_refs,
-            },
-            cx
-        ));
+        state.open_session_repo(repo.root.clone(), repo_id.clone(), None, cx);
+    });
+    wait_for(cx2, "remount page", |cx| {
+        state_two.read_with(cx, |state, _| {
+            state.core_graph().is_some()
+                && state.graph().is_some()
+                && state.has_restored_view()
+        })
     });
     let remount_token = view_token(&state_two, cx2);
     wait_selector(
         cx2,
-        selector(format!("detail-file-view-{remount_token}-list")),
+        selector(format!("detail-file-view-{remount_token}-tree")),
     );
     wait_selector(
         cx2,
@@ -1162,12 +1138,24 @@ fn exercise_mounted_details(cx: &mut TestAppContext, home: &Path, jobs: Jobs) {
     );
     expect(
         cx2,
-        label_selector(&remount_token, "list", "dir/deep/one.txt"),
+        label_selector(&remount_token, "tree", "one.txt"),
     );
-    assert!(
-        !state_two.read_with(cx2, |state, _| state.preferences().details.compact_folders),
-        "a remounted panel must start from the saved compact preference"
-    );
+    state_two.read_with(cx2, |state, _| {
+        assert_eq!(
+            state.repository_view().file_view,
+            treering_core::types::FileViewType::Tree,
+            "a remounted window restores the repository's file view"
+        );
+        assert_eq!(
+            state.effective_file_view(),
+            treering_core::types::FileViewType::Tree,
+            "the restored repository view outranks the changed global default"
+        );
+        assert!(
+            !state.preferences().details.compact_folders,
+            "a remounted panel must start from the saved compact preference"
+        );
+    });
 
     session.shutdown();
 }

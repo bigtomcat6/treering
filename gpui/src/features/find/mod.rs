@@ -37,7 +37,7 @@ use settings::{
     Confirmed, CoreSettings, date_display_label, is_reserved_find_letter, next_date_display,
     patch_rows, patch_search, patch_timeline,
 };
-use treering_core::types::{CommitOrder, PreferencesPatch, TimestampSource};
+use treering_core::types::{CommitOrder, GraphOrder, PreferencesPatch, TimestampSource};
 
 const BAR_BG: u32 = 0x1e2126;
 const FIELD_BG: u32 = 0x141619;
@@ -892,6 +892,33 @@ impl FindBar {
         true
     }
 
+    /// The find chips must show the effective graph options, including the
+    /// per-repository overrides restored for this binding.
+    fn effective_options(&self, cx: &mut Context<Self>) -> treering_core::types::GraphOptions {
+        self.app.read_with(cx, |state, _| state.effective_graph_options())
+    }
+
+    /// Session-backed option toggles write a repository-scoped override. A
+    /// path-only fixture keeps the legacy global preference path.
+    fn toggle_repo_option(
+        &mut self,
+        patch: treering_core::types::ViewStatePatch,
+        legacy: PreferencesPatch,
+        cx: &mut Context<Self>,
+    ) {
+        let session_backed = self.app.read_with(cx, |state, _| state.repo_session().is_some());
+        if session_backed {
+            self.app
+                .update(cx, |state, cx| state.note_view_options(patch, cx));
+            self.confirmed = Confirmed::from_preferences(
+                self.app.read_with(cx, |state, _| state.preferences()),
+            );
+            self.sync(cx);
+        } else {
+            self.update_preferences(legacy, cx);
+        }
+    }
+
     fn cycle_date_format(&mut self, cx: &mut Context<Self>) {
         let next = next_date_display(self.confirmed.preferences.timeline.date_display);
         self.update_preferences(patch_timeline(None, None, Some(next)), cx);
@@ -908,17 +935,40 @@ impl FindBar {
     }
 
     fn cycle_order(&mut self, cx: &mut Context<Self>) {
-        let next = match self.confirmed.preferences.timeline.commit_order {
-            CommitOrder::Date => CommitOrder::AuthorDate,
-            CommitOrder::AuthorDate => CommitOrder::Topo,
-            CommitOrder::Topo => CommitOrder::Date,
+        let effective = self.effective_options(cx);
+        let next = match effective.order {
+            GraphOrder::Date => treering_core::types::RepoCommitOrdering::AuthorDate,
+            GraphOrder::AuthorDate => treering_core::types::RepoCommitOrdering::Topo,
+            GraphOrder::Topo => treering_core::types::RepoCommitOrdering::Date,
         };
-        self.update_preferences(patch_timeline(Some(next), None, None), cx);
+        self.toggle_repo_option(
+            treering_core::types::ViewStatePatch {
+                commit_ordering: Some(next),
+                ..Default::default()
+            },
+            patch_timeline(Some(match next {
+                treering_core::types::RepoCommitOrdering::AuthorDate => CommitOrder::AuthorDate,
+                treering_core::types::RepoCommitOrdering::Topo => CommitOrder::Topo,
+                _ => CommitOrder::Date,
+            }), None, None),
+            cx,
+        );
     }
 
     fn toggle_first_parent(&mut self, cx: &mut Context<Self>) {
-        let next = !self.confirmed.preferences.rows.first_parent_only;
-        self.update_preferences(patch_rows(None, None, None, None, Some(next)), cx);
+        let next = !self.effective_options(cx).first_parent;
+        self.toggle_repo_option(
+            treering_core::types::ViewStatePatch {
+                only_follow_first_parent: Some(if next {
+                    treering_core::types::Override::Enabled
+                } else {
+                    treering_core::types::Override::Disabled
+                }),
+                ..Default::default()
+            },
+            patch_rows(None, None, None, None, Some(next)),
+            cx,
+        );
     }
 
     fn toggle_date_type(&mut self, cx: &mut Context<Self>) {
@@ -930,13 +980,35 @@ impl FindBar {
     }
 
     fn toggle_remotes(&mut self, cx: &mut Context<Self>) {
-        let next = !self.confirmed.preferences.rows.show_remote_branches;
-        self.update_preferences(patch_rows(None, None, Some(next), None, None), cx);
+        let next = !self.effective_options(cx).show_remote_branches;
+        self.toggle_repo_option(
+            treering_core::types::ViewStatePatch {
+                show_remote_branches: Some(if next {
+                    treering_core::types::Override::Enabled
+                } else {
+                    treering_core::types::Override::Disabled
+                }),
+                ..Default::default()
+            },
+            patch_rows(None, None, Some(next), None, None),
+            cx,
+        );
     }
 
     fn toggle_tags(&mut self, cx: &mut Context<Self>) {
-        let next = !self.confirmed.preferences.rows.show_tags;
-        self.update_preferences(patch_rows(None, None, None, Some(next), None), cx);
+        let next = !self.effective_options(cx).show_tags;
+        self.toggle_repo_option(
+            treering_core::types::ViewStatePatch {
+                show_tags: Some(if next {
+                    treering_core::types::Override::Enabled
+                } else {
+                    treering_core::types::Override::Disabled
+                }),
+                ..Default::default()
+            },
+            patch_rows(None, None, None, Some(next), None),
+            cx,
+        );
     }
 
     /// Publish the current filter as the shared v2 request. Exact refs require a
@@ -982,8 +1054,11 @@ impl FindBar {
             return false;
         }
         self.pending_branch_filter = None;
+        let saved = saved_branch_filter(&filter);
         self.branch_filter = filter;
         self.last_graph_request = Some(accepted);
+        self.app
+            .update(cx, |state, cx| state.note_view_filter(saved, cx));
         cx.notify();
         true
     }
@@ -1016,9 +1091,12 @@ impl FindBar {
             query
         });
         self.last_graph_request = None;
+        let saved = saved_branch_filter(&filter);
         self.branch_filter = filter;
         self.app
             .update(cx, |state, cx| state.set_graph_query(query, cx));
+        self.app
+            .update(cx, |state, cx| state.note_view_filter(saved, cx));
         self.sync(cx);
         cx.notify();
         true
@@ -1277,10 +1355,16 @@ impl FindBar {
             .unwrap_or(&self.branch_filter)
     }
 
-    fn branch_rows(&self) -> Vec<filter::BranchRow> {
+    fn branch_rows(&self, cx: &mut Context<Self>) -> Vec<filter::BranchRow> {
+        // The picker lists exactly the branches the graph shows roots for: the
+        // repository's restored `showRemoteBranches` override wins over the
+        // global default until the toolbar toggles it.
+        let show_remote_branches = self
+            .app
+            .read_with(cx, |state, _| state.effective_graph_options().show_remote_branches);
         branch_rows(
             &self.last_refs,
-            self.confirmed.preferences.rows.show_remote_branches,
+            show_remote_branches,
             &self.last_ref_id_by_raw,
         )
     }
@@ -1291,7 +1375,8 @@ impl FindBar {
 
     fn render_branch_menu(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let search = self.branch_search.read_with(cx, |input, _| input.value());
-        let rows = matching_rows(&self.branch_rows(), &search);
+        let branch_rows = self.branch_rows(cx);
+        let rows = matching_rows(&branch_rows, &search);
         let pages = page_count(rows.len());
         let page = clamp_page(self.branch_page, rows.len());
 
@@ -1434,7 +1519,7 @@ impl FindBar {
                     this.branch_page = (this.branch_page + 1).min(
                         this.branch_page_count(
                             matching_rows(
-                                &this.branch_rows(),
+                                &this.branch_rows(cx),
                                 &this.branch_search.read_with(cx, |input, _| input.value()),
                             )
                             .len(),
@@ -1537,11 +1622,27 @@ fn chip(label: String, active: bool, enabled: bool, selector: String) -> gpui::S
         .child(SharedString::from(label))
 }
 
-fn order_label(confirmed: &Confirmed) -> &'static str {
-    match confirmed.preferences.timeline.commit_order {
-        CommitOrder::Date => "Date",
-        CommitOrder::AuthorDate => "Auth",
-        CommitOrder::Topo => "Topo",
+fn saved_branch_filter(filter: &BranchFilter) -> treering_core::types::SavedBranchFilter {
+    let refs: Vec<Vec<u8>> = filter.exact_raw.iter().cloned().collect();
+    let globs: Vec<String> = filter.globs.iter().map(|glob| glob.wire().to_owned()).collect();
+    // Ambiguous display names are never persisted as ref identities. If a
+    // Branches request carried only names, the honest stored fallback is All.
+    let mode = match filter.mode {
+        filter::FilterMode::All => treering_core::types::SavedFilterMode::All,
+        filter::FilterMode::Head => treering_core::types::SavedFilterMode::Head,
+        filter::FilterMode::Branches if refs.is_empty() && globs.is_empty() => {
+            treering_core::types::SavedFilterMode::All
+        }
+        filter::FilterMode::Branches => treering_core::types::SavedFilterMode::Branches,
+    };
+    treering_core::types::SavedBranchFilter { mode, refs, globs }
+}
+
+fn graph_order_label(order: GraphOrder) -> &'static str {
+    match order {
+        GraphOrder::Date => "Date",
+        GraphOrder::AuthorDate => "Auth",
+        GraphOrder::Topo => "Topo",
     }
 }
 
@@ -1701,17 +1802,18 @@ impl FindBar {
         } else {
             "find-date-off"
         };
-        let remote_selector = if self.confirmed.preferences.rows.show_remote_branches {
+        let options = self.effective_options(cx);
+        let remote_selector = if options.show_remote_branches {
             "find-remotes-on"
         } else {
             "find-remotes-off"
         };
-        let tags_selector = if self.confirmed.preferences.rows.show_tags {
+        let tags_selector = if options.show_tags {
             "find-tags-on"
         } else {
             "find-tags-off"
         };
-        let first_parent_selector = if self.confirmed.preferences.rows.first_parent_only {
+        let first_parent_selector = if options.first_parent {
             "find-first-parent-on"
         } else {
             "find-first-parent-off"
@@ -1737,7 +1839,7 @@ impl FindBar {
         let date_format_label =
             date_display_label(self.confirmed.preferences.timeline.date_display);
         let date_format_selector = format!("find-date-format-{}", date_format_label);
-        let order = order_label(&self.confirmed);
+        let order = graph_order_label(self.effective_options(cx).order);
         let date_type = date_type_label(&self.confirmed);
         let mut root = div()
             .id("find-toolbar")
@@ -1908,7 +2010,7 @@ impl FindBar {
             .child(
                 chip(
                     "1st".to_string(),
-                    self.confirmed.preferences.rows.first_parent_only,
+                    self.effective_options(cx).first_parent,
                     true,
                     first_parent_selector.to_string(),
                 )
@@ -1926,7 +2028,7 @@ impl FindBar {
             .child(
                 chip(
                     "Remote hist".to_string(),
-                    self.confirmed.preferences.rows.show_remote_branches,
+                    self.effective_options(cx).show_remote_branches,
                     true,
                     remote_selector.to_string(),
                 )
@@ -1935,7 +2037,7 @@ impl FindBar {
             .child(
                 chip(
                     "Tag hist".to_string(),
-                    self.confirmed.preferences.rows.show_tags,
+                    self.effective_options(cx).show_tags,
                     true,
                     tags_selector.to_string(),
                 )
@@ -2567,6 +2669,7 @@ mod tests {
         click(cx, "find-branch-option-refs/heads/main");
         click(cx, "find-branch-done");
         let before = state.read_with(cx, |state, _| state.graph_request().selection.clone());
+        let view_epoch = state.read_with(cx, |state, _| state.view_epoch());
         // Toggle tag history off; the exact branch selection must stay intact.
         click(cx, "find-tags-on");
         cx.run_until_parked();
@@ -2575,11 +2678,22 @@ mod tests {
             after, before,
             "toggling tag history must not disturb the branch filter"
         );
-        assert_eq!(
-            state.read_with(cx, |state, _| state.graph_request().options.show_tags),
-            false,
-            "tag history option still toggles in the graph"
-        );
+        // This fixture has no mounted GraphView, so no first-read restore is
+        // adopted for the fake repository binding. The observable contract
+        // here is that the session-backed click records a repository view edit
+        // instead of rewriting the global default. The mounted restore case in
+        // `gpui/tests/view_state.rs` proves the edited option reaches the graph
+        // request once the restore is adopted.
+        state.read_with(cx, |state, _| {
+            assert!(
+                state.view_epoch() > view_epoch,
+                "tag history is recorded in the repository view"
+            );
+            assert!(
+                state.preferences().rows.show_tags,
+                "the session-backed toggle must not rewrite the global default"
+            );
+        });
     }
 
     #[gpui::test]

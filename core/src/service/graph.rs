@@ -94,6 +94,31 @@ fn resolve_selection(refs:&GraphRefs,selection:&PendingSelection,options:&GraphO
             let roots=graph_roots(refs,RootSelection::Branches(&selected),options);
             Ok((GraphFlags{kind:SelectionKind::Branches,selected,globs:globs.clone(),reflog},roots,warnings))
         },
+        PendingSelection::SavedBranches {raw,globs}=>{
+            // Saved full identities are matched byte-for-byte against the fresh
+            // selectable catalog read in this same worker. They are never passed
+            // as command arguments or reinterpreted as short names.
+            let selectable=|reference:&crate::git::NativeRef| match reference.kind {
+                RefType::Head=>true,
+                RefType::Remote=>options.show_remote_branches&&reference.symbolic_target.is_none(),
+                RefType::Tag=>false,
+            };
+            let mut selected=Vec::new();let mut warnings=Vec::new();
+            for saved in raw {
+                match refs.snapshot.refs.iter().find(|reference| &reference.raw_name==saved&&selectable(reference)) {
+                    Some(reference)=>selected.push(reference.raw_name.clone()),
+                    None=>warnings.push(Warning{code:"viewBranchMissing".into(),message:format!("保存的分支 {} 已不存在，已从筛选结果中忽略。",crate::git::display_bytes(saved).0)}),
+                }
+            }
+            if selected.is_empty()&&globs.is_empty() {
+                // Retaining no criteria would leave an empty selection; the
+                // verdict is to show all branches with the same warnings.
+                warnings.push(Warning{code:"viewFilterEmpty".into(),message:"保存的分支筛选已无有效条件，已显示全部分支。".into()});
+                return Ok((GraphFlags{kind:SelectionKind::All,selected:vec![],globs:vec![],reflog},graph_roots(refs,RootSelection::All,options),warnings));
+            }
+            let roots=graph_roots(refs,RootSelection::Branches(&selected),options);
+            Ok((GraphFlags{kind:SelectionKind::Branches,selected,globs:globs.clone(),reflog},roots,warnings))
+        },
     }
 }
 
@@ -163,7 +188,7 @@ impl Service {
         attach(result,&request_id)
     }
     pub fn load_graph(&self, request:LoadGraphRequest)->Result<GraphResult,AppError> {
-        self.load_graph_with(request,&self.runner,None,&[])
+        self.load_graph_with(request,&self.runner,None,&[],&[])
     }
     /// Cancellable graph read. The job token owns a dedicated read runner, so a
     /// superseded graph read can stop its own Git children without shutting down
@@ -177,12 +202,20 @@ impl Service {
         let reads=Runner::for_cancellable_read(cancel.clone());
         // The read joins its children. Keep the caller token usable for
         // projection and layout work in the same job after this call returns.
-        self.load_graph_with(request,&reads,Some(&cancel),retained_raw)
+        self.load_graph_with(request,&reads,Some(&cancel),retained_raw,&[])
     }
-    fn load_graph_with(&self, request:LoadGraphRequest, reads:&Runner, cancel:Option<&CancelToken>, retained_raw:&[Vec<u8>])->Result<GraphResult,AppError> {
+    /// The first read after a repository view restore. Saved full ref
+    /// identities are bounded at admission and resolved byte-for-byte against
+    /// the fresh selectable catalog read by this same worker, so no seed read
+    /// and no ambiguous short-name or old query-id fallback is used.
+    pub fn load_graph_for_saved_refs(&self, request:LoadGraphRequest, saved_raw:&[Vec<u8>], cancel:CancelToken)->Result<GraphResult,AppError> {
+        let reads=Runner::for_cancellable_read(cancel.clone());
+        self.load_graph_with(request,&reads,Some(&cancel),&[],saved_raw)
+    }
+    fn load_graph_with(&self, request:LoadGraphRequest, reads:&Runner, cancel:Option<&CancelToken>, retained_raw:&[Vec<u8>], saved_raw:&[Vec<u8>])->Result<GraphResult,AppError> {
         let request_id=request.request_id().to_owned();
         let result=(|| {
-            let (lease,git,work)={let mut s=self.lock()?;let git=Self::git(&s)?;let (lease,work)=s.begin_graph_read(&request,cancel,retained_raw)?;(lease,git,work)};
+            let (lease,git,work)={let mut s=self.lock()?;let git=Self::git(&s)?;let (lease,work)=s.begin_graph_read_saved(&request,cancel,retained_raw,saved_raw)?;(lease,git,work)};
             let budget=Budget::with_duration(Duration::from_secs(60));
             let mut metadata_revoked=false;
             let candidate:Result<GraphCandidate,AppError>=(|| {

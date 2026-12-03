@@ -30,7 +30,12 @@ use gpui::{
     rgb,
 };
 use treering_core::exec::CancelToken;
-use treering_core::types::{GraphResult, LoadGraphRequest};
+use treering_core::git::NativeRef;
+use treering_core::types::{
+    EffectiveSelection, GetRepoStateRequest, GraphOptions, GraphResult, LoadGraphRequest,
+    RepoViewSaveHandle, SavedBranchFilter, SavedFilterMode, SavedRepoView,
+    ViewColumnWidths, Warning,
+};
 
 use crate::app_state::{AppState, RowTarget};
 use crate::data::{
@@ -149,9 +154,12 @@ impl Default for RenderReport {
     }
 }
 
-fn row_options(preferences: &treering_core::types::Preferences) -> RowOptions {
+fn row_options(
+    preferences: &treering_core::types::Preferences,
+    options: &GraphOptions,
+) -> RowOptions {
     RowOptions {
-        show_stashes: preferences.graph.show_stashes,
+        show_stashes: options.show_stashes,
         show_uncommitted: preferences.graph.show_uncommitted,
         mute_merge_commits: preferences.rows.mute_merge_commits,
         mute_non_ancestors: preferences.rows.mute_non_ancestors,
@@ -163,6 +171,58 @@ enum LoadState {
     Ready(Arc<RepoGraph>),
     Failed { path: String, error: String },
     Empty { message: String, is_error: bool },
+}
+
+/// One first-read restoration returned by the claimed session worker. A toolbar
+/// edit or refresh can move the graph revision while the store read is in
+/// flight, so the view keeps the page that produced its claimed count and
+/// adopts the restore for the live revision rather than discarding it.
+struct RestoredView {
+    view: SavedRepoView,
+    handle: Option<RepoViewSaveHandle>,
+    warnings: Vec<Warning>,
+}
+
+/// A graph read claimed while the repository view restore was still pending.
+/// The read starts only after that restore settles; the count belongs to the
+/// exact live revision so an intervening edit cannot consume it.
+#[derive(Clone, Copy)]
+struct RestoreWait {
+    revision: u64,
+    repo_epoch: u64,
+    count: usize,
+}
+
+fn effective_filter(result: &GraphResult, refs: &[NativeRef]) -> SavedBranchFilter {
+    match &result.selection {
+        EffectiveSelection::All => SavedBranchFilter::default(),
+        EffectiveSelection::Head => SavedBranchFilter {
+            mode: SavedFilterMode::Head,
+            ..SavedBranchFilter::default()
+        },
+        EffectiveSelection::Branches { ref_ids, globs } => {
+            let mut raw = Vec::new();
+            for id in ref_ids {
+                if let Some((_, native)) = result
+                    .refs
+                    .iter()
+                    .zip(refs)
+                    .find(|(reference, _)| &reference.ref_id == id)
+                {
+                    raw.push(native.raw_name.clone());
+                }
+            }
+            if raw.is_empty() && globs.is_empty() {
+                SavedBranchFilter::default()
+            } else {
+                SavedBranchFilter {
+                    mode: SavedFilterMode::Branches,
+                    refs: raw,
+                    globs: globs.clone(),
+                }
+            }
+        }
+    }
 }
 
 /// Widths of the right-aligned author, date and hash columns. They live in the
@@ -181,6 +241,26 @@ impl Default for ColumnWidths {
             date: 118.0,
             hash: 90.0,
         }
+    }
+}
+
+fn columns_from_saved(widths: ViewColumnWidths) -> ColumnWidths {
+    let width = |value: u16| f32::from(value);
+    ColumnWidths {
+        author: width(widths.author),
+        date: width(widths.date),
+        hash: width(widths.hash),
+    }
+}
+
+fn saved_columns(columns: ColumnWidths) -> ViewColumnWidths {
+    let width = |value: f32| {
+        value.round().clamp(ColumnWidths::MIN, ColumnWidths::MAX) as u16
+    };
+    ViewColumnWidths {
+        author: width(columns.author),
+        date: width(columns.date),
+        hash: width(columns.hash),
     }
 }
 
@@ -217,6 +297,9 @@ struct ColumnDrag {
     column: Column,
     start_x: f32,
     start_width: f32,
+    /// The repository epoch the drag started in. A drag that outlives a
+    /// switch must not enqueue column widths for the new repository.
+    repo_epoch: u64,
 }
 
 pub struct GraphView {
@@ -246,6 +329,14 @@ pub struct GraphView {
     frame_count: u64,
     trace_frames: bool,
     load: JobSlot,
+    /// The first-read view restore runs in its own claimed slot so an
+    /// externally published page can never overlap the store read. The graph
+    /// read still starts only after this restore settles and still exactly once.
+    view_restore: JobSlot,
+    /// A claimed read waiting for the in-flight restore. A toolbar edit or a
+    /// refresh bumps the revision, claims a new read, and parks it here until
+    /// the same repository epoch's restore adopts its view.
+    restore_wait: Option<RestoreWait>,
     list_height: f32,
     graph_revision: u64,
     /// The repository binding this local page belongs to. A Ready page must
@@ -301,6 +392,7 @@ impl GraphView {
         let selection_epoch = state.read_with(cx, |state, _| state.selection_epoch());
         let display_epoch = state.read_with(cx, |state, _| state.display_epoch());
         let preferences = state.read_with(cx, |state, _| state.preferences());
+        let effective_options = state.read_with(cx, |state, _| state.effective_graph_options());
         let mut view = Self {
             app: state.clone(),
             state: if has_repo {
@@ -315,7 +407,7 @@ impl GraphView {
             offset: 0.0,
             selected: 0,
             rows: Vec::new(),
-            row_options: row_options(&preferences),
+            row_options: row_options(&preferences, &effective_options),
             auto_load: preferences.paging.auto_load,
             more_error: None,
             more_pending: false,
@@ -332,6 +424,8 @@ impl GraphView {
             frame_count: 0,
             trace_frames: perf_trace::enabled(),
             load: JobSlot::default(),
+            view_restore: JobSlot::default(),
+            restore_wait: None,
             list_height,
             graph_revision: revision,
             selection_epoch,
@@ -340,7 +434,7 @@ impl GraphView {
             load_generation: 0,
             planned_graph: None,
             planned_core: None,
-            planned_options: row_options(&preferences),
+            planned_options: row_options(&preferences, &effective_options),
             row_plan_epoch: 0,
             loader,
             repo_epoch: state.read_with(cx, |state, _| state.repo_epoch()),
@@ -364,7 +458,7 @@ impl GraphView {
     fn start_load(&mut self, revision: u64, cx: &mut Context<Self>) {
         self.load.invalidate();
         self.load_generation = self.load_generation.wrapping_add(1);
-        let (path, query, label, session, repo, request, raw_refs, repo_epoch) =
+        let (path, query, label, session, repo, repo_epoch) =
             self.app.read_with(cx, |state, _| {
                 (
                     state.requested_path().to_path_buf(),
@@ -372,8 +466,6 @@ impl GraphView {
                     state.requested_path().display().to_string(),
                     state.session(),
                     state.repo_session().cloned(),
-                    state.graph_request().clone(),
-                    state.requested_raw_refs().to_vec(),
                     state.repo_epoch(),
                 )
             });
@@ -397,74 +489,161 @@ impl GraphView {
         }
         let state = self.app.clone();
         let jobs = self.app.read_with(cx, |state, _| state.jobs());
+        #[cfg(debug_assertions)]
+        let view_restore_gate = self.app.read_with(cx, |state, _| state.view_restore_gate());
         if let (Some(session), Some(repo)) = (session, repo) {
-            let first_parent = request.options.first_parent;
-            let path_label = label.clone();
-            let repo_id = repo.repo_id.clone();
-            self.load.start(
-                &jobs,
-                cx,
-                move |cancel| {
-                    let mut selection = request.selection.to_core();
-                    if !raw_refs.is_empty()
-                        && let treering_core::types::GraphSelection::Branches { ref_ids, .. } =
-                            &mut selection
-                    {
-                        ref_ids.clear(); // the worker rebinds exact retained bytes against the current catalog
-                    }
-                    let result = session.service().load_graph_for_retained_refs(
-                        LoadGraphRequest::Load {
-                            request_id: "graph-load".into(),
-                            repo_id: repo_id.clone(),
-                            selection,
-                            options: request.options,
-                            count,
-                        },
-                        &raw_refs,
-                        cancel,
-                    )?;
-                    let refs = session.retained_native_refs(&repo_id, &result.query_id)?;
-                    let view = repo_graph_from_result(&result, &refs, &path_label, first_parent)
-                        .map_err(|error| {
-                            treering_core::types::AppError::new(
-                                "",
-                                treering_core::types::ErrorCode::ParseError,
-                                &error,
-                                false,
-                            )
-                        })?;
-                    Ok::<_, treering_core::types::AppError>(LoadedGraph {
-                        view,
-                        result: Arc::new(result),
-                        native_refs: refs,
-                    })
-                },
-                move |view, result, cx| {
-                    let live = state
-                        .read_with(cx, |state, _| (state.graph_revision(), state.repo_epoch()));
-                    if live != (revision, repo_epoch) {
-                        return;
-                    }
-                    match result {
-                        Ok(Ok(loaded)) => {
-                            perf_trace::content_ready(loaded.view.commits.len());
-                            state.update(cx, |state, cx| {
-                                state.publish_session_graph(revision, loaded, cx);
-                            });
-                            view.sync_from_state(state.clone(), cx);
-                            view.start_perf_scroll_if_requested(cx);
+            // Restore the saved view in the claimed session slot before the
+            // first graph read. A clean restore schedules no save; only an
+            // overlay of older unsaved edits is rescheduled by AppState.
+            let restore = self
+                .app
+                .update(cx, |state, _| state.begin_view_restore());
+            if let Some(overlay) = restore {
+                let restore_path = path.clone();
+                let repo_id = repo.repo_id.clone();
+                self.view_restore.start(
+                    &jobs,
+                    cx,
+                    move |_| {
+                        #[cfg(debug_assertions)]
+                        if let Some(gate) = view_restore_gate.clone() {
+                            gate.wait();
                         }
-                        Ok(Err(error)) => view.fail_load(label.clone(), error.message, cx),
-                        Err(JobError::Spawn(error)) => view.fail_load(label.clone(), error, cx),
-                        Err(JobError::Disconnected) => view.fail_load(
-                            label.clone(),
-                            "background graph worker disconnected".into(),
+                        session
+                            .service()
+                            .restore_repo_view(GetRepoStateRequest {
+                                request_id: "graph-view-restore".into(),
+                                repo_id: repo_id.clone(),
+                            })
+                            .map(|result| {
+                                let mut view = result.view;
+                                view.apply_patch(&overlay);
+                                RestoredView {
+                                    view,
+                                    handle: result.handle,
+                                    warnings: result.warnings,
+                                }
+                            })
+                            .map_err(|error| error.message)
+                    },
+                    move |view, result, cx| {
+                        let (live_revision, live_epoch) = state.read_with(cx, |state, _| {
+                            (state.graph_revision(), state.repo_epoch())
+                        });
+                        if live_epoch != repo_epoch {
+                            // The page moved; keep only its save capability.
+                            let path = restore_path.clone();
+                            let handle = match result {
+                                Ok(Ok(restored)) => restored.handle,
+                                _ => None,
+                            };
+                            state.update(cx, |state, _| {
+                                state.capture_stale_view_restore(
+                                    repo_epoch,
+                                    path,
+                                    SavedRepoView::default(),
+                                    handle,
+                                );
+                                state.release_graph_load_claim(revision);
+                            });
+                            view.restore_wait = None;
+                            return;
+                        }
+                        // A toolbar edit or refresh may have advanced the
+                        // revision while the store read was running. The same
+                        // repository epoch must still finish its restore before
+                        // any page read, and the read that replaced ours already
+                        // claimed its count in `restore_wait`.
+                        let parked = view
+                            .restore_wait
+                            .filter(|wait| wait.repo_epoch == repo_epoch)
+                            .map(|wait| (wait.revision, wait.count));
+                        view.restore_wait = None;
+                        let settled = match result {
+                            Ok(Ok(restored)) => {
+                                let adopted = state.update(cx, |state, cx| {
+                                    state.adopt_restored_view(
+                                        repo_epoch,
+                                        restored.view,
+                                        restored.handle,
+                                        restored.warnings,
+                                        cx,
+                                    )
+                                });
+                                if !adopted {
+                                    state.update(cx, |state, _| {
+                                        state.release_graph_load_claim(revision);
+                                    });
+                                    return;
+                                }
+                                true
+                            }
+                            Ok(Err(message)) => {
+                                state.update(cx, |state, cx| {
+                                    state.report_view_restore_failure(repo_epoch, message, cx);
+                                    state.abandon_view_restore(repo_epoch);
+                                });
+                                false
+                            }
+                            Err(JobError::Shutdown) => return,
+                            Err(error) => {
+                                let message = match error {
+                                    JobError::Spawn(message) => message,
+                                    JobError::Disconnected => {
+                                        "the background view worker disconnected".into()
+                                    }
+                                    JobError::Shutdown => unreachable!(),
+                                };
+                                state.update(cx, |state, cx| {
+                                    state.report_view_restore_failure(repo_epoch, message, cx);
+                                    state.abandon_view_restore(repo_epoch);
+                                });
+                                false
+                            }
+                        };
+                        // Start exactly one read: the live revision's parked
+                        // claim when an edit/refresh replaced ours, otherwise
+                        // the original claim. Both are gated on this restore
+                        // having settled, so no default-request read ran first.
+                        let (target_revision, target_count) = if live_revision == revision {
+                            (revision, count)
+                        } else if let Some(parked) = parked.filter(|(revision, _)| *revision == live_revision) {
+                            parked
+                        } else {
+                            // No claimed read belongs to the live revision; the
+                            // ordinary load policy starts one after this
+                            // restore is visible.
+                            state.update(cx, |state, _| {
+                                state.release_graph_load_claim(revision);
+                            });
+                            view.start_load(live_revision, cx);
+                            return;
+                        };
+                        view.start_session_read(
+                            target_revision,
+                            target_count,
+                            repo_epoch,
+                            settled,
                             cx,
-                        ),
-                        Err(JobError::Shutdown) => {}
-                    }
-                },
-            );
+                        );
+                    },
+                );
+                return;
+            }
+            if self.app.read_with(cx, |state, _| state.view_restore_pending()) {
+                // Another revision (a toolbar edit or refresh) already claimed
+                // this read while the restore is still running. Park the exact
+                // count so the restore can start the read for that revision; a
+                // pre-restore read would consume the epoch's only claim and
+                // publish the wrong filter.
+                self.restore_wait = Some(RestoreWait {
+                    revision,
+                    repo_epoch,
+                    count,
+                });
+                return;
+            }
+            self.start_session_read(revision, count, repo_epoch, false, cx);
             return;
         }
         let loader = self.loader.clone();
@@ -494,6 +673,157 @@ impl GraphView {
                     Err(JobError::Spawn(error)) => view.fail_load(label.clone(), error, cx),
                     Err(JobError::Disconnected) => view.fail_load(
                         label.clone(),
+                        "background graph worker disconnected".into(),
+                        cx,
+                    ),
+                    Err(JobError::Shutdown) => {}
+                }
+            },
+        );
+    }
+
+    /// Run the one graph read after the optional first-read restore settled.
+    /// `restored` selects the core path that resolves saved full ref identities
+    /// against the fresh catalog in this same read.
+    fn start_session_read(
+        &mut self,
+        revision: u64,
+        count: usize,
+        repo_epoch: u64,
+        restored: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let (path_label, worker_label, session, repo_id, request, raw_refs, already_published, saved_refs) =
+            self.app.read_with(cx, |state, _| {
+                (
+                    state.requested_path().display().to_string(),
+                    state.requested_path().display().to_string(),
+                    state.session(),
+                    state.repo_session().map(|repo| repo.repo_id.clone()),
+                    state.graph_request().clone(),
+                    state.requested_raw_refs().to_vec(),
+                    state.graph().is_some(),
+                    state.requested_saved_refs(),
+                )
+            });
+        // A continuation of the same first-read restoration (a toolbar edit or
+        // refresh advanced the revision after adoption but before the page
+        // existed) still needs the saved-identity path: no live catalog exists
+        // to rebind those exact bytes yet.
+        let saved_view_read = restored || (!raw_refs.is_empty() && saved_refs);
+        if restored && already_published {
+            // A page was published by an explicit fixture while the restore ran.
+            // Do not start a second production read over it; release the claim
+            // so the ordinary policy can proceed.
+            self.app.update(cx, |state, _| {
+                state.release_graph_load_claim(revision);
+            });
+            return;
+        }
+        let (Some(session), Some(repo_id)) = (session, repo_id) else {
+            self.app.update(cx, |state, _| {
+                state.release_graph_load_claim(revision);
+            });
+            return;
+        };
+        let first_parent = request.options.first_parent;
+        let worker_label = worker_label.clone();
+        let state = self.app.clone();
+        let jobs = self.app.read_with(cx, |state, _| state.jobs());
+        self.load.start(
+            &jobs,
+            cx,
+            move |cancel| {
+                let mut selection = request.selection.to_core();
+                if !raw_refs.is_empty()
+                    && let treering_core::types::GraphSelection::Branches { ref_ids, .. } =
+                        &mut selection
+                {
+                    ref_ids.clear(); // exact raw bytes are rebound by the worker
+                }
+                let request = LoadGraphRequest::Load {
+                    request_id: "graph-load".into(),
+                    repo_id: repo_id.clone(),
+                    selection,
+                    options: request.options,
+                    count,
+                };
+                let result = if saved_view_read {
+                    session
+                        .service()
+                        .load_graph_for_saved_refs(request, &raw_refs, cancel)?
+                } else {
+                    session
+                        .service()
+                        .load_graph_for_retained_refs(request, &raw_refs, cancel)?
+                };
+                let refs = session.retained_native_refs(&repo_id, &result.query_id)?;
+                let view = repo_graph_from_result(&result, &refs, &worker_label, first_parent)
+                    .map_err(|error| {
+                        treering_core::types::AppError::new(
+                            "",
+                            treering_core::types::ErrorCode::ParseError,
+                            &error,
+                            false,
+                        )
+                    })?;
+                let filter = saved_view_read.then(|| effective_filter(&result, &refs));
+                let warnings: Vec<Warning> = if saved_view_read {
+                    result
+                        .warnings
+                        .iter()
+                        .filter(|warning| {
+                            warning.code == "viewBranchMissing"
+                                || warning.code == "viewFilterEmpty"
+                        })
+                        .cloned()
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                Ok::<_, treering_core::types::AppError>((
+                    LoadedGraph {
+                        view,
+                        result: Arc::new(result),
+                        native_refs: refs,
+                    },
+                    filter,
+                    warnings,
+                ))
+            },
+            move |view, result, cx| {
+                let live = state.read_with(cx, |state, _| {
+                    (state.graph_revision(), state.repo_epoch())
+                });
+                if live != (revision, repo_epoch) {
+                    return;
+                }
+                match result {
+                    Ok(Ok((loaded, filter, warnings))) => {
+                        perf_trace::content_ready(loaded.view.commits.len());
+                        let restored = filter.is_some();
+                        state.update(cx, |state, cx| {
+                            if let Some(filter) = filter {
+                                state.apply_restored_filter(
+                                    repo_epoch,
+                                    revision,
+                                    filter,
+                                    warnings,
+                                    cx,
+                                );
+                            }
+                            state.publish_session_graph(revision, loaded, cx);
+                        });
+                        view.sync_from_state(state.clone(), cx);
+                        if restored {
+                            view.apply_view_columns(cx);
+                        }
+                        view.start_perf_scroll_if_requested(cx);
+                    }
+                    Ok(Err(error)) => view.fail_load(path_label.clone(), error.message, cx),
+                    Err(JobError::Spawn(error)) => view.fail_load(path_label.clone(), error, cx),
+                    Err(JobError::Disconnected) => view.fail_load(
+                        path_label.clone(),
                         "background graph worker disconnected".into(),
                         cx,
                     ),
@@ -551,6 +881,8 @@ impl GraphView {
             loading_more,
             limit_reached,
             session_present,
+            saved_views,
+            effective_options,
         ) = state.read_with(cx, |state, _| {
             (
                 state.graph_revision(),
@@ -568,10 +900,23 @@ impl GraphView {
                 state.loading_more(),
                 state.limit_reached(),
                 state.session().is_some(),
+                state.view_columns(),
+                state.effective_graph_options(),
             )
         });
         let mut changed = false;
-        let options = row_options(&preferences);
+        if revision != self.graph_revision || repo_epoch != self.repo_epoch {
+            // A previous binding's parked read can never authorize a read for
+            // this one; the ordinary load path starts the new claim.
+            self.restore_wait = None;
+        }
+        if repo_epoch != self.repo_epoch {
+            // A repository switch starts from its own (not the previous
+            // repository's) column widths. A restore adopts the saved widths
+            // when its first page lands.
+            self.columns = columns_from_saved(saved_views);
+        }
+        let options = row_options(&preferences, &effective_options);
         if options != self.row_options || preferences.paging.auto_load != self.auto_load {
             self.row_options = options;
             self.auto_load = preferences.paging.auto_load;
@@ -980,6 +1325,23 @@ impl GraphView {
         self.columns
     }
 
+    /// Adopt the restored per-repository column widths after a first read.
+    fn apply_view_columns(&mut self, cx: &mut Context<Self>) {
+        let widths = self.app.read_with(cx, |state, _| state.view_columns());
+        let columns = columns_from_saved(widths);
+        if columns != self.columns {
+            self.columns = columns;
+            cx.notify();
+        }
+    }
+
+    fn commit_columns(&mut self, cx: &mut Context<Self>) {
+        let epoch = self.repo_epoch;
+        let widths = saved_columns(self.columns);
+        self.app
+            .update(cx, |state, cx| state.note_view_columns(epoch, widths, cx));
+    }
+
     /// Select one display row through the same revision-stamped path as a
     /// click. Used by keyboard handling and tests.
     pub fn select_display_row(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -1313,6 +1675,7 @@ impl GraphView {
             column,
             start_x: f32::from(event.position.x),
             start_width: self.columns.of(column),
+            repo_epoch: self.repo_epoch,
         });
         cx.notify();
     }
@@ -1337,11 +1700,15 @@ impl GraphView {
     /// adjustments: set one column's width within the same bounds as a drag.
     pub fn set_column_width(&mut self, column: Column, width: f32, cx: &mut Context<Self>) {
         self.columns.set(column, width);
+        self.commit_columns(cx);
         cx.notify();
     }
 
     fn on_mouse_up(&mut self, _event: &MouseUpEvent, _window: &mut Window, cx: &mut Context<Self>) {
-        if self.drag.take().is_some() {
+        if let Some(drag) = self.drag.take() {
+            if drag.repo_epoch == self.repo_epoch {
+                self.commit_columns(cx);
+            }
             cx.notify();
         }
     }
