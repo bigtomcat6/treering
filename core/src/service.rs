@@ -1,7 +1,7 @@
 #[cfg(any(test, feature = "test-support"))]
 use std::sync::atomic::AtomicUsize;
 use std::{os::unix::ffi::OsStrExt,path::{Path,PathBuf},sync::{Arc,Mutex,MutexGuard,RwLock,atomic::{AtomicBool,Ordering}}};
-use crate::{askpass::AskpassBroker,avatars::AvatarService,exec::{CancelToken,UserEnv,OpRunner,check_read_cancel},git::*,integrations::launcher::BackgroundLauncher,notice::Notifier,review::{ReviewStore,repo_key},session::{Session,HistoryCandidate,OpenOwner,history_ids,error},projects::StoreTicket,store::Clock,types::*,watcher::{RepoWatcher,WatchGate}};
+use crate::{askpass::AskpassBroker,avatars::AvatarService,exec::{CancelToken,UserEnv,OpRunner,check_read_cancel},git::*,integrations::launcher::BackgroundLauncher,notice::Notifier,review::{ReviewStore,repo_key},session::{Session,HistoryCandidate,OpenOwner,RegistryBinding,history_ids,error},projects::StoreTicket,store::Clock,types::*,watcher::{RepoWatcher,WatchGate}};
 pub use crate::session::{PickerLease,DropAdmission,DropLease,DropPublishLease};
 
 /// Native folder picker behind `add_project`. Blocking: `pick_and_add` calls it
@@ -90,7 +90,11 @@ impl Service {
     pub fn current_user_env(&self)->Result<UserEnv,AppError> {self.user_env.lock().unwrap_or_else(|p|p.into_inner()).clone().ok_or_else(||error(ErrorCode::NotConfigured,"用户环境未初始化"))}
     fn lock(&self)->Result<MutexGuard<'_,Session>,AppError> {self.session.lock().map_err(|_|error(ErrorCode::StaleSession,"Session mutex is poisoned; restart the application"))}
     fn revoke_locked(&self,s:&mut Session) {
+        let registry_binding=s.registry_binding.take();
         s.invalidate();
+        // Only metadata revocation preserves a recovery identity; this is not
+        // an active repo binding and cannot authorize any read or write.
+        s.registry_binding=registry_binding;
         self.watch.lock().unwrap_or_else(|p|p.into_inner()).activate(None);
     }
     /// Stop and join the installed watcher only if no repository is current.
@@ -194,6 +198,37 @@ impl Service {
             if let Some(hook)=hook {hook();}
         }
         let lease=self.begin_open_with(project_id,repository_id,Some(&cancel))?;
+        self.prepare_open(lease,cancel)
+    }
+    /// Resolve only a prior registry open revoked by metadata validation. A
+    /// current binding needs no reopen; a newer explicit selection takes priority.
+    pub fn prepare_project_reopen(&self,repo_id:&str,cancel:CancelToken)->Result<Option<PreparedProjectOpen>,AppError> {
+        let (binding,stamp,ticket)={
+            let s=self.lock()?;
+            check_read_cancel(Some(&cancel))?;
+            s.live()?;
+            if s.repo_binding(repo_id).is_ok() {return Ok(None);}
+            let stamp=s.reopen_stamp()?;
+            let binding=s.registry_binding.clone().filter(|b|b.repo_id==repo_id)
+                .ok_or_else(||error(ErrorCode::StaleSession,"The repository selection is no longer registered for refresh; select it again"))?;
+            (binding,stamp,s.project_operation_ticket()?)
+        };
+        let RegistryBinding {project_id,repository_id,repo,..}=binding;
+        let (project_root,candidate_root,cached)=self.open_tree_binding(&ticket,&project_id,&repository_id)?;
+        if cached.root!=repo.root||cached.git_dir!=repo.git_dir||cached.common_dir!=repo.common_dir||cached.format!=repo.format||cached.identity()!=repo.identity() {
+            return Err(error(ErrorCode::RepositoryChanged,"Registered repository identity changed; select it again"));
+        }
+        let owner={
+            let mut s=self.lock()?;
+            check_read_cancel(Some(&cancel))?;
+            ticket.admit()?;
+            if s.reopen_stamp()?!=stamp {return Err(error(ErrorCode::StaleRequest,"A repository selection superseded refresh"));}
+            s.begin_open(&project_id,&repository_id)?
+        };
+        let lease=OpenLease {session:self.session.clone(),owner,project_id,repository_id,project_root,candidate_root,repo,consumed:AtomicBool::new(false)};
+        self.prepare_open(lease,cancel).map(Some)
+    }
+    fn prepare_open(&self,lease:OpenLease,cancel:CancelToken)->Result<PreparedProjectOpen,AppError> {
         let reads=Runner::for_cancellable_read(cancel.clone());
         // Reads synchronously reap their children. Shutting down this runner
         // would also cancel the caller's token before foreground publication.
@@ -223,7 +258,7 @@ impl Service {
                 revalidate_repo(reads,&git,&lease.repo,&budget)?;
                 let classified=classify_project_root(reads,&git,&candidate_canonical,&budget,&read_cancel)?;
                 let repo=match classified {
-                    RootKind::Repository(repo) if repo.root==lease.repo.root&&repo.git_dir==lease.repo.git_dir&&repo.common_dir==lease.repo.common_dir&&repo.format==lease.repo.format=>repo,
+                    RootKind::Repository(repo) if repo.root==lease.repo.root&&repo.git_dir==lease.repo.git_dir&&repo.common_dir==lease.repo.common_dir&&repo.format==lease.repo.format&&repo.identity()==lease.repo.identity()=>repo,
                     _=>return Err(error(ErrorCode::RepositoryChanged,"Registered repository identity changed")),
                 };
                 Ok((git,repo))
@@ -240,7 +275,8 @@ impl Service {
             let mut s=self.lock()?;
             s.check_open(&lease.owner)?;
             check_read_cancel(cancel)?;
-            let info=s.set_repo(repo)?;s.git=Some(git);
+            let info=s.set_repo(repo.clone())?;s.git=Some(git);
+            s.registry_binding=Some(RegistryBinding {repo_id:info.repo_id.clone(),project_id:lease.project_id.clone(),repository_id:lease.repository_id.clone(),repo});
             self.watch.lock().unwrap_or_else(|p|p.into_inner()).activate(None);
             Ok(OpenProjectResult {project_id:lease.project_id.clone(),repository_id:lease.repository_id.clone(),repo_key,repo:info})
     }
@@ -456,7 +492,11 @@ impl Service {
         s.check_diff(stamp)?;result
     }
     pub fn invalidate(&self) {
-        match self.session.lock() {Ok(mut s)=>self.revoke_locked(&mut s),Err(p)=>{let mut s=p.into_inner();self.revoke_locked(&mut s)}}
+        {
+            let mut s=self.session.lock().unwrap_or_else(|p|p.into_inner());
+            s.registry_binding=None;
+            self.revoke_locked(&mut s);
+        }
         service_checkpoint(ServiceStage::Revoked);
         self.invalidate_project_scans();
         self.stop_watcher_if_unbound();
@@ -582,7 +622,7 @@ mod tests {
         use std::sync::mpsc::channel;
         fn receive(rx:&std::sync::mpsc::Receiver<Notice>,seen:&mut u64,what:&str)->u64 {
             match rx.recv_timeout(std::time::Duration::from_secs(5)) {
-                Ok(Notice::RepoChanged(revision))=>{assert!(revision>*seen,"{what}: revision {revision} must exceed {seen}");*seen=revision;revision},
+                Ok(Notice::RepoChanged { revision, .. })=>{assert!(revision>*seen,"{what}: revision {revision} must exceed {seen}");*seen=revision;revision},
                 Ok(Notice::PromptPending(_))=>panic!("{what}: unexpected prompt notice"),
                 Ok(Notice::AvatarsReady(_))=>panic!("{what}: unexpected avatar notice"),
                 Err(error)=>panic!("{what}: no notification within 5 s: {error:?}"),
@@ -613,7 +653,7 @@ mod tests {
         receive(&rx,&mut seen,"B watcher before old cleanup");
         end.wait();worker.join().unwrap();
         assert_eq!(s.list_projects().unwrap().list.active_repo_id,Some(opened.repo.repo_id));
-        while let Ok(Notice::RepoChanged(revision))=rx.try_recv() {assert!(revision>seen,"drained revision must be monotonic");seen=revision;}
+        while let Ok(Notice::RepoChanged { revision, .. })=rx.try_recv() {assert!(revision>seen,"drained revision must be monotonic");seen=revision;}
         b.write(b"after-late-cleanup",b"changed\n");
         receive(&rx,&mut seen,"B watcher after old cleanup");
         s.shutdown();
