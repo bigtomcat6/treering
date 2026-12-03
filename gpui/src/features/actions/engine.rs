@@ -181,9 +181,8 @@ pub(crate) struct PreparedAction {
     pub graph: Arc<GraphResult>,
     pub target: ContextTarget,
     pub target_ref_id: Option<String>,
-    /// Pre-consent workspace identity for worktree writes. Captured on the
-    /// prepare worker and checked again by core immediately before Git runs.
-    pub workspace: Option<Arc<WorkspaceIdentity>>,
+    /// Write preflight, independent of the retained authority for reads.
+    pub workspace: Result<WorkspaceIdentity, AppError>,
     /// For a reset-file request, the details/file binding and its exact target.
     pub reset_file: Option<ResetFilePreview>,
 }
@@ -252,6 +251,7 @@ impl PreparedAction {
     /// target. This is a comparison against the retained snapshot, never a new
     /// repository read.
     pub(crate) fn verify_intent(&self, intent: &LocalAction) -> Result<(), AppError> {
+        self.workspace.as_ref().map_err(Clone::clone)?;
         let commit = self.target.commit_oid().unwrap_or_default();
         let raw = self.target.raw_ref.as_deref();
         let raw_matches = |expected: &[u8]| raw == Some(expected) && raw.is_some();
@@ -420,11 +420,7 @@ impl ActionEngine {
         };
         // Capture the workspace exactly once, before any menu or confirmation
         // is shown. The same identity is checked again by core before Git runs.
-        let workspace = if needs_workspace_identity(target, reset_file.is_some()) {
-            Some(service.capture_workspace_identity(&repo.repo_id, query_id, reset_file)?)
-        } else {
-            None
-        };
+        let workspace = service.capture_workspace_identity(&repo.repo_id, query_id, reset_file);
         if cancel.is_cancelled() {
             return Err(AppError::new("", ErrorCode::Cancelled, "动作已取消", false));
         }
@@ -440,7 +436,7 @@ impl ActionEngine {
             graph,
             target: target.clone(),
             target_ref_id,
-            workspace: workspace.map(Arc::new),
+            workspace,
             reset_file: reset_preview,
         }))
     }
@@ -550,11 +546,7 @@ impl ActionEngine {
             }
             None => None,
         };
-        let workspace = if needs_workspace_identity(target, reset_file.is_some()) {
-            Some(service.capture_workspace_identity(&repo_id, &graph.query_id, reset_file)?)
-        } else {
-            None
-        };
+        let workspace = service.capture_workspace_identity(&repo_id, &graph.query_id, reset_file);
         if cancel.is_cancelled() {
             return Err(AppError::new("", ErrorCode::Cancelled, "动作已取消", false));
         }
@@ -570,7 +562,7 @@ impl ActionEngine {
             graph: Arc::new(graph),
             target: target.clone(),
             target_ref_id,
-            workspace: workspace.map(Arc::new),
+            workspace,
             reset_file: reset_preview,
         }))
     }
@@ -630,12 +622,9 @@ impl ActionEngine {
             query_id: prepared.query_id.clone(),
             action,
         };
-        let outcome = if let Some(workspace) = prepared.workspace.clone() {
-            prepared
-                .service
-                .run_confirmed_action_workspace(request, cancel.clone(), Some((*workspace).clone()))
-        } else {
-            prepared.service.run_confirmed_action(request, cancel.clone())
+        let outcome = match &prepared.workspace {
+            Ok(workspace) => prepared.service.run_confirmed_action_workspace(request, cancel.clone(), Some(workspace.clone())),
+            Err(error) => return RunOutcome::Failed(error.clone()),
         };
         match outcome {
             Ok(result) => RunOutcome::Completed(result),
@@ -645,20 +634,6 @@ impl ActionEngine {
             Err(error) => RunOutcome::Failed(error),
         }
     }
-}
-
-fn needs_workspace_identity(target: &ContextTarget, reset_file: bool) -> bool {
-    // A commit row's menu includes Reset Branch, whose Hard mode rewrites the
-    // worktree; capture the bounded affected state before the menu so a later
-    // hard reset can refuse a post-consent edit. Stash/uncommitted rows cover
-    // stash, hard reset and clean. A reset-file request binds one file instead.
-    reset_file
-        || matches!(
-            target.target,
-            crate::app_state::RowTarget::Commit { .. }
-                | crate::app_state::RowTarget::Stash { .. }
-                | crate::app_state::RowTarget::Uncommitted
-        )
 }
 
 fn discover_root(
@@ -920,7 +895,7 @@ impl PreparedAction {
             graph: self.graph.clone(),
             target: self.target.clone(),
             target_ref_id: self.target_ref_id.clone(),
-            workspace: Some(Arc::new(workspace)),
+            workspace: Ok(workspace),
             reset_file: Some(preview),
         }))
     }

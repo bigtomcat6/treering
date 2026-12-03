@@ -183,8 +183,8 @@ mod tests {
     use super::*;
     use crate::types::RefType;
 
-    fn tag(commit: &str) -> ResolvedRef {
-        ResolvedRef { raw: b"refs/tags/v1".to_vec(), short: OsString::from("v1"), kind: RefType::Tag, oid: commit.into(), object_oid: commit.into() }
+    fn tag(commit: &str, object: &str) -> ResolvedRef {
+        ResolvedRef { raw: b"refs/tags/v1".to_vec(), short: OsString::from("v1"), kind: RefType::Tag, oid: commit.into(), object_oid: object.into() }
     }
 
     fn record(name: &[u8], object_type: &[u8], object: &str, peeled: Option<&str>) -> Vec<u8> {
@@ -202,7 +202,7 @@ mod tests {
         let tag_oid = "b".repeat(40);
         let mut bytes = record(b"refs/tags/v1/child", b"tag", &"c".repeat(40), Some(&commit));
         bytes.extend_from_slice(&record(b"refs/tags/v1", b"tag", &tag_oid, Some(&commit)));
-        let selected = select_record(&bytes, &tag(&commit), ObjectFormat::Sha1).unwrap();
+        let selected = select_record(&bytes, &tag(&commit, &tag_oid), ObjectFormat::Sha1).unwrap();
         assert_eq!(selected.object, tag_oid);
     }
 
@@ -211,14 +211,16 @@ mod tests {
         let commit = "a".repeat(40);
         let tag_oid = "b".repeat(40);
         let child = record(b"refs/tags/v1/child", b"tag", &tag_oid, Some(&commit));
-        assert_eq!(select_record(&child, &tag(&commit), ObjectFormat::Sha1).unwrap_err().code, ErrorCode::RepositoryChanged);
+        assert_eq!(select_record(&child, &tag(&commit, &tag_oid), ObjectFormat::Sha1).unwrap_err().code, ErrorCode::RepositoryChanged);
         // A lightweight tag stores the commit directly and is a valid record.
         let light = record(b"refs/tags/v1", b"commit", &commit, None);
-        assert!(!select_record(&light, &tag(&commit), ObjectFormat::Sha1).unwrap().annotated);
+        assert!(!select_record(&light, &tag(&commit, &commit), ObjectFormat::Sha1).unwrap().annotated);
         let moved_light = record(b"refs/tags/v1", b"commit", &tag_oid, None);
-        assert_eq!(select_record(&moved_light, &tag(&commit), ObjectFormat::Sha1).unwrap_err().code, ErrorCode::RepositoryChanged);
+        assert_eq!(select_record(&moved_light, &tag(&commit, &commit), ObjectFormat::Sha1).unwrap_err().code, ErrorCode::RepositoryChanged);
         let moved = record(b"refs/tags/v1", b"tag", &tag_oid, Some(&"c".repeat(40)));
-        assert_eq!(select_record(&moved, &tag(&commit), ObjectFormat::Sha1).unwrap_err().code, ErrorCode::RepositoryChanged);
+        assert_eq!(select_record(&moved, &tag(&commit, &tag_oid), ObjectFormat::Sha1).unwrap_err().code, ErrorCode::RepositoryChanged);
+        let reannotated = record(b"refs/tags/v1", b"tag", &"d".repeat(40), Some(&commit));
+        assert_eq!(select_record(&reannotated, &tag(&commit, &tag_oid), ObjectFormat::Sha1).unwrap_err().code, ErrorCode::RepositoryChanged);
     }
 
     #[test]

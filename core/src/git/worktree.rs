@@ -384,12 +384,7 @@ fn fnv1a(bytes:&[u8],seed:u64)->u64 {
 }
 
 pub(crate) fn read_worktree_entry_state(root:&Path,path:&[u8],remaining:&mut u64)->Result<WorktreeEntryState,AppError> {
-    let full=super::validate_worktree_path(root,path)?;
-    let metadata=match std::fs::symlink_metadata(&full) {
-        Ok(metadata)=>metadata,
-        Err(e) if e.kind()==std::io::ErrorKind::NotFound=>return Ok(WorktreeEntryState::Missing),
-        Err(e)=>return Err(super::process::error(ErrorCode::GitFailed,&format!("无法检查工作区文件：{e}"))),
-    };
+    let Some((full, metadata)) = inspect_worktree_leaf(root, path)? else { return Ok(WorktreeEntryState::Missing); };
     let modified=modified(&metadata)?;
     if metadata.file_type().is_symlink() {
         let target=std::fs::read_link(&full).map_err(|e|super::process::error(ErrorCode::GitFailed,&format!("无法读取符号链接：{e}")))?.into_os_string().into_vec();
@@ -431,9 +426,78 @@ pub(crate) fn read_worktree_entry_state(root:&Path,path:&[u8],remaining:&mut u64
     Ok(WorktreeEntryState::File {len,mode:metadata.permissions().mode(),modified,digest})
 }
 
+fn obstructed_destination() -> AppError {
+    super::process::error(ErrorCode::InvalidFile, "重置目标被本地文件、目录或链接阻挡；请先移走该内容")
+}
+
+/// Walk without following links. A missing ancestor means the leaf is
+/// missing; a non-directory ancestor is an obstruction.
+fn inspect_worktree_leaf(root: &Path, path: &[u8]) -> Result<Option<(std::path::PathBuf, std::fs::Metadata)>, AppError> {
+    super::validate_tree_path(path)?;
+    let mut full = root.to_path_buf();
+    let mut parts = path.split(|&byte| byte == b'/').peekable();
+    while let Some(part) = parts.next() {
+        full.push(OsString::from_vec(part.to_vec()));
+        let metadata = match std::fs::symlink_metadata(&full) {
+            Ok(metadata) => metadata,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(super::process::error(ErrorCode::InvalidFile, &format!("无法验证工作区路径：{e}"))),
+        };
+        if parts.peek().is_none() {
+            return Ok(Some((full, metadata)));
+        }
+        if !metadata.is_dir() { return Err(obstructed_destination()); }
+    }
+    Err(obstructed_destination())
+}
+
+pub(crate) fn existing_reset_destination(root: &Path, path: &[u8]) -> Result<bool, AppError> {
+    let Some((_, metadata)) = inspect_worktree_leaf(root, path)? else { return Ok(false); };
+    if metadata.is_file() || metadata.file_type().is_symlink() { Ok(true) } else { Err(obstructed_destination()) }
+}
+
+/// Hard reset can unlink ignored obstructions that porcelain never reports.
+/// Refuse them even if they existed at consent; only exact, visible index
+/// paths may already occupy target leaves. Like the workspace fingerprint,
+/// this final check cannot lock out an external writer before Git starts.
+pub(crate) fn verify_hard_reset_destination(r: &Runner, g: &GitExec, repo: &Repo, oid: &str, b: &Budget) -> Result<(), AppError> {
+    let read = |args: &[&str]| {
+        let args = args.iter().map(OsString::from).collect::<Vec<_>>();
+        let output = super::strict_run(r, g, repo, &args, &[], STATUS_CAP, STATUS_SECONDS, b)?;
+        if output.status != 0 || !output.stderr.is_empty() { return Err(super::history::failed(&output)); }
+        Ok(output.stdout)
+    };
+    let index = read(&["ls-files", "-v", "-z"])?;
+    let mut rest = index.as_slice();
+    let mut tracked = HashSet::new();
+    while !rest.is_empty() {
+        let record = next_nul(&mut rest)?;
+        let [flag, b' ', path @ ..] = record else { return Err(malformed("Invalid index path record")); };
+        // Skip-worktree and assume-unchanged can hide tracked edits from status.
+        if *flag == b'S' || flag.is_ascii_lowercase() {
+            return Err(super::process::error(ErrorCode::InvalidFile, "暂存区包含跳过检查的路径，无法安全执行硬重置"));
+        }
+        super::validate_tree_path(path)?;
+        tracked.insert(path);
+    }
+    let target = read(&["ls-tree", "-r", "-z", "--name-only", oid, "--"])?;
+    let mut rest = target.as_slice();
+    for _ in 0..WORKSPACE_ENTRY_LIMIT {
+        if rest.is_empty() { break; }
+        b.remaining()?;
+        let path = next_nul(&mut rest)?;
+        if existing_reset_destination(&repo.root, path)? && !tracked.contains(path) {
+            return Err(obstructed_destination());
+        }
+    }
+    if rest.is_empty() { Ok(()) } else { Err(limit()) }
+}
+
 pub(crate) fn read_worktree_file_state(root:&Path,path:&[u8])->Result<WorktreeEntryState,AppError> {
     let mut remaining=FILE_HASH_CAP;
-    read_worktree_entry_state(root,path,&mut remaining)
+    let state = read_worktree_entry_state(root,path,&mut remaining)?;
+    if matches!(state, WorktreeEntryState::Directory { .. }) { return Err(obstructed_destination()); }
+    Ok(state)
 }
 
 #[cfg(test)]

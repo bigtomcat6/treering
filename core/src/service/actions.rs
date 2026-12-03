@@ -375,8 +375,9 @@ impl Service {
         if status != expected.status { return Err(workspace_changed()); }
         let index = read_index_bytes(ctx.reads, git, repo, &budget)?;
         if index != expected.index { return Err(workspace_changed()); }
-        // Compare only the state this exact action/options can reach; the
-        // coarse status and index already refuse any path-set or staged change.
+        // Compare the visible affected state this action can reach. Porcelain
+        // omits ignored paths: hard reset separately verifies its destination
+        // tree and refuses obstructions rather than treating this as consent.
         let required = workspace_scope(action);
         if required != WorkspaceScope::None {
             let current = read_workspace_affected(ctx.reads, git, repo, &guard, &status, &budget)?;

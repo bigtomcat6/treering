@@ -196,6 +196,11 @@ pub fn has_merge_after(ctx: &ActionCtx, oid: &str) -> Result<bool, AppError> {
     Ok(!out.stdout.trim_ascii().is_empty())
 }
 
+pub(super) fn verify_hard_reset_destination(ctx: &ActionCtx, oid: &str) -> Result<(), AppError> {
+    let budget = Budget::with_duration(ctx.deadline.saturating_duration_since(Instant::now()).min(std::time::Duration::from_secs(CHECK_SECONDS)));
+    crate::git::verify_hard_reset_destination(ctx.reads, ctx.git, ctx.repo, oid, &budget)
+}
+
 pub fn has_staged_changes(ctx: &ActionCtx) -> Result<bool, AppError> {
     // `diff.external` with `diff.trustExitCode` would run a repository helper
     // even with `--quiet`, and textconv filters are likewise user code.

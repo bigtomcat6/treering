@@ -1083,6 +1083,29 @@ fn copy_subject_preserves_backslashes_and_other_escape_like_bytes(cx: &mut TestA
 }
 
 #[gpui::test]
+fn copy_subject_is_exact_utf8_when_git_configures_legacy_output(cx: &mut TestAppContext) {
+    let fixture = Fixture::new();
+    fixture.git(&["config", "i18n.commitEncoding", "ISO-8859-1"]);
+    fixture.git(&["config", "i18n.logOutputEncoding", "ISO-8859-1"]);
+    fixture.write("a.txt", b"one\n");
+    fixture.write("commit-message", b"caf\xe9 \\n\n");
+    fixture.git(&["add", "a.txt"]);
+    fixture.git(&["commit", "-q", "-F", "commit-message"]);
+    std::fs::remove_file(fixture.repo.join("commit-message")).unwrap();
+    let native = fixture.git_command().args(["log", "-1", "--format=%s"]).output().unwrap();
+    assert!(native.status.success());
+    assert_eq!(native.stdout, b"caf\xe9 \\n\n");
+
+    let head = fixture.oid("HEAD");
+    let harness = Harness::new(fixture, true, cx);
+    harness.open_menu(harness.commit_target(&head, cx), cx);
+    let copy_index = harness.menu_labels(cx).iter()
+        .position(|label| *label == actions::copy::MENU_COPY_SUBJECT).unwrap();
+    harness.choose_menu(copy_index, cx);
+    assert_eq!(cx.read_from_clipboard().and_then(|item| item.text()).as_deref(), Some(r"café \n"));
+}
+
+#[gpui::test]
 fn read_only_disables_writes_but_keeps_copy(cx: &mut TestAppContext) {
     let fixture = Fixture::new();
     let head = fixture.commit_file("a.txt", b"one\n", "one");
@@ -1194,6 +1217,49 @@ fn mounted_read_only_copy_dispatches_through_the_production_menu(cx: &mut TestAp
         Some(head.clone()),
         "copy must still dispatch in read-only mode"
     );
+}
+
+#[gpui::test]
+fn mounted_read_entries_survive_an_unverifiable_write_fingerprint(cx: &mut TestAppContext) {
+    let fixture = Fixture::new();
+    let head = fixture.commit_file("a.txt", b"one\n", "one");
+    fixture.git(&["tag", "retained"]);
+    std::fs::File::create(fixture.repo.join("large-untracked")).unwrap().set_len(33 * 1024 * 1024).unwrap();
+    let harness = Harness::new(fixture, true, cx);
+    let controller = harness.controller.clone();
+    let (_view, visual) = cx.add_window_view(|_, _| MountedController(controller.clone()));
+    let wait_for = |visual: &mut gpui::VisualTestContext, selector: &'static str| {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            visual.cx.executor().advance_clock(Duration::from_millis(20));
+            visual.update(|window, _| window.refresh());
+            visual.run_until_parked();
+            if visual.debug_bounds(selector).is_some() { break; }
+            assert!(Instant::now() < deadline, "missing selector {selector}");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    };
+    let open_tag = |visual: &mut gpui::VisualTestContext| {
+        harness.state.update(visual, |state, cx| {
+            assert!(state.emit_context_target(state.graph_revision(), &head, Some(b"refs/tags/retained".to_vec()), point(px(10.), px(10.)), cx));
+        });
+        wait_for(visual, "treering-action-menu");
+    };
+    open_tag(visual);
+    controller.read_with(visual, |controller, _| {
+        assert_eq!(controller.menu_labels(), vec![actions::copy::MENU_VIEW_TAG_DETAILS, actions::copy::MENU_COPY_TAG_NAME, actions::copy::MENU_DELETE_TAG]);
+        assert!(controller.menu_disabled_reason(0).is_none());
+        assert!(controller.menu_disabled_reason(1).is_none());
+        assert!(controller.menu_disabled_reason(2).is_some());
+    });
+    mounted_click(visual, "treering-action-item-2");
+    assert!(!controller.read_with(visual, |controller, _| controller.dialog_open()), "a refused write must not present confirmation");
+    mounted_click(visual, "treering-action-item-1");
+    assert_eq!(visual.read_from_clipboard().and_then(|item| item.text()).as_deref(), Some("retained"));
+    open_tag(visual);
+    mounted_click(visual, "treering-action-item-0");
+    wait_for(visual, "treering-tag-details");
+    assert_eq!(harness.fixture.oid("refs/tags/retained"), head);
 }
 
 #[gpui::test]

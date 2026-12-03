@@ -105,7 +105,12 @@ fn reset(ctx: &ActionCtx, oid: &str, mode: ResetMode, head: &HeadState) -> Resul
     // user saw when the action was bound to the snapshot.
     checks::verify_head(ctx, head)?;
     let name = match mode { ResetMode::Soft => "soft", ResetMode::Mixed => "mixed", ResetMode::Hard => "hard" };
-    let args = vec![OsString::from("reset"), OsString::from(format!("--{name}")), OsString::from(oid), OsString::from("--")];
+    let mut args = vec![OsString::from("reset"), OsString::from(format!("--{name}"))];
+    if mode == ResetMode::Hard {
+        args.push("--no-recurse-submodules".into());
+        checks::verify_hard_reset_destination(ctx, oid)?;
+    }
+    args.extend([OsString::from(oid), OsString::from("--")]);
     let outcomes = vec![step(ctx, StepKind::Reset, Some(oid.to_owned()), &args, &[])];
     Ok(finish(&outcomes))
 }

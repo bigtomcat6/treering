@@ -686,7 +686,14 @@ impl ActionsController {
                 state.storage_mode() == crate::app_state::StorageMode::ReadOnly,
             )
         });
-        let items = menu::build(&prepared.graph, &target, &request, stale, read_only);
+        let mut items = menu::build(&prepared.graph, &target, &request, stale, read_only);
+        if let Err(error) = &prepared.workspace {
+            for item in &mut items {
+                if matches!(item.command, MenuCommand::Write(_)) && item.disabled_reason.is_none() {
+                    item.disabled_reason = Some(error.message.clone());
+                }
+            }
+        }
         if items.is_empty() {
             return;
         }
@@ -979,9 +986,11 @@ impl ActionsController {
             query_id: prepared.query_id.clone(),
             ref_id,
         };
-        let service = prepared.service.clone();
         self.details_slot.start(&self.jobs, cx, move |_| {
-            service.get_tag_details(request)
+            // The fallback preview owns its temporary service and query.
+            let result = prepared.service.get_tag_details(request);
+            drop(prepared);
+            result
         }, move |this, result, cx| {
             let Some(key) = this.details_pending.take() else { return; };
             if this.state.read_with(cx, |state, _| (state.repo_epoch(), state.graph_revision())) != key {

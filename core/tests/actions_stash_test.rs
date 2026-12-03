@@ -737,6 +737,69 @@ fn confirmed_hard_reset_refuses_an_edit_with_the_same_status() {
 }
 
 #[test]
+fn confirmed_hard_resets_leave_ignored_destination_obstructions_intact() {
+    for mode in ["branch", "uncommitted"] {
+        for obstruction in ["ignored", "parent", "parent/file/local"] {
+            let t = TestRepo::new(ObjectFormat::Sha1);
+            t.write(b".gitignore", b"/ignored\n/parent\n");
+            let base = t.commit("base");
+            t.write(b"ignored", b"tracked in target\n");
+            t.write(b"parent/file", b"tracked in target\n");
+            t.git(&["add", "-f", "ignored", "parent/file"]);
+            let target = t.commit("target");
+            let action = if mode == "branch" {
+                t.git(&["branch", "retain-target", &target]);
+                t.git(&["reset", "--hard", &base]);
+                Action::ResetBranch { oid: target, mode: ResetMode::Hard }
+            } else {
+                t.git(&["rm", "ignored", "parent/file"]);
+                Action::ResetUncommitted { mode: UncommittedResetMode::Hard }
+            };
+            let head = t.oid("HEAD");
+            let f = ActionFixture::open_graph(&t);
+            let workspace = f.service.capture_workspace_identity(&f.repo.repo_id, &f.graph.as_ref().unwrap().query_id, None).unwrap();
+            let status = t.git(&["status", "--porcelain"]);
+            let index = t.git(&["ls-files", "--stage"]);
+            // Introduce a file at a destination/ancestor, or a directory where
+            // Git needs to write a file. None are visible to ordinary status.
+            t.write(obstruction.as_bytes(), b"local bytes\n");
+            assert_eq!(t.git(&["status", "--porcelain"]), status);
+            let result = f.service.run_confirmed_action_workspace(
+                confirmed_request(&f, action), treering_core::exec::CancelToken::new(), Some(workspace),
+            );
+            assert_eq!(t.oid("HEAD"), head, "{mode}, {obstruction}");
+            assert_eq!(t.git(&["ls-files", "--stage"]), index, "{mode}, {obstruction}");
+            assert_eq!(read(&t, obstruction.as_bytes()), b"local bytes\n");
+            assert_eq!(result.unwrap_err().code, ErrorCode::InvalidFile);
+        }
+    }
+}
+
+#[test]
+fn file_reset_refuses_an_ignored_directory_at_the_destination() {
+    let t = TestRepo::new(ObjectFormat::Sha1);
+    t.write(b".gitignore", b"/m/local\n");
+    t.write(b"m", b"base\n");
+    t.commit("base");
+    t.write(b"m", b"target\n");
+    let target = t.commit("change");
+    t.write(b"m", b"staged\n");
+    t.git(&["add", "m"]);
+    std::fs::remove_file(t.root.join("m")).unwrap();
+    t.write(b"m/local", b"local bytes\n");
+    let f = ActionFixture::open_graph(&t);
+    let query_id = &f.graph.as_ref().unwrap().query_id;
+    let changes = details(&f, query_id, ChangeTarget::Commit { oid: target });
+    let file = find_file(&changes, "m");
+    let capture = f.service.capture_workspace_identity(&f.repo.repo_id, query_id, Some((&changes.details_id, &file.file_id)));
+    let result = f.run_on_graph(Action::ResetFileToRevision { details_id: changes.details_id.clone(), file_id: file.file_id.clone() });
+    assert_eq!(t.git(&["show", ":m"]), "staged");
+    assert_eq!(read(&t, b"m/local"), b"local bytes\n");
+    assert_eq!(capture.unwrap_err().code, ErrorCode::InvalidFile);
+    assert_eq!(result.unwrap_err().code, ErrorCode::InvalidFile);
+}
+
+#[test]
 fn confirmed_clean_refuses_an_untracked_file_edit_with_the_same_status() {
     let t = TestRepo::new(ObjectFormat::Sha1);
     t.write(b"a", b"base\n");

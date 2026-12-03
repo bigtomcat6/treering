@@ -234,7 +234,7 @@ pub fn read_history(r:&Runner,g:&GitExec,repo:&Repo,roots:&[String],n:usize,b:&B
     check_objects(r,g,repo,&ids.iter().map(|s|(s.clone(),"commit".into())).collect::<Vec<_>>(),b)?;
     if ids.is_empty(){return Ok(HistoryPage{commits:Vec::new(),requested_count:n,more:false});}
     let max=format!("--max-count={}",n+1);
-    let bytes=query(r,g,repo,&["log","--stdin","-z",&max,"--date-order","--no-notes","--no-decorate","--no-show-signature","--no-use-mailmap","--no-patch","--format=%H%x00%P%x00%an%x00%ae%x00%at%x00%s"],&stdin_oids(&ids),HISTORY_CAP,10,b)?;
+    let bytes=query(r,g,repo,&["log","--encoding=UTF-8","--stdin","-z",&max,"--date-order","--no-notes","--no-decorate","--no-show-signature","--no-use-mailmap","--no-patch","--format=%H%x00%P%x00%an%x00%ae%x00%at%x00%s"],&stdin_oids(&ids),HISTORY_CAP,10,b)?;
     let mut commits=parse_log(&bytes,repo.format)?;
     if commits.len()>n+1{return Err(malformed("Git exceeded history sentinel count"));}
     let more=commits.len()>n;commits.truncate(n);

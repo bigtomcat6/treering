@@ -127,6 +127,11 @@ fn step_with_env(ctx: &ActionCtx, env: &UserEnv, network: bool, kind: StepKind, 
     if kind != StepKind::Stash {
         full.push(OsString::from("--literal-pathspecs"));
     }
+    // Replay and reset must use the original objects inspected by the strict
+    // preflight. Use the environment so Git children see the same graph too.
+    let original_objects = matches!(kind, StepKind::DropCommit | StepKind::Reset | StepKind::ResetFile)
+        .then(|| env.with_var("GIT_NO_REPLACE_OBJECTS", "1"));
+    let env = original_objects.as_ref().unwrap_or(env);
     full.extend(args.iter().cloned());
     let policy = step_policy(remaining, network);
     match ctx.ops.run_tracked(&ctx.git.path, &ctx.repo.root, &full, env, input, policy, ctx.cancel) {

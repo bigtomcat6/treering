@@ -64,7 +64,15 @@ fn reset_uncommitted(ctx: &ActionCtx, mode: UncommittedResetMode, head: &HeadSta
     // HEAD, not merely some commit.
     checks::verify_head(ctx, head)?;
     let name = match mode { UncommittedResetMode::Mixed => "mixed", UncommittedResetMode::Hard => "hard" };
-    let args = vec![OsString::from("reset"), OsString::from(format!("--{name}")), OsString::from("HEAD"), OsString::from("--")];
+    let mut args = vec![OsString::from("reset"), OsString::from(format!("--{name}"))];
+    if mode == UncommittedResetMode::Hard {
+        let oid = head.oid.as_deref().ok_or_else(|| fail(ErrorCode::InvalidRequest, "HEAD 无提交，无法重置未提交改动"))?;
+        args.extend(["--no-recurse-submodules".into(), OsString::from(oid)]);
+        checks::verify_hard_reset_destination(ctx, oid)?;
+    } else {
+        args.push("HEAD".into());
+    }
+    args.push("--".into());
     Ok(finish(&[step(ctx, StepKind::Reset, Some("HEAD".into()), &args, &[])]))
 }
 
@@ -82,9 +90,10 @@ fn clean(ctx: &ActionCtx, directories: bool) -> Result<ActionResult, AppError> {
 /// staged. The exact raw path is validated by core before Git sees it.
 fn reset_file(ctx: &ActionCtx, commit_oid: &str, path: &[u8]) -> Result<ActionResult, AppError> {
     checks::verify_commit(ctx, commit_oid)?;
-    crate::git::validate_tree_path(path)?;
+    crate::git::existing_reset_destination(&ctx.repo.root, path)?;
     let args = vec![
         OsString::from("restore"), OsString::from("--worktree"), OsString::from("--no-overlay"),
+        OsString::from("--no-recurse-submodules"),
         OsString::from("--source"), OsString::from(commit_oid), OsString::from("--"),
         OsString::from_vec(path.to_vec()),
     ];

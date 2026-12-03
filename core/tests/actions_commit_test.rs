@@ -207,6 +207,30 @@ fn drop_commit_rules() {
 }
 
 #[test]
+fn drop_commit_replays_the_original_objects_even_if_head_has_a_replacement() {
+    let t = TestRepo::new(ObjectFormat::Sha1);
+    t.write(b"base", b"base\n");
+    let base = t.commit("base");
+    t.write(b"drop", b"drop\n");
+    let drop = t.commit("drop");
+    t.write(b"keep", b"keep\n");
+    let head = t.commit("keep");
+    let f = ActionFixture::open(&t);
+
+    // Same tree, but the replacement pretends HEAD has no selected ancestor.
+    // `rebase` must use the same original graph as the preflight checks.
+    let replacement = t.git(&["commit-tree", &t.oid("HEAD^{tree}"), "-p", &base, "-m", "replacement"]);
+    t.git(&["replace", &head, &replacement]);
+    assert_eq!(t.git(&["log", "-1", "--format=%s"]), "replacement");
+    let result = f.run(Action::DropCommit { oid: drop }).unwrap();
+    assert_eq!(result.status, ActionStatus::Succeeded, "{:?}", result.steps);
+    assert_eq!(t.git(&["log", "--format=%s"]), "keep\nbase");
+    assert_eq!(std::fs::read(t.root.join("keep")).unwrap(), b"keep\n");
+    assert!(!t.root.join("drop").exists());
+    assert_eq!(t.oid(&format!("refs/replace/{head}")), replacement);
+}
+
+#[test]
 fn reset_modes() {
     fn fixture() -> (TestRepo, ActionFixture, String) {
         let t = TestRepo::new(ObjectFormat::Sha1);
