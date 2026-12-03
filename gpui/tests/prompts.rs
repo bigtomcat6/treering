@@ -1,22 +1,26 @@
 //! Credential prompt feature coverage.
 //!
-//! The end-to-end case starts the real `treering-askpass` helper process and
-//! feeds a real `AskpassBroker` installed on a fresh `CoreSession`. Git's
+//! The end-to-end cases start the real `treering-askpass` helper process and
+//! feed a real `AskpassBroker` installed on a fresh `CoreSession`. Git's
 //! calling convention is simulated by passing the prompt as the helper's first
 //! argument and the broker's socket/token environment variables. The answer is
-//! asserted on the helper's stdout.
+//! asserted on the helper's stdout. One further case renders the real
+//! `WindowView` with the production `mounts.rs` registration: a scoped grant
+//! from a live core action drives the helper through a local SSH stand-in, and
+//! the mounted prompt is checked above an open Preferences overlay, including
+//! cancelled and answered routing and focus restoration.
 //!
 //! All fixtures live under the process temporary directory with a fresh HOME
 //! and data directory, and no saved application data is present before startup.
 //! Run with DISPLAY and WAYLAND_DISPLAY unset.
 
-pub use treering::{app_state, jobs, session, widgets};
+pub use treering::{app_state, data, jobs, session, view, widgets};
 
 #[path = "../src/features/prompts/mod.rs"]
 mod prompts;
 
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -28,12 +32,19 @@ use gpui::{
     point, prelude::*,
 };
 use treering_core::askpass::{AskpassBroker, AskpassGrant};
+use treering_core::exec::UserEnv;
 use treering_core::notice::{Notice, Notifier};
-use treering_core::types::{AnswerPromptRequest, GetPromptRequest, Preferences};
+use treering_core::service::Service;
+use treering_core::types::{
+    Action, AnswerPromptRequest, GraphSelection, GetPromptRequest, LoadGraphRequest, Preferences,
+    RunActionRequest,
+};
 
 use treering::app_state::AppState;
+use treering::data::{LoadedGraph, repo_graph_from_result};
 use treering::jobs::Jobs;
 use treering::session::CoreSession;
+use treering::view::WindowView;
 
 use prompts::{MAX_PROMPT_CHARS, PromptController};
 
@@ -50,7 +61,8 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let root = std::env::temp_dir().join(format!(
+        let base = std::fs::canonicalize(std::env::temp_dir()).expect("canonical temp root");
+        let root = base.join(format!(
             "treering-prompts-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::SeqCst)
@@ -830,5 +842,426 @@ fn notice_queued_during_answer_delivery_is_settled_on_close(cx: &mut TestAppCont
     assert_eq!(second_output.stdout, "");
 
     drop(grant);
+    session.shutdown();
+}
+
+fn fixture_git_binary() -> PathBuf {
+    if let Some(path) = std::env::var_os("TEST_GIT") {
+        let path = PathBuf::from(path);
+        assert!(
+            path.is_absolute() && path.is_file(),
+            "TEST_GIT must be an absolute file"
+        );
+        return std::fs::canonicalize(path).expect("canonical TEST_GIT");
+    }
+    for directory in std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()) {
+        let candidate = directory.join("git");
+        if candidate.is_file() {
+            return std::fs::canonicalize(candidate).expect("canonical git");
+        }
+    }
+    panic!("git executable not found");
+}
+
+fn fixture_git(home: &Path, global: &Path, git: &Path, repo: &Path, args: &[&str]) -> String {
+    let path = std::env::join_paths(
+        git.parent()
+            .into_iter()
+            .chain([
+                Path::new("/usr/bin"),
+                Path::new("/bin"),
+                Path::new("/usr/sbin"),
+                Path::new("/sbin"),
+            ])
+            .map(Path::to_path_buf),
+    )
+    .expect("fixture PATH");
+    let output = Command::new(git)
+        .current_dir(repo)
+        .args(args)
+        .env_clear()
+        .env("HOME", home)
+        .env("PATH", path)
+        .env("GIT_CONFIG_GLOBAL", global)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_ATTR_NOSYSTEM", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("LC_ALL", "C")
+        .env("GIT_AUTHOR_NAME", "Fixture")
+        .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
+        .env("GIT_COMMITTER_NAME", "Fixture")
+        .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
+        .output()
+        .expect("run fixture git");
+    assert!(
+        output.status.success(),
+        "fixture git {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
+/// Register, scan and open one fixture repository through the public registry.
+fn open_mounted_repo(
+    service: &Service,
+    root: &Path,
+) -> Result<treering_core::types::RepoInfo, treering_core::types::AppError> {
+    let project_id = match service.add_selected(&service.begin_picker()?, root)? {
+        treering_core::types::AddProjectResult::Added { project_id, .. } => project_id,
+        treering_core::types::AddProjectResult::Cancelled {} => {
+            panic!("fixture picker cancelled")
+        }
+    };
+    let project = {
+        let lease = service.begin_project_operation()?;
+        let list = service.list_projects(&lease, None)?;
+        list.list
+            .projects
+            .into_iter()
+            .find(|project| project.project_id == project_id)
+            .expect("registered project")
+    };
+    let scan = service.begin_tree_scan(&treering_core::types::RefreshProjectTreeRequest {
+        request_id: "mounted-scan".into(),
+        project_id: project_id.clone(),
+        expected_generation: project.scan.generation,
+    })?;
+    let snapshot = service.refresh_project_tree(scan)?;
+    let repository_id = snapshot
+        .tree
+        .as_ref()
+        .expect("project tree")
+        .repositories
+        .iter()
+        .find(|repository| repository.is_project_root)
+        .expect("project root")
+        .repository_id
+        .clone();
+    Ok(service
+        .open_project(&service.begin_open(&project_id, &repository_id)?)?
+        .repo)
+}
+
+fn wait_for_focus(cx: &mut VisualTestContext, expected: &gpui::FocusHandle, what: &str) {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        pump(cx);
+        if cx.update(|window, cx| window.focused(cx)).as_ref() == Some(expected) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "{what}: focus did not settle");
+    }
+}
+
+fn wait_for_focus_change(
+    cx: &mut VisualTestContext,
+    excluded: &gpui::FocusHandle,
+    what: &str,
+) -> gpui::FocusHandle {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        pump(cx);
+        if let Some(focused) = cx.update(|window, cx| window.focused(cx)) {
+            if &focused != excluded {
+                return focused;
+            }
+        }
+        assert!(Instant::now() < deadline, "{what}: focus did not move");
+    }
+}
+
+/// Run one real core Fetch action against a local SSH stand-in. Git invokes the
+/// real `treering-askpass` helper through `$SSH_ASKPASS` and blocks until the
+/// mounted prompt answers it. The stand-in exits non-zero either way, so the
+/// action fails after the credential exchange, never touching a live remote.
+fn start_mounted_fetch(
+    service: Arc<Service>,
+    repo_id: String,
+    query_id: String,
+    request_id: &str,
+) -> std::thread::JoinHandle<
+    Result<treering_core::types::ActionResult, treering_core::types::AppError>,
+> {
+    let request_id = request_id.to_string();
+    std::thread::spawn(move || {
+        service.run_action(RunActionRequest {
+            request_id,
+            repo_id,
+            query_id,
+            action: Action::Fetch {
+                remote: Some("origin".into()),
+                prune: false,
+                prune_tags: false,
+            },
+        })
+    })
+}
+
+fn wait_for_action(
+    handle: std::thread::JoinHandle<
+        Result<treering_core::types::ActionResult, treering_core::types::AppError>,
+    >,
+    cx: &mut VisualTestContext,
+) -> Result<treering_core::types::ActionResult, treering_core::types::AppError> {
+    let deadline = Instant::now() + WAIT;
+    while !handle.is_finished() {
+        assert!(
+            Instant::now() < deadline,
+            "the mounted fetch action did not finish"
+        );
+        pump(cx);
+    }
+    handle.join().expect("fetch worker panicked")
+}
+
+/// Real mounted window + production registration smoke.
+///
+/// The app session owns a real local helper and a live scoped grant from the
+/// core action slot. A local `core.sshCommand` stand-in makes Git call the real
+/// helper exactly like an unresponsive remote would; the broker notice enters
+/// through the production session receiver, `AppState` emits `PromptPending`,
+/// and the mounted topmost prompt fetches over the same session.
+#[gpui::test]
+fn mounted_window_prompt_sits_above_preferences_and_routes_cancel_and_answer(
+    cx: &mut TestAppContext,
+) {
+    let fixture = Fixture::new();
+    let repo = fixture.root.join("repo");
+    let global = fixture.home.join("gitconfig");
+    std::fs::create_dir_all(&repo).expect("fixture repo");
+    std::fs::write(
+        &global,
+        b"[user]\n\tname = Fixture\n\temail = fixture@example.invalid\n",
+    )
+    .expect("fixture global config");
+    let git = fixture_git_binary();
+    fixture_git(
+        &fixture.home,
+        &global,
+        &git,
+        &repo,
+        &["init", "-q", "-b", "main"],
+    );
+    std::fs::write(repo.join("f0.txt"), b"one\n").expect("fixture file");
+    fixture_git(&fixture.home, &global, &git, &repo, &["add", "-A"]);
+    fixture_git(
+        &fixture.home,
+        &global,
+        &git,
+        &repo,
+        &["commit", "-q", "-m", "fixture one"],
+    );
+
+    // The local stand-in is Git's `core.sshCommand`. It forwards Git's prompt
+    // to the real helper and captures its answer; it never opens a connection.
+    let answer_file = fixture.home.join("askpass-answer");
+    let standin = fixture.home.join("ssh-standin.sh");
+    std::fs::write(
+        &standin,
+        b"#!/bin/sh\nif [ \"$1\" = \"-G\" ]; then exit 1; fi\n\"$SSH_ASKPASS\" \"Password for 'https://example.invalid':\" > \"$HOME/askpass-answer\"\nexit 1\n",
+    )
+    .expect("write ssh stand-in");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&standin, std::fs::Permissions::from_mode(0o755))
+            .expect("stand-in executable");
+    }
+    fixture_git(
+        &fixture.home,
+        &global,
+        &git,
+        &repo,
+        &["config", "remote.origin.url", "ssh://example.invalid/r.git"],
+    );
+    fixture_git(
+        &fixture.home,
+        &global,
+        &git,
+        &repo,
+        &["config", "core.sshCommand", standin.to_str().unwrap()],
+    );
+
+    let session = CoreSession::open_in(fixture.data.clone()).expect("fresh session");
+    assert_eq!(session.preferences(), Preferences::default());
+    session
+        .service()
+        .set_user_env(UserEnv::for_test(&fixture.home, &global, &git));
+    let repo_info = open_mounted_repo(session.service(), &repo).expect("open fixture repo");
+    let repo_id = repo_info.repo_id.clone();
+    let options = Preferences::default().graph_options();
+    let result = session
+        .service()
+        .load_graph(LoadGraphRequest::Load {
+            request_id: "mounted-graph".into(),
+            repo_id: repo_id.clone(),
+            selection: GraphSelection::All,
+            options,
+            count: 100,
+        })
+        .expect("retained graph page");
+    let native_refs = session
+        .service()
+        .retained_native_refs(&repo_id, &result.query_id)
+        .expect("captured refs");
+    let view = repo_graph_from_result(&result, &native_refs, &repo.display().to_string(), false)
+        .expect("graph projection");
+    let loaded = LoadedGraph {
+        view,
+        result: Arc::new(result),
+        native_refs,
+    };
+    let query_id = loaded.result.query_id.clone();
+
+    // The real production window: every overlay is mounted including the
+    // credential prompt registered last.
+    let jobs = Jobs::default();
+    let (window, cx) = cx.add_window_view(|window, cx| {
+        WindowView::new_launch_with_session(None, session.clone(), jobs.clone(), window, cx)
+    });
+    let state = window.read_with(cx, |view, _| view.state());
+    state.update(cx, |state, cx| {
+        state.open_session_repo(repo.clone(), repo_id.clone(), Some(query_id.clone()), cx);
+        let revision = state.graph_revision();
+        assert!(state.publish_session_graph(revision, loaded, cx));
+    });
+
+    // The broker's notice goes through the session's installed notifier, so the
+    // production `AppState` receiver drains it exactly like a worker notice.
+    let notify_session = session.clone();
+    let notifier: Notifier = Arc::new(move |notice| notify_session.dispatch_notice(notice));
+    let broker = AskpassBroker::start(helper_path(), Some(notifier)).expect("start askpass broker");
+    session.service().set_askpass(broker);
+
+    // A lower overlay is open before the prompt exists.
+    wait_for(cx, "find-preferences");
+    let graph_focus = cx
+        .update(|window, cx| window.focused(cx))
+        .expect("the graph owns initial keyboard focus");
+    click(cx, "find-preferences");
+    let preferences_focus = wait_for_focus_change(cx, &graph_focus, "mounted preferences focus");
+    assert!(cx.debug_bounds("preferences-panel").is_some());
+
+    // First fetch: the prompt must appear above the open preferences layer and
+    // take the keyboard from it.
+    let first = start_mounted_fetch(
+        session.service().clone(),
+        repo_id.clone(),
+        query_id.clone(),
+        "mounted-fetch-cancel",
+    );
+    wait_for(cx, "treering-prompt-dialog");
+    assert!(cx.debug_bounds("treering-prompt-title").is_some());
+    assert!(cx.debug_bounds("treering-prompt-secret-input").is_some());
+    let prompt_focus =
+        wait_for_focus_change(cx, &preferences_focus, "prompt focus over preferences");
+
+    // A click on the lower preferences Close button lands on the topmost
+    // overlay instead: focus stays in the prompt and preferences stays open.
+    click(cx, "preferences-close");
+    assert_eq!(
+        cx.update(|window, cx| window.focused(cx)),
+        Some(prompt_focus.clone()),
+        "the lower preferences layer must not receive input through the prompt"
+    );
+    assert_ne!(
+        cx.update(|window, cx| window.focused(cx)),
+        Some(preferences_focus.clone()),
+        "the prompt must keep focus over the visible preferences panel"
+    );
+
+    // Escape is owned by the topmost prompt: it cancels the credential answer,
+    // releases the blocked helper, and restores the exact pre-prompt focus.
+    cx.simulate_keystrokes("escape");
+    let first_result = wait_for_action(first, cx);
+    assert!(
+        first_result.is_err()
+            || first_result
+                .as_ref()
+                .is_ok_and(|result| result.status == treering_core::types::ActionStatus::Failed)
+    );
+    wait_for_focus(cx, &preferences_focus, "focus restored after prompt cancel");
+    wait_for_status(&state, cx, "cancelled");
+    assert!(
+        cx.debug_bounds("preferences-panel").is_some(),
+        "the lower overlay stayed open"
+    );
+    let cancelled_answer = std::fs::read(&answer_file).expect("stand-in answer file");
+    assert!(
+        cancelled_answer.is_empty(),
+        "a cancelled helper must not hand Git an answer"
+    );
+    assert!(
+        session
+            .service()
+            .get_prompt(GetPromptRequest {
+                request_id: "mounted-get".into(),
+                repo_id: Some(repo_id.clone())
+            })
+            .expect("read prompt state")
+            .prompt
+            .is_none(),
+        "the cancelled prompt must settle before the action ends"
+    );
+
+    // Second fetch: type the secret into the focused prompt, submit, and prove
+    // the answer reaches the real helper and leaves no prompt behind.
+    let second = start_mounted_fetch(
+        session.service().clone(),
+        repo_id.clone(),
+        query_id.clone(),
+        "mounted-fetch-answer",
+    );
+    wait_for(cx, "treering-prompt-dialog");
+    let second_prompt_focus = wait_for_focus_change(
+        cx,
+        &preferences_focus,
+        "second prompt focus over preferences",
+    );
+    cx.simulate_keystrokes("tab");
+    cx.simulate_keystrokes("shift-tab");
+    assert_eq!(
+        cx.update(|window, cx| window.focused(cx)),
+        Some(second_prompt_focus),
+        "Tab must cycle back to the prompt field instead of leaking behind it"
+    );
+    cx.simulate_input(ANSWER_SECRET);
+    cx.simulate_keystrokes("enter");
+    let second_result = wait_for_action(second, cx);
+    assert!(
+        second_result.is_err()
+            || second_result
+                .as_ref()
+                .is_ok_and(|result| result.status == treering_core::types::ActionStatus::Failed)
+    );
+    wait_for_focus(cx, &preferences_focus, "focus restored after prompt answer");
+    let answered = std::fs::read(&answer_file).expect("stand-in answer file");
+    assert_eq!(
+        answered,
+        format!("{ANSWER_SECRET}\n").into_bytes(),
+        "the real helper did not return the typed answer"
+    );
+    let status = state.read_with(cx, |state, _| {
+        state.status().map(|status| status.text.clone())
+    });
+    assert!(
+        status
+            .as_deref()
+            .is_none_or(|text| !text.contains(ANSWER_SECRET)),
+        "the status must not retain the secret: {status:?}"
+    );
+    assert!(
+        session
+            .service()
+            .get_prompt(GetPromptRequest {
+                request_id: "mounted-get".into(),
+                repo_id: Some(repo_id)
+            })
+            .expect("read prompt state")
+            .prompt
+            .is_none(),
+        "an answered prompt must not remain pending after the action ends"
+    );
+
+    jobs.join_after_exit();
     session.shutdown();
 }
