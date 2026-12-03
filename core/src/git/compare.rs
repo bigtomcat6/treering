@@ -196,17 +196,21 @@ fn blob_size(bytes:&[u8])->Result<u64,AppError> {
 /// Read one blob for a versioned file view. The size probe runs first so a
 /// blob over 2 MiB is never loaded; the content read remains strict.
 pub(crate) fn read_blob_text(r:&Runner,g:&GitExec,repo:&Repo,oid:&str,decoder:&crate::encoding::TextDecoder,b:&Budget)->Result<(DiffStatus,Option<String>),AppError> {
-    validate_oid(oid,repo.format).map_err(|_|super::process::error(ErrorCode::InvalidOid,"Invalid blob ID"))?;
-    let size=super::strict_run(r,g,repo,&[OsString::from("cat-file"),OsString::from("-s"),OsString::from(oid)],&[],64,5,b)?;
-    if size.status!=0||!size.stderr.is_empty() {return Err(super::strict_failed(&size));}
-    if blob_size(&size.stdout)?>BLOB_CAP as u64 {return Ok((DiffStatus::TooLarge,None));}
-    let output=super::strict_run(r,g,repo,&[OsString::from("cat-file"),OsString::from("blob"),OsString::from(oid)],&[],BLOB_CAP,10,b)?;
-    if output.status!=0||!output.stderr.is_empty() {return Err(super::strict_failed(&output));}
-    if output.stdout.iter().take(NUL_SCAN).any(|byte|*byte==0) {return Ok((DiffStatus::Binary,None));}
-    match decoder.decode(output.stdout) {
+    let Some(bytes)=read_blob_bytes(r,g,repo,oid,b)? else {return Ok((DiffStatus::TooLarge,None));};
+    if bytes.iter().take(NUL_SCAN).any(|byte|*byte==0) {return Ok((DiffStatus::Binary,None));}
+    match decoder.decode(bytes) {
         Some(text)=>Ok((DiffStatus::Text,Some(text))),
         None=>Ok((DiffStatus::UnsupportedEncoding,None)),
     }
+}
+pub(super) fn read_blob_bytes(r:&Runner,g:&GitExec,repo:&Repo,oid:&str,b:&Budget)->Result<Option<Vec<u8>>,AppError> {
+    validate_oid(oid,repo.format).map_err(|_|super::process::error(ErrorCode::InvalidOid,"Invalid blob ID"))?;
+    let size=super::strict_run(r,g,repo,&[OsString::from("cat-file"),OsString::from("-s"),OsString::from(oid)],&[],64,5,b)?;
+    if size.status!=0||!size.stderr.is_empty() {return Err(super::strict_failed(&size));}
+    if blob_size(&size.stdout)?>BLOB_CAP as u64 {return Ok(None);}
+    let output=super::strict_run(r,g,repo,&[OsString::from("cat-file"),OsString::from("blob"),OsString::from(oid)],&[],BLOB_CAP,10,b)?;
+    if output.status!=0||!output.stderr.is_empty() {return Err(super::strict_failed(&output));}
+    Ok(Some(output.stdout))
 }
 
 #[cfg(test)]
