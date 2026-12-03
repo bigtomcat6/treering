@@ -260,13 +260,11 @@ fn read_request(stream: &UnixStream) -> Option<HelperRequest> {
     serde_json::from_slice(&line).ok()
 }
 
-/// Writes one protocol reply. The encoded wire buffer is required to carry the
-/// answer once; it is overwritten as soon as the write finishes, and the owned
-/// reply then drops its zeroizing copy.
+/// Writes one protocol reply. The encoded wire buffer is bounded, never
+/// reallocated, and wiped when [`EncodedReply`] drops after the write and flush.
 fn reply(stream: &mut UnixStream, response: BrokerReply) {
-    let mut bytes = response.encode();
-    let _ = stream.write_all(&bytes);
-    protocol::zeroize_bytes(&mut bytes);
+    let wire = response.encode();
+    let _ = stream.write_all(wire.as_slice());
     let _ = stream.flush();
 }
 

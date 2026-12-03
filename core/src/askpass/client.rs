@@ -153,7 +153,7 @@ mod tests {
         let t = TestRepo::empty();
         let token = "f".repeat(64);
         let answer = "\u{1}".repeat(MAX_TEXT);
-        let reply = BrokerReply::Answer(crate::types::SecretAnswer::new(answer.clone())).encode();
+        let reply = BrokerReply::Answer(crate::types::SecretAnswer::new(answer.clone())).encode().as_slice().to_vec();
         assert!(reply.len() > MAX_LINE, "worst-case reply must exceed the request line limit");
         assert_eq!(reply.len(), MAX_REPLY_BYTES + 1);
         let mut over = reply.clone();

@@ -61,12 +61,26 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let base = std::fs::canonicalize(std::env::temp_dir()).expect("canonical temp root");
-        let root = base.join(format!(
+        Self::named(&format!(
             "treering-prompts-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::SeqCst)
-        ));
+        ))
+    }
+
+    /// A disposable root whose path contains spaces, used to prove the
+    /// shell-parsed `core.sshCommand` invocation quotes the fixture path.
+    fn new_with_spaces() -> Self {
+        Self::named(&format!(
+            "treering prompts {}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::SeqCst)
+        ))
+    }
+
+    fn named(name: &str) -> Self {
+        let base = std::fs::canonicalize(std::env::temp_dir()).expect("canonical temp root");
+        let root = base.join(name);
         let _ = std::fs::remove_dir_all(&root);
         let home = root.join("home");
         let data = root.join("data");
@@ -1025,7 +1039,10 @@ fn wait_for_action(
 fn mounted_window_prompt_sits_above_preferences_and_routes_cancel_and_answer(
     cx: &mut TestAppContext,
 ) {
-    let fixture = Fixture::new();
+    // The whole disposable root, including the stand-in's own path, contains
+    // spaces. The shell-parsed `core.sshCommand` value must therefore quote it;
+    // Git passes it to the shell with the host and command appended.
+    let fixture = Fixture::new_with_spaces();
     let repo = fixture.root.join("repo");
     let global = fixture.home.join("gitconfig");
     std::fs::create_dir_all(&repo).expect("fixture repo");
@@ -1073,12 +1090,15 @@ fn mounted_window_prompt_sits_above_preferences_and_routes_cancel_and_answer(
         &repo,
         &["config", "remote.origin.url", "ssh://example.invalid/r.git"],
     );
+    // Git executes `core.sshCommand` through a shell, so a path containing
+    // spaces must be quoted exactly as a user would have to write it.
+    let standin_command = format!("'{}'", standin.display());
     fixture_git(
         &fixture.home,
         &global,
         &git,
         &repo,
-        &["config", "core.sshCommand", standin.to_str().unwrap()],
+        &["config", "core.sshCommand", &standin_command],
     );
 
     let session = CoreSession::open_in(fixture.data.clone()).expect("fresh session");
@@ -1141,6 +1161,18 @@ fn mounted_window_prompt_sits_above_preferences_and_routes_cancel_and_answer(
     let preferences_focus = wait_for_focus_change(cx, &graph_focus, "mounted preferences focus");
     assert!(cx.debug_bounds("preferences-panel").is_some());
 
+    // Move focus onto an exact child control inside the panel. The prompt must
+    // restore this handle, not the panel root, and the panel must not reclaim
+    // the root on a later redraw while the prompt is occluding it.
+    click(cx, "preferences-timeline.dateDisplay");
+    let child_focus = wait_for_focus_change(
+        cx,
+        &preferences_focus,
+        "preferences child control focus",
+    );
+    cx.simulate_keystrokes("escape");
+    wait_for_focus(cx, &child_focus, "the open child list closed without moving focus");
+
     // First fetch: the prompt must appear above the open preferences layer and
     // take the keyboard from it.
     let first = start_mounted_fetch(
@@ -1153,7 +1185,17 @@ fn mounted_window_prompt_sits_above_preferences_and_routes_cancel_and_answer(
     assert!(cx.debug_bounds("treering-prompt-title").is_some());
     assert!(cx.debug_bounds("treering-prompt-secret-input").is_some());
     let prompt_focus =
-        wait_for_focus_change(cx, &preferences_focus, "prompt focus over preferences");
+        wait_for_focus_change(cx, &child_focus, "prompt focus over preferences");
+
+    // Repeated redraws while the prompt occludes the panel must not make the
+    // lower layer forget or reset the exact child it has to return to.
+    pump(cx);
+    pump(cx);
+    assert_eq!(
+        cx.update(|window, cx| window.focused(cx)),
+        Some(prompt_focus.clone()),
+        "redraws while occluded must not hand focus back to preferences"
+    );
 
     // A click on the lower preferences Close button lands on the topmost
     // overlay instead: focus stays in the prompt and preferences stays open.
@@ -1165,7 +1207,7 @@ fn mounted_window_prompt_sits_above_preferences_and_routes_cancel_and_answer(
     );
     assert_ne!(
         cx.update(|window, cx| window.focused(cx)),
-        Some(preferences_focus.clone()),
+        Some(child_focus.clone()),
         "the prompt must keep focus over the visible preferences panel"
     );
 
@@ -1179,7 +1221,7 @@ fn mounted_window_prompt_sits_above_preferences_and_routes_cancel_and_answer(
                 .as_ref()
                 .is_ok_and(|result| result.status == treering_core::types::ActionStatus::Failed)
     );
-    wait_for_focus(cx, &preferences_focus, "focus restored after prompt cancel");
+    wait_for_focus(cx, &child_focus, "focus restored after prompt cancel");
     wait_for_status(&state, cx, "cancelled");
     assert!(
         cx.debug_bounds("preferences-panel").is_some(),
@@ -1214,7 +1256,7 @@ fn mounted_window_prompt_sits_above_preferences_and_routes_cancel_and_answer(
     wait_for(cx, "treering-prompt-dialog");
     let second_prompt_focus = wait_for_focus_change(
         cx,
-        &preferences_focus,
+        &child_focus,
         "second prompt focus over preferences",
     );
     cx.simulate_keystrokes("tab");
@@ -1233,7 +1275,7 @@ fn mounted_window_prompt_sits_above_preferences_and_routes_cancel_and_answer(
                 .as_ref()
                 .is_ok_and(|result| result.status == treering_core::types::ActionStatus::Failed)
     );
-    wait_for_focus(cx, &preferences_focus, "focus restored after prompt answer");
+    wait_for_focus(cx, &child_focus, "focus restored after prompt answer");
     let answered = std::fs::read(&answer_file).expect("stand-in answer file");
     assert_eq!(
         answered,
