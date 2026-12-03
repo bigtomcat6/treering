@@ -941,16 +941,25 @@ fn unchanged_exact_selection_rebind_keeps_the_picker_page(cx: &mut TestAppContex
     let (state, _find, cx) = mount_fixture(cx, &refs);
     click(cx, "find-branch-toggle");
     click(cx, "find-branch-page-next");
+    let main = cx
+        .debug_bounds("find-branch-option-refs/heads/main")
+        .expect("main starts the second page");
     click(cx, "find-branch-option-refs/heads/main");
     publish_scoped(&state, &refs, "replacement", cx);
     assert_eq!(selection(&state, cx), branch_ids(&["replacement_0"]));
-    assert!(
-        cx.debug_bounds("find-branch-option-refs/heads/main")
-            .is_some()
+    // GPUI's test frame retains the debug-bounds map across repaints, so a
+    // missing selector is not proof of which page is painted. Clicking the
+    // retained main row at its recorded position is: a reset page would show
+    // branch-00 there and select it instead of clearing main.
+    cx.simulate_click(
+        point(main.origin.x + px(4.0), main.origin.y + px(10.0)),
+        Modifiers::none(),
     );
-    assert!(
-        cx.debug_bounds("find-branch-option-refs/heads/branch-00")
-            .is_none()
+    cx.run_until_parked();
+    assert_eq!(
+        selection(&state, cx),
+        GraphSelectionRequest::All,
+        "the rebind keeps the second page with main as its first row"
     );
 }
 
