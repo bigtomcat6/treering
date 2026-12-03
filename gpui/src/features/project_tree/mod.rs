@@ -2888,10 +2888,14 @@ impl ProjectTreePanel {
     }
 
     fn visible_hidden_group_expanded(&self, project_id: &str) -> bool {
-        self.hidden_group_expanded
-            .get(project_id)
-            .copied()
-            .unwrap_or(false)
+        // An active filter reveals its matching hidden rows; Escape restores
+        // the user's stored group expansion without changing it.
+        !self.query.is_empty()
+            || self
+                .hidden_group_expanded
+                .get(project_id)
+                .copied()
+                .unwrap_or(false)
     }
 
     /// The exact keyboard-navigation rows, matching the rendered filter and
@@ -3939,6 +3943,24 @@ impl ProjectTreePanel {
                     .count()
             })
             .unwrap_or_default()
+    }
+
+    pub(super) fn visible_row_keys(&self) -> Vec<String> {
+        self.visible_rows()
+            .into_iter()
+            .map(|row| match row {
+                RowKey::Project(id) => format!("project:{id}"),
+                RowKey::Repository {
+                    project_id,
+                    repository_id,
+                } => format!("repo:{project_id}:{repository_id}"),
+                RowKey::HiddenGroup(id) => format!("hidden:{id}"),
+                RowKey::HiddenRepository {
+                    project_id,
+                    repository_id,
+                } => format!("hidden-repo:{project_id}:{repository_id}"),
+            })
+            .collect()
     }
 
     pub(super) fn hidden_group_expanded(&self, project_id: &str) -> bool {

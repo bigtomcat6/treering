@@ -625,6 +625,31 @@ fn search_filters_projects_and_repositories_case_insensitively(cx: &mut TestAppC
         cx.debug_bounds("treering-sidebar-search").is_some(),
         "the search field must stay mounted after Escape"
     );
+
+    // A hidden row is still searchable: the group opens for the match and
+    // Escape returns it to its stored collapsed state.
+    click(cx, "treering-sidebar-search");
+    cx.simulate_input("secret");
+    wait_for(cx, &panel, |panel| panel.query() == "secret");
+    assert!(
+        cx.debug_bounds("treering-project-tree-hidden-group-project_b")
+            .is_some()
+    );
+    assert!(
+        cx.debug_bounds("treering-project-tree-hidden-repo-project_b-repo_b3")
+            .is_some()
+    );
+    cx.simulate_keystrokes("escape");
+    wait_for(cx, &panel, |panel| panel.query().is_empty());
+    assert!(
+        panel.read_with(cx, |panel, _| {
+            !panel
+                .visible_row_keys()
+                .iter()
+                .any(|key| key.starts_with("hidden-repo:"))
+        }),
+        "clearing the filter must not leave the hidden group force-expanded"
+    );
 }
 
 #[gpui::test]
