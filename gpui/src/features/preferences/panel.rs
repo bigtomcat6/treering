@@ -413,6 +413,12 @@ impl PreferencesPanel {
             (None, true) => order.len() - 1,
         };
         window.focus(&order[next]);
+        // Tab removed the keyboard from any dropdown it passed. A hidden
+        // select must not keep its list open, because the now-unowned list
+        // would swallow the next Escape. The per-select focus-out listener
+        // covers pointer focus changes on a real window; headless windows are
+        // never active, so close explicitly on the panel's own traversal too.
+        self.close_dropdowns(None, cx);
         true
     }
 
