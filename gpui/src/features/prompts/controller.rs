@@ -13,7 +13,7 @@ use gpui::{
     MouseButton, Render, SharedString, Subscription, Window, div, prelude::*, px, rgb, rgba,
 };
 use treering_core::types::{
-    AnswerPromptRequest, AppError, GetPromptRequest, PromptState, PromptViewWire,
+    AnswerPromptRequest, AppError, GetPromptRequest, PromptState, PromptViewWire, SecretAnswer,
 };
 
 use crate::app_state::{AppEvent, AppState, StatusTone};
@@ -42,6 +42,16 @@ pub(crate) struct PromptController {
     dialog: Option<PromptDialog>,
     /// At least one `PromptPending` notice has not yet produced a dialog.
     pending_notice: bool,
+    /// Exact prompt id announced by the queued notice. The broker assigns
+    /// `prompt_{generation}`, so teardown never settles a newer prompt.
+    pending_prompt_id: Option<String>,
+    /// Exact session/repository identity captured when the notice arrived. A
+    /// close before the fetch delivers still settles only this generation.
+    pending_stamp: Option<SessionStamp>,
+    /// Identity captured for the fetch currently running, so teardown can
+    /// settle the prompt even when its result never reaches the UI.
+    fetch_stamp: Option<SessionStamp>,
+    fetch_prompt_id: Option<String>,
     requesting: bool,
     answering: bool,
     next_request: u64,
@@ -55,6 +65,10 @@ pub(crate) struct PromptController {
     inline_error: Option<String>,
     #[cfg(debug_assertions)]
     last_secret_zeroed: Option<bool>,
+    /// Test seam: keep a queued notice from starting its fetch, so teardown
+    /// with a notice queued behind answer delivery can be exercised deterministically.
+    #[cfg(debug_assertions)]
+    fetch_held_for_test: bool,
     _event_subscription: Subscription,
     _state_observer: Subscription,
 }
@@ -130,6 +144,7 @@ struct SessionStamp {
     session: Arc<CoreSession>,
     session_ptr: usize,
     repo_epoch: u64,
+    repo_id: Option<String>,
 }
 
 impl SessionStamp {
@@ -139,6 +154,7 @@ impl SessionStamp {
             session_ptr: Arc::as_ptr(&session) as usize,
             session,
             repo_epoch: state.repo_epoch(),
+            repo_id: state.repo_session().map(|repo| repo.repo_id.clone()),
         })
     }
 
@@ -147,6 +163,7 @@ impl SessionStamp {
             .session()
             .is_some_and(|session| Arc::as_ptr(&session) as usize == self.session_ptr)
             && state.repo_epoch() == self.repo_epoch
+            && state.repo_session().map(|repo| repo.repo_id.clone()) == self.repo_id
     }
 }
 
@@ -154,8 +171,12 @@ impl PromptController {
     pub(crate) fn new(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
         let jobs = state.read(cx).jobs();
         let event_subscription = cx.subscribe(&state, |this, _state, event: &AppEvent, cx| {
-            if let AppEvent::PromptPending { .. } = event {
+            if let AppEvent::PromptPending { generation } = event {
                 this.pending_notice = true;
+                this.pending_prompt_id = Some(format!("prompt_{generation}"));
+                this.pending_stamp = this
+                    .state
+                    .read_with(cx, |state, _| SessionStamp::capture(state));
                 this.maybe_request(cx);
             }
         });
@@ -171,7 +192,12 @@ impl PromptController {
                     StatusTone::Info,
                     cx,
                 );
-                this.cancel_prompt(dialog.stamp, dialog.prompt_id, cx);
+                this.cancel_prompt(
+                    dialog.stamp,
+                    dialog.prompt_id,
+                    dialog.action_request_id,
+                    cx,
+                );
                 this.restore_focus_pending = true;
                 cx.notify();
             }
@@ -183,6 +209,10 @@ impl PromptController {
             answer_slot: JobSlot::default(),
             dialog: None,
             pending_notice: false,
+            pending_prompt_id: None,
+            pending_stamp: None,
+            fetch_stamp: None,
+            fetch_prompt_id: None,
             requesting: false,
             answering: false,
             next_request: 0,
@@ -195,6 +225,8 @@ impl PromptController {
             inline_error: None,
             #[cfg(debug_assertions)]
             last_secret_zeroed: None,
+            #[cfg(debug_assertions)]
+            fetch_held_for_test: false,
             _event_subscription: event_subscription,
             _state_observer: state_observer,
         }
@@ -212,10 +244,15 @@ impl PromptController {
         if !self.pending_notice || self.dialog.is_some() || self.requesting || self.answering {
             return;
         }
-        let Some(stamp) = self
-            .state
-            .read_with(cx, |state, _| SessionStamp::capture(state))
-        else {
+        #[cfg(debug_assertions)]
+        if self.fetch_held_for_test {
+            return;
+        }
+        let stamp = self.pending_stamp.take().or_else(|| {
+            self.state
+                .read_with(cx, |state, _| SessionStamp::capture(state))
+        });
+        let Some(stamp) = stamp else {
             self.pending_notice = false;
             self.post_status(
                 "Credential prompts are unavailable because no application session is open.",
@@ -226,37 +263,50 @@ impl PromptController {
         };
         self.pending_notice = false;
         self.requesting = true;
+        self.fetch_stamp = Some(stamp.clone());
+        self.fetch_prompt_id = self.pending_prompt_id.take();
+        let expected_prompt_id = self.fetch_prompt_id.clone();
         let request_id = self.next_request("prompt-get");
         let worker_session = stamp.session.clone();
+        let repo_id = stamp.repo_id.clone();
         let delivery_stamp = stamp.clone();
         self.fetch_slot.start(
             &self.jobs,
             cx,
             move |_| {
-                worker_session
-                    .service()
-                    .get_prompt(GetPromptRequest { request_id })
+                worker_session.service().get_prompt(GetPromptRequest {
+                    request_id,
+                    repo_id,
+                })
             },
-            move |this, result, cx| this.on_prompt_result(delivery_stamp, result, cx),
+            move |this, result, cx| {
+                this.on_prompt_result(delivery_stamp, expected_prompt_id, result, cx)
+            },
         );
     }
 
     fn on_prompt_result(
         &mut self,
         stamp: SessionStamp,
+        expected_prompt_id: Option<String>,
         result: Result<Result<PromptState, AppError>, JobError>,
         cx: &mut Context<Self>,
     ) {
         self.requesting = false;
+        self.fetch_stamp = None;
+        self.fetch_prompt_id = None;
         let live = self.state.read_with(cx, |state, _| stamp.is_live(state));
         if !live {
             // A prompt fetched for a replaced session/repository must never be
-            // shown, and if the broker still holds it, Git gets a cancel.
+            // shown. Cancel only the prompt that belongs to the exact action,
+            // repository and announced generation that this fetch was for.
             if let Ok(Ok(PromptState {
                 prompt: Some(prompt),
             })) = result
             {
-                self.cancel_prompt(stamp, prompt.prompt_id, cx);
+                if expected_prompt_id.as_deref().is_none_or(|expected| expected == prompt.prompt_id) {
+                    self.cancel_prompt(stamp, prompt.prompt_id, prompt.action_request_id, cx);
+                }
             }
             self.maybe_request(cx);
             return;
@@ -264,7 +314,10 @@ impl PromptController {
         match result {
             Ok(Ok(PromptState { prompt })) => {
                 if let Some(prompt) = prompt {
-                    if self.dialog.is_none() {
+                    let expected = expected_prompt_id
+                        .as_deref()
+                        .is_none_or(|expected| expected == prompt.prompt_id);
+                    if expected && self.dialog.is_none() {
                         self.open_dialog(prompt, stamp, cx);
                     }
                 }
@@ -329,12 +382,17 @@ impl PromptController {
                 StatusTone::Info,
                 cx,
             );
-            self.cancel_prompt(dialog.stamp, dialog.prompt_id, cx);
+            self.cancel_prompt(
+                dialog.stamp,
+                dialog.prompt_id,
+                dialog.action_request_id,
+                cx,
+            );
             self.restore_focus(window);
             cx.notify();
             return;
         }
-        let mut answer = ZeroizingAnswer::new(dialog.field.take_answer(cx));
+        let answer = SecretAnswer::new(dialog.field.take_answer(cx));
         let error = validate_answer(answer.as_str());
         if let Some(error) = error {
             dialog.field.restore_answer(answer.as_str(), cx);
@@ -355,6 +413,8 @@ impl PromptController {
         let stamp = dialog.stamp.clone();
         let delivery_stamp = stamp.clone();
         let prompt_id = dialog.prompt_id;
+        let action_request_id = dialog.action_request_id;
+        let repo_id = stamp.repo_id.clone();
         self.answer_slot.start(
             &self.jobs,
             cx,
@@ -362,7 +422,9 @@ impl PromptController {
                 let request = AnswerPromptRequest {
                     request_id,
                     prompt_id,
-                    answer: Some(answer.take()),
+                    answer: Some(answer),
+                    repo_id,
+                    action_request_id: Some(action_request_id),
                 };
                 stamp.session.service().answer_prompt(request)
             },
@@ -377,7 +439,12 @@ impl PromptController {
         };
         self.inline_error = None;
         self.restore_focus(window);
-        self.cancel_prompt(dialog.stamp, dialog.prompt_id, cx);
+        self.cancel_prompt(
+            dialog.stamp,
+            dialog.prompt_id,
+            dialog.action_request_id,
+            cx,
+        );
         self.post_status(
             "Credential prompt cancelled; the operation that needed it will fail.",
             StatusTone::Info,
@@ -388,10 +455,17 @@ impl PromptController {
     /// Answer a prompt without a user value (Cancel, repository change, or a
     /// stale fetched prompt). The answer is delivered on the answer worker, so
     /// no core call runs on the UI thread.
-    fn cancel_prompt(&mut self, stamp: SessionStamp, prompt_id: String, cx: &mut Context<Self>) {
+    fn cancel_prompt(
+        &mut self,
+        stamp: SessionStamp,
+        prompt_id: String,
+        action_request_id: String,
+        cx: &mut Context<Self>,
+    ) {
         self.answering = true;
         let request_id = self.next_request("prompt-cancel");
         let delivery_stamp = stamp.clone();
+        let repo_id = stamp.repo_id.clone();
         self.answer_slot.start(
             &self.jobs,
             cx,
@@ -400,6 +474,8 @@ impl PromptController {
                     request_id,
                     prompt_id,
                     answer: None,
+                    repo_id,
+                    action_request_id: Some(action_request_id),
                 };
                 stamp.session.service().answer_prompt(request)
             },
@@ -479,8 +555,32 @@ impl PromptController {
                 self.cancel(window, cx);
                 cx.stop_propagation();
             }
+            "tab" => {
+                let Some(dialog) = self.dialog.as_ref() else {
+                    return;
+                };
+                let handles = [
+                    dialog.field.focus_handle(cx),
+                    self.cancel_focus.clone(),
+                    self.ok_focus.clone(),
+                ];
+                cycle_focus(
+                    &handles,
+                    event.keystroke.modifiers.shift,
+                    window,
+                    cx,
+                );
+                cx.stop_propagation();
+            }
             "enter" => {
-                self.submit(window, cx);
+                // The focused Cancel button owns Enter through the shared
+                // Button key listener; keep this fallback for any focus that
+                // reaches the modal container directly.
+                if window.focused(cx).as_ref() == Some(&self.cancel_focus) {
+                    self.cancel(window, cx);
+                } else {
+                    self.submit(window, cx);
+                }
                 cx.stop_propagation();
             }
             _ => {}
@@ -647,6 +747,21 @@ impl PromptController {
             .as_ref()
             .and_then(|dialog| dialog.field.debug_string(cx))
     }
+
+    #[cfg(debug_assertions)]
+    pub(crate) fn hold_fetch_for_test(&mut self) {
+        self.fetch_held_for_test = true;
+    }
+
+    /// Test-only focus order: field, Cancel, OK. Used to prove the overlay
+    /// traps Tab/Shift-Tab inside its own modal instead of leaking to the
+    /// window behind it.
+    #[cfg(debug_assertions)]
+    pub(crate) fn focus_handles(&self, cx: &App) -> Option<(FocusHandle, FocusHandle, FocusHandle)> {
+        self.dialog
+            .as_ref()
+            .map(|dialog| (dialog.field.focus_handle(cx), self.cancel_focus.clone(), self.ok_focus.clone()))
+    }
 }
 
 impl Render for PromptController {
@@ -667,18 +782,41 @@ impl Render for PromptController {
 impl Drop for PromptController {
     fn drop(&mut self) {
         // Closing the window owns an outstanding prompt just like Cancel. The
-        // entity has no Context at release time, so the bounded broker read is
-        // handed to a short-lived worker instead of the window's JobSlots
-        // (which may already be shutting down).
-        if let Some(dialog) = self.dialog.take() {
-            cancel_in_background(dialog.stamp.session.clone(), dialog.prompt_id);
-        }
+        // entity has no Context at release time, so teardown runs on short-lived
+        // workers instead of the window's JobSlots (which may already be
+        // shutting down).
+        let dialog = self.dialog.take();
+        let cleanup = self
+            .fetch_stamp
+            .take()
+            .zip(self.fetch_prompt_id.take())
+            .or_else(|| self.pending_stamp.take().zip(self.pending_prompt_id.take()));
         self.fetch_slot.invalidate();
         self.answer_slot.invalidate();
+        if let Some(dialog) = dialog {
+            cancel_in_background(
+                dialog.stamp.session.clone(),
+                dialog.stamp.repo_id.clone(),
+                dialog.action_request_id,
+                dialog.prompt_id,
+            );
+        }
+        // A notice may be queued while an answer is being delivered, or a fetch
+        // may still be in flight. Read the one pending prompt for exactly this
+        // captured repository/generation and cancel it; an exact id/action
+        // mismatch leaves another owner's prompt untouched.
+        if let Some((stamp, prompt_id)) = cleanup {
+            cancel_pending_in_background(stamp.session.clone(), stamp.repo_id.clone(), prompt_id);
+        }
     }
 }
 
-fn cancel_in_background(session: Arc<CoreSession>, prompt_id: String) {
+fn cancel_in_background(
+    session: Arc<CoreSession>,
+    repo_id: Option<String>,
+    action_request_id: String,
+    prompt_id: String,
+) {
     let _ = std::thread::Builder::new()
         .name("treering-prompt-cancel".into())
         .spawn(move || {
@@ -686,49 +824,48 @@ fn cancel_in_background(session: Arc<CoreSession>, prompt_id: String) {
                 request_id: "prompt-close".into(),
                 prompt_id,
                 answer: None,
+                repo_id,
+                action_request_id: Some(action_request_id),
             });
         });
 }
 
-/// Owns the answer between the field and the answer worker. If the worker
-/// cannot start, `Drop` still overwrites the allocation. It deliberately has
-/// no `Debug` or `Display` implementation.
-struct ZeroizingAnswer(String);
-
-impl ZeroizingAnswer {
-    fn new(value: String) -> Self {
-        Self(value)
-    }
-
-    fn as_str(&self) -> &str {
-        &self.0
-    }
-
-    fn take(&mut self) -> String {
-        std::mem::take(&mut self.0)
-    }
-}
-
-impl Drop for ZeroizingAnswer {
-    fn drop(&mut self) {
-        zeroize_string(&mut self.0);
-    }
-}
-
-/// Overwrite a retained answer. Uses volatile writes and a compiler fence so
-/// the cleared allocation cannot be optimized back to a live store.
-fn zeroize_string(value: &mut String) {
-    let capacity = value.capacity();
-    if capacity > 0 {
-        unsafe {
-            let bytes = value.as_mut_vec().as_mut_ptr();
-            for index in 0..capacity {
-                std::ptr::write_volatile(bytes.add(index), 0u8);
+/// Settle a prompt whose fetch never reached the UI. The read is scoped to the
+/// captured repository and announced generation; the follow-up cancel carries
+/// the exact prompt and owning action, so it cannot disturb another owner's
+/// prompt or a newer prompt for the same action.
+fn cancel_pending_in_background(
+    session: Arc<CoreSession>,
+    repo_id: Option<String>,
+    expected_prompt_id: String,
+) {
+    let _ = std::thread::Builder::new()
+        .name("treering-prompt-cancel-fetch".into())
+        .spawn(move || {
+            let service = session.service();
+            let state = service
+                .get_prompt(GetPromptRequest {
+                    request_id: "prompt-close-read".into(),
+                    repo_id: repo_id.clone(),
+                })
+                .unwrap_or(PromptState { prompt: None });
+            let PromptState {
+                prompt: Some(prompt),
+            } = state
+            else {
+                return;
+            };
+            if prompt.prompt_id != expected_prompt_id {
+                return;
             }
-        }
-        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
-        value.clear();
-    }
+            let _ = service.answer_prompt(AnswerPromptRequest {
+                request_id: "prompt-close".into(),
+                prompt_id: prompt.prompt_id,
+                answer: None,
+                repo_id,
+                action_request_id: Some(prompt.action_request_id),
+            });
+        });
 }
 
 /// Validate a credential answer before it leaves the UI. Digest newlines and
@@ -768,6 +905,26 @@ pub(crate) fn prompt_display_text(raw: &str) -> String {
         out.push('…');
     }
     out
+}
+
+/// Cycle focus through the dialog's explicit order, wrapping at both ends.
+/// This mirrors the shared modal focus trap with the minimal focus APIs the
+/// prompt overlay already holds.
+fn cycle_focus(handles: &[FocusHandle], backwards: bool, window: &mut Window, cx: &mut App) {
+    if handles.is_empty() {
+        return;
+    }
+    let focused = window.focused(cx);
+    let index = focused
+        .as_ref()
+        .and_then(|handle| handles.iter().position(|candidate| candidate == handle));
+    let next = match (index, backwards) {
+        (Some(position), false) => (position + 1) % handles.len(),
+        (Some(position), true) => (position + handles.len() - 1) % handles.len(),
+        (None, false) => 0,
+        (None, true) => handles.len() - 1,
+    };
+    window.focus(&handles[next]);
 }
 
 fn is_bidi_control(ch: char) -> bool {

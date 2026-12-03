@@ -224,7 +224,7 @@ impl Service {
             let network = action.has_network();
             let deadline = if network { crate::actions::network_deadline() } else { crate::actions::deadline() };
             let network_env = if network {
-                match self.grant_askpass(&request_id)? {
+                match self.grant_askpass(&req.repo_id, &request_id)? {
                     Some(grant) => {
                         let copy = env.with_askpass(&grant);
                         guard.grant = Some(grant);
@@ -244,10 +244,15 @@ impl Service {
         result.map_err(|mut e| { e.request_id = request_id; e })
     }
 
-    fn grant_askpass(&self, request_id: &str) -> Result<Option<AskpassGrant>, AppError> {
+    fn grant_askpass(&self, repo_id: &str, request_id: &str) -> Result<Option<AskpassGrant>, AppError> {
+        let epoch = {
+            let s = self.lock()?;
+            s.repo_binding(repo_id)?;
+            s.epoch
+        };
         let broker = self.askpass.lock().unwrap_or_else(|p| p.into_inner());
         match broker.as_ref() {
-            Some(broker) => broker.grant(request_id).map(Some),
+            Some(broker) => broker.grant_scoped(request_id, repo_id, epoch).map(Some),
             None => Ok(None),
         }
     }
@@ -319,28 +324,102 @@ impl Service {
         *self.askpass.lock().unwrap_or_else(|p| p.into_inner()) = Some(broker);
     }
 
-    pub fn get_prompt(&self, _req: GetPromptRequest) -> Result<PromptState, AppError> {
-        let broker = self.askpass.lock().unwrap_or_else(|p| p.into_inner());
-        let prompt = broker.as_ref().and_then(AskpassBroker::pending).map(|prompt| PromptViewWire {
-            prompt_id: prompt.prompt_id,
-            action_request_id: prompt.action_request_id,
-            text: prompt.text,
-            secret: prompt.secret,
-        });
-        Ok(PromptState { prompt })
+    pub fn get_prompt(&self, req: GetPromptRequest) -> Result<PromptState, AppError> {
+        let request_id = req.request_id.clone();
+        let result: Result<PromptState, AppError> = (|| {
+            validate_id(&req.request_id, 64).map_err(|c| error(c, "提示请求标识不合法"))?;
+            if let Some(repo_id) = req.repo_id.as_deref() {
+                validate_id(repo_id, 128).map_err(|c| error(c, "仓库标识不合法"))?;
+            }
+            let (view, owner) = {
+                let broker = self.askpass.lock().unwrap_or_else(|p| p.into_inner());
+                match broker.as_ref() {
+                    Some(broker) => match (broker.pending(), broker.pending_owner()) {
+                        (Some(view), Some(owner)) => (view, owner),
+                        _ => return Ok(PromptState { prompt: None }),
+                    },
+                    None => return Ok(PromptState { prompt: None }),
+                }
+            };
+            // The caller may only see the pending prompt that belongs to the
+            // exact repository binding it asked for. A prompt from another
+            // repository is not disclosed at all.
+            if req.repo_id.as_deref() != owner.repo_id.as_deref() {
+                return Ok(PromptState { prompt: None });
+            }
+            let s = self.lock()?;
+            s.live()?;
+            if let Some(slot) = s.action.as_ref() {
+                if slot.request_id != owner.action_request_id || slot.cancel.is_cancelled() {
+                    return Ok(PromptState { prompt: None });
+                }
+            }
+            Ok(PromptState { prompt: Some(PromptViewWire {
+                prompt_id: view.prompt_id,
+                action_request_id: view.action_request_id,
+                text: view.text,
+                secret: view.secret,
+            }) })
+        })();
+        result.map_err(|mut e| { e.request_id = request_id; e })
     }
 
     pub fn answer_prompt(&self, req: AnswerPromptRequest) -> Result<AnswerPromptResult, AppError> {
-        let request_id = req.request_id.clone();
-        let result = (|| {
-            validate_id(&req.prompt_id, 128).map_err(|c| error(c, "凭据提示标识不合法"))?;
+        let AnswerPromptRequest { request_id, prompt_id, answer, repo_id, action_request_id } = req;
+        let response_request_id = request_id.clone();
+        let result: Result<bool, AppError> = (|| {
+            validate_id(&request_id, 64).map_err(|c| error(c, "请求标识不合法"))?;
+            validate_id(&prompt_id, 128).map_err(|c| error(c, "凭据提示标识不合法"))?;
+            if let Some(repo_id) = repo_id.as_deref() {
+                validate_id(repo_id, 128).map_err(|c| error(c, "仓库标识不合法"))?;
+            }
+            let Some(action_request_id) = action_request_id else {
+                // A caller that does not present the owning action cannot
+                // authorize an answer; a malformed or legacy answer is refused
+                // without touching the pending prompt.
+                return Ok(false);
+            };
+            validate_id(&action_request_id, 64).map_err(|c| error(c, "动作标识不合法"))?;
+            let owner = {
+                let broker = self.askpass.lock().unwrap_or_else(|p| p.into_inner());
+                match broker.as_ref().and_then(AskpassBroker::pending_owner) {
+                    Some(owner) => owner,
+                    None => return Ok(false),
+                }
+            };
+            // Refuse to consume another owner's prompt: prompt id, owning
+            // action and repository must all match before any state changes.
+            if owner.action_request_id != action_request_id || owner.repo_id.as_deref() != repo_id.as_deref() {
+                return Ok(false);
+            }
+            let secret = answer.as_ref().is_some_and(SecretAnswer::is_some);
+            let s = self.lock()?;
+            s.live()?;
+            let action_live = s.action.as_ref().is_none_or(|slot|
+                slot.request_id == action_request_id && !slot.cancel.is_cancelled());
+            // A secret may only cross the acceptance boundary while the exact
+            // repository epoch that issued the prompt is still current. A
+            // cancellation is allowed after a repository change so a fetched
+            // or displayed obsolete prompt cannot strand the helper.
+            let repo_live = !secret || match owner.repo_id.as_deref() {
+                Some(repo_id) => s.epoch == owner.epoch && s.repo_binding(repo_id).is_ok(),
+                None => true,
+            };
+            if !action_live || !repo_live {
+                if let Some(broker) = self.askpass.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
+                    // Exact action id only: this can never cancel a different
+                    // owner's prompt.
+                    broker.cancel_for(&action_request_id);
+                }
+                return Ok(false);
+            }
             let broker = self.askpass.lock().unwrap_or_else(|p| p.into_inner());
             match broker.as_ref() {
-                Some(broker) => broker.answer(&req.prompt_id, req.answer.as_deref()),
+                Some(broker) => broker.answer_checked(&prompt_id, &action_request_id, repo_id.as_deref(), answer),
                 None => Ok(false),
             }
         })();
-        result.map(|accepted| AnswerPromptResult { accepted }).map_err(|mut e| { e.request_id = request_id; e })
+        result.map(|accepted| AnswerPromptResult { accepted }).map_err(|mut e| { e.request_id = response_request_id; e })
     }
 
     /// Configured remote URLs may embed credentials, so they never cross IPC.

@@ -625,7 +625,7 @@ fn sp3_limits_rejected() {
         else { assert!(serde_json::from_value::<AnswerPromptRequest>(request).is_err(), "accepted 4097-byte answer"); }
     }
     let mut request: AnswerPromptRequest = serde_json::from_value(f["answerPromptRequests"]["answer"].clone()).unwrap();
-    request.answer = Some("x".repeat(4097));
+    request.answer = Some(SecretAnswer::new("x".repeat(4097)));
     assert!(serde_json::to_value(request).is_err(), "serialized 4097-byte answer");
 
     let mut config = f["repoConfig"].clone();

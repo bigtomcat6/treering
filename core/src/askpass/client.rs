@@ -7,7 +7,7 @@ use std::{
     time::Duration,
 };
 
-use super::protocol::{BrokerReply, HelperRequest, MAX_LINE, MAX_REPLY_LINE};
+use super::protocol::{zeroize_bytes, BrokerReply, HelperRequest, MAX_LINE, MAX_REPLY_LINE};
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -34,11 +34,15 @@ fn run_with(args: impl Iterator<Item = OsString>, env: impl Fn(&str) -> Option<O
     let mut line = Vec::new();
     let mut limited = BufReader::new(&stream).take(MAX_REPLY_LINE as u64);
     if limited.read_until(b'\n', &mut line).is_err() { return 1; }
-    match BrokerReply::decode(&line) {
+    let decoded = BrokerReply::decode(&line);
+    // The reply line carries the answer once; overwrite it before dropping.
+    zeroize_bytes(&mut line);
+    match decoded {
         Some(BrokerReply::Answer(answer)) => {
-            let mut bytes = answer.into_bytes();
-            bytes.push(b'\n');
-            if out.write_all(&bytes).is_err() || out.flush().is_err() { 1 } else { 0 }
+            let wrote = out.write_all(answer.as_str().as_bytes())
+                .and_then(|()| out.write_all(b"\n"))
+                .and_then(|()| out.flush());
+            if wrote.is_err() { 1 } else { 0 }
         }
         _ => 1,
     }
@@ -128,7 +132,7 @@ mod tests {
         let t = TestRepo::empty();
         let token = "f".repeat(64);
         let answer = "\u{1}".repeat(MAX_TEXT);
-        let reply = BrokerReply::Answer(answer.clone()).encode();
+        let reply = BrokerReply::Answer(crate::types::SecretAnswer::new(answer.clone())).encode();
         assert!(reply.len() > MAX_LINE, "worst-case reply must exceed the request line limit");
         assert_eq!(reply.len(), MAX_REPLY_BYTES + 1);
         let mut over = reply.clone();

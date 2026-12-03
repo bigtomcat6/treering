@@ -87,6 +87,7 @@ impl Drop for Fixture {
 struct PromptHost {
     state: Entity<AppState>,
     prompt: Entity<PromptController>,
+    original: Entity<widgets::TextInput>,
     _prompt_observer: Subscription,
 }
 
@@ -96,7 +97,11 @@ impl Render for PromptHost {
         _window: &mut gpui::Window,
         _cx: &mut gpui::Context<Self>,
     ) -> impl IntoElement {
-        div().size_full().relative().child(self.prompt.clone())
+        div()
+            .size_full()
+            .relative()
+            .child(self.original.clone())
+            .child(self.prompt.clone())
     }
 }
 
@@ -162,10 +167,14 @@ fn open_window(
             Ok(prompt) => prompt,
             Err(_) => panic!("the prompt mount must return the credential prompt overlay"),
         };
+        let original = cx.new(|cx| {
+            widgets::TextInput::with_selector("", "Original control", "treering-test-original", cx)
+        });
         let _prompt_observer = cx.observe(&prompt, |_, _, cx| cx.notify());
         PromptHost {
             state,
             prompt,
+            original,
             _prompt_observer,
         }
     })
@@ -200,6 +209,35 @@ fn wait_child(child: &mut Child, cx: &mut VisualTestContext) -> HelperOutput {
     let deadline = Instant::now() + WAIT;
     loop {
         pump(cx);
+        if let Some(status) = child.try_wait().expect("wait for askpass helper") {
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            if let Some(mut stdout) = child.stdout.take() {
+                stdout.read_to_end(&mut out).expect("read helper stdout");
+            }
+            if let Some(mut stderr) = child.stderr.take() {
+                stderr.read_to_end(&mut err).expect("read helper stderr");
+            }
+            return HelperOutput {
+                status,
+                stdout: String::from_utf8_lossy(&out).into_owned(),
+                stderr: String::from_utf8_lossy(&err).into_owned(),
+            };
+        }
+        assert!(
+            Instant::now() < deadline,
+            "treering-askpass did not finish before the deadline"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Wait for a child without advancing the GPUI executor, so a worker result
+/// that is ready stays queued for teardown-race coverage. The caller pumps
+/// later when it wants delivery.
+fn wait_child_queued(child: &mut Child) -> HelperOutput {
+    let deadline = Instant::now() + WAIT;
+    loop {
         if let Some(status) = child.try_wait().expect("wait for askpass helper") {
             let mut out = Vec::new();
             let mut err = Vec::new();
@@ -301,6 +339,21 @@ fn click(cx: &mut VisualTestContext, selector: &'static str) {
         Modifiers::none(),
     );
     pump(cx);
+}
+
+/// Click without pumping the GPUI executor, so a worker result that is ready
+/// stays queued and a teardown can be tested against an in-flight answer.
+fn click_without_pump(cx: &mut VisualTestContext, selector: &'static str) {
+    let bounds = cx
+        .debug_bounds(selector)
+        .unwrap_or_else(|| panic!("missing selector {selector}"));
+    cx.simulate_click(
+        point(
+            bounds.origin.x + bounds.size.width / 2.0,
+            bounds.origin.y + bounds.size.height / 2.0,
+        ),
+        Modifiers::none(),
+    );
 }
 
 fn feed(state: &Entity<AppState>, cx: &mut VisualTestContext, notice: Notice) {
@@ -451,6 +504,7 @@ fn stale_prompt_id_closes_the_dialog_and_reports_expiry(cx: &mut TestAppContext)
         .service()
         .get_prompt(GetPromptRequest {
             request_id: "outside-read".into(),
+            repo_id: None,
         })
         .expect("read pending prompt")
         .prompt
@@ -461,6 +515,8 @@ fn stale_prompt_id_closes_the_dialog_and_reports_expiry(cx: &mut TestAppContext)
             request_id: "outside-answer".into(),
             prompt_id: pending.prompt_id,
             answer: None,
+            repo_id: None,
+            action_request_id: Some(pending.action_request_id),
         })
         .expect("outside answer");
     assert!(outside.accepted);
@@ -560,6 +616,150 @@ fn closing_the_window_cancels_the_pending_prompt(cx: &mut TestAppContext) {
     let output = wait_child_without_window(&mut child, cx);
     assert!(!output.status.success(), "closing must cancel the helper");
     assert_eq!(output.stdout, "");
+
+    drop(grant);
+    session.shutdown();
+}
+
+#[gpui::test]
+fn tab_traps_focus_and_keyboard_cancel_restores_the_original_control(
+    cx: &mut TestAppContext,
+) {
+    let fixture = Fixture::new();
+    let (session, grant, notices) = prompt_session(&fixture);
+    let (host, cx) = open_window(cx, session.clone());
+    let prompt = host.read_with(cx, |host, _| host.prompt.clone());
+    let state = host.read_with(cx, |host, _| host.state.clone());
+    let original = host.read_with(cx, |host, cx| host.original.read(cx).focus_handle());
+    cx.update(|window, _| window.focus(&original));
+    pump(cx);
+    assert_eq!(
+        cx.update(|window, cx| window.focused(cx)),
+        Some(original.clone()),
+        "the test control starts focused"
+    );
+
+    let mut child = run_helper(&fixture, &grant, "Password for 'https://example.invalid': ");
+    let notice = next_prompt_notice(&notices);
+    feed(&state, cx, notice);
+    wait_for(cx, "treering-prompt-dialog");
+
+    let (field, cancel, ok) = prompt
+        .read_with(cx, |prompt, cx| prompt.focus_handles(cx))
+        .expect("the dialog exposes its focus order");
+    assert_eq!(
+        cx.update(|window, cx| window.focused(cx)),
+        Some(field.clone()),
+        "the dialog takes focus on its answer field"
+    );
+
+    for (keystroke, expected, what) in [
+        ("tab", cancel.clone(), "Tab leaves the field for Cancel"),
+        ("tab", ok.clone(), "Tab leaves Cancel for OK"),
+        ("tab", field.clone(), "Tab wraps from OK to the field"),
+        ("shift-tab", ok.clone(), "Shift-Tab wraps from the field to OK"),
+        ("shift-tab", cancel.clone(), "Shift-Tab leaves OK for Cancel"),
+        ("shift-tab", field.clone(), "Shift-Tab wraps from Cancel to the field"),
+    ] {
+        cx.simulate_keystrokes(keystroke);
+        assert_eq!(
+            cx.update(|window, cx| window.focused(cx)),
+            Some(expected),
+            "{what}"
+        );
+    }
+
+    // Keyboard Cancel: focus the Cancel button and press Enter. Focus returns
+    // to the control that showed the prompt.
+    cx.simulate_keystrokes("tab");
+    assert_eq!(cx.update(|window, cx| window.focused(cx)), Some(cancel.clone()));
+    cx.simulate_keystrokes("enter");
+    wait_for_prompt_clear(&prompt, cx);
+    wait_for_status(&state, cx, "cancelled");
+    assert_eq!(
+        cx.update(|window, cx| window.focused(cx)),
+        Some(original),
+        "cancel restores the original control"
+    );
+    let output = wait_child(&mut child, cx);
+    assert!(!output.status.success(), "keyboard cancel must cancel the helper");
+    assert_eq!(output.stdout, "");
+
+    drop(grant);
+    session.shutdown();
+}
+
+#[gpui::test]
+fn closing_before_the_fetch_delivers_settles_the_exact_prompt(cx: &mut TestAppContext) {
+    let fixture = Fixture::new();
+    let (session, grant, notices) = prompt_session(&fixture);
+    let (host, cx) = open_window(cx, session.clone());
+
+    let mut child = run_helper(&fixture, &grant, "Password for 'https://example.invalid': ");
+    let notice = next_prompt_notice(&notices);
+    let state = host.read_with(cx, |host, _| host.state.clone());
+    // Deliver the notice and close before the GPUI executor can deliver the
+    // fetch result. Drop still owns the captured session stamp and must settle
+    // the one pending prompt for it.
+    state.update(cx, |state, cx| state.deliver_notice_for_test(notice, cx));
+    drop(host);
+    cx.update(|window, _| window.remove_window());
+    cx.cx.executor().advance_clock(Duration::from_millis(20));
+    cx.run_until_parked();
+
+    let output = wait_child_without_window(&mut child, cx);
+    assert!(!output.status.success(), "a prompt fetched after close must be cancelled");
+    assert_eq!(output.stdout, "");
+
+    drop(grant);
+    session.shutdown();
+}
+
+#[gpui::test]
+fn notice_queued_during_answer_delivery_is_settled_on_close(cx: &mut TestAppContext) {
+    let fixture = Fixture::new();
+    let (session, grant, notices) = prompt_session(&fixture);
+    let (host, cx) = open_window(cx, session.clone());
+    let prompt = host.read_with(cx, |host, _| host.prompt.clone());
+    let state = host.read_with(cx, |host, _| host.state.clone());
+
+    let mut first = run_helper(&fixture, &grant, "Username for 'https://example.invalid': ");
+    let first_notice = next_prompt_notice(&notices);
+    feed(&state, cx, first_notice);
+    wait_for(cx, "treering-prompt-dialog");
+    click(cx, "treering-prompt-plain-input");
+    cx.simulate_input("first-user");
+    click_without_pump(cx, "treering-prompt-ok");
+    // The first answer reaches the broker on its worker thread; wait for the
+    // helper to consume it without pumping the UI, so the answer delivery to
+    // the controller remains queued.
+    let first_output = wait_child_queued(&mut first);
+    assert!(first_output.status.success(), "stderr={}", first_output.stderr);
+    assert_eq!(first_output.stdout, "first-user\n");
+
+    // Keep the queued notice from starting a fetch, so teardown must settle it
+    // from the captured notice identity rather than a completed fetch.
+    prompt.update(cx, |prompt, _| prompt.hold_fetch_for_test());
+    // The window drops its own strong handle on removal; release the test's
+    // handle too so teardown actually runs before the helper deadline.
+    drop(prompt);
+
+    let mut second = run_helper(&fixture, &grant, "Password for 'https://example.invalid': ");
+    let second_notice = next_prompt_notice(&notices);
+    // The answer delivery is still pending in the GPUI executor; queue the
+    // next notice behind it and close. The queued prompt must not strand.
+    state.update(cx, |state, cx| state.deliver_notice_for_test(second_notice, cx));
+    // Flush pending entity events without advancing the background executor,
+    // so the subscription records the notice before the window is dropped.
+    cx.update(|_, _| {});
+    drop(host);
+    cx.update(|window, _| window.remove_window());
+    cx.cx.executor().advance_clock(Duration::from_millis(20));
+    cx.run_until_parked();
+
+    let second_output = wait_child_without_window(&mut second, cx);
+    assert!(!second_output.status.success(), "the queued prompt must be cancelled on close");
+    assert_eq!(second_output.stdout, "");
 
     drop(grant);
     session.shutdown();

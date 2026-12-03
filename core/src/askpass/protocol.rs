@@ -1,4 +1,4 @@
-use crate::types::{AppError, ErrorCode};
+use crate::types::{AppError, ErrorCode, SecretAnswer};
 
 pub(crate) const MAX_LINE: usize = 8192;
 pub(crate) const MAX_TEXT: usize = 4096;
@@ -45,8 +45,17 @@ impl<'de> serde::Deserialize<'de> for HelperRequest {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum BrokerReply { Answer(String), Cancel }
+#[derive(PartialEq, Eq)]
+pub(crate) enum BrokerReply { Answer(SecretAnswer), Cancel }
+
+impl std::fmt::Debug for BrokerReply {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Answer(_) => f.write_str("Answer(<redacted>)"),
+            Self::Cancel => f.write_str("Cancel"),
+        }
+    }
+}
 
 #[derive(serde::Serialize)]
 struct AnswerWire<'a> { answer: &'a str }
@@ -62,7 +71,7 @@ struct CancelIn { cancel: bool }
 impl BrokerReply {
     pub(crate) fn encode(&self) -> Vec<u8> {
         let mut bytes = match self {
-            Self::Answer(answer) => serde_json::to_vec(&AnswerWire { answer }).unwrap_or_else(|_| b"{\"cancel\":true}".to_vec()),
+            Self::Answer(answer) => serde_json::to_vec(&AnswerWire { answer: answer.as_str() }).unwrap_or_else(|_| b"{\"cancel\":true}".to_vec()),
             Self::Cancel => serde_json::to_vec(&CancelWire { cancel: true }).unwrap_or_else(|_| b"{\"cancel\":true}".to_vec()),
         };
         bytes.push(b'\n');
@@ -75,12 +84,25 @@ impl BrokerReply {
         if line.len() > MAX_REPLY_BYTES { return None; }
         if let Ok(ObjectOnly(response)) = serde_json::from_slice::<ObjectOnly<AnswerIn>>(line) {
             validate_answer(&response.answer).ok()?;
-            return Some(Self::Answer(response.answer));
+            return Some(Self::Answer(SecretAnswer::new(response.answer)));
         }
         match serde_json::from_slice::<ObjectOnly<CancelIn>>(line) {
             Ok(ObjectOnly(CancelIn { cancel: true })) => Some(Self::Cancel),
             _ => None,
         }
+    }
+}
+
+/// Overwrite a byte buffer that carried a plaintext answer after its socket or
+/// helper write completes. The wire copy is unavoidable; the retained copy is
+/// not.
+pub(crate) fn zeroize_bytes(bytes: &mut Vec<u8>) {
+    if bytes.capacity() > 0 {
+        unsafe {
+            let data = bytes.as_mut_ptr();
+            for index in 0..bytes.capacity() { std::ptr::write_volatile(data.add(index), 0u8); }
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -132,14 +154,22 @@ mod tests {
 
     #[test]
     fn reply_codec() {
-        assert_eq!(BrokerReply::Answer("p w".into()).encode(), b"{\"answer\":\"p w\"}\n");
+        assert_eq!(BrokerReply::Answer(SecretAnswer::new("p w".into())).encode(), b"{\"answer\":\"p w\"}\n");
         assert_eq!(BrokerReply::Cancel.encode(), b"{\"cancel\":true}\n");
         assert_eq!(BrokerReply::decode(b"{\"cancel\":true}"), Some(BrokerReply::Cancel));
-        assert_eq!(BrokerReply::decode(b"{\"answer\":\"x\"}\n"), Some(BrokerReply::Answer("x".into())));
+        assert_eq!(BrokerReply::decode(b"{\"answer\":\"x\"}\n"), Some(BrokerReply::Answer(SecretAnswer::new("x".into()))));
         assert_eq!(BrokerReply::decode(b"{\"cancel\":true,\"extra\":1}"), None);
         assert_eq!(BrokerReply::decode(b"{\"answer\":\"x\",\"extra\":1}"), None);
         assert_eq!(BrokerReply::decode(b"not json"), None);
         assert_eq!(BrokerReply::decode(b"{\"cancel\":false}"), None);
+    }
+
+    #[test]
+    fn reply_debug_never_echoes_the_answer() {
+        let reply = BrokerReply::Answer(SecretAnswer::new("hidden-answer".into()));
+        let debug = format!("{reply:?}");
+        assert!(!debug.contains("hidden-answer"), "{debug}");
+        assert!(debug.contains("<redacted>"), "{debug}");
     }
 
     #[test]
@@ -154,18 +184,18 @@ mod tests {
     #[test]
     fn reply_codec_covers_worst_case_escaped_answer_and_limit() {
         for answer in ["\\".repeat(MAX_TEXT), "\u{1}".repeat(MAX_TEXT)] {
-            let line = BrokerReply::Answer(answer.clone()).encode();
+            let line = BrokerReply::Answer(SecretAnswer::new(answer.clone())).encode();
             assert!(line.len() <= MAX_REPLY_BYTES + 1, "{}", line.len());
-            assert_eq!(BrokerReply::decode(&line), Some(BrokerReply::Answer(answer)));
+            assert_eq!(BrokerReply::decode(&line), Some(BrokerReply::Answer(SecretAnswer::new(answer))));
         }
         let worst = "\u{1}".repeat(MAX_TEXT);
-        let escaped = BrokerReply::Answer(worst.clone()).encode();
+        let escaped = BrokerReply::Answer(SecretAnswer::new(worst.clone())).encode();
         assert_eq!(escaped.len(), MAX_REPLY_BYTES + 1);
         let mut crlf = escaped.clone();
         crlf.pop();
         crlf.extend_from_slice(b"\r\n");
         assert_eq!(crlf.len(), MAX_REPLY_LINE);
-        assert_eq!(BrokerReply::decode(&crlf), Some(BrokerReply::Answer(worst)));
+        assert_eq!(BrokerReply::decode(&crlf), Some(BrokerReply::Answer(SecretAnswer::new(worst))));
         let mut over = escaped;
         over.pop();
         over.push(b' ');
