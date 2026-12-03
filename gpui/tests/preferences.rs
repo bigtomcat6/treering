@@ -137,37 +137,15 @@ fn settle(panel: &Entity<PreferencesPanel>, cx: &mut VisualTestContext) {
         cx.run_until_parked();
         std::thread::sleep(Duration::from_millis(1));
     }
-    // Widget reconciliation is deferred out of control callbacks; paint a
-    // frame so the assertions below read the settled control state.
-    force_frame(cx);
-}
-
-/// Draw one frame so `debug_bounds` reads the state the last save settled, not
-/// the frame that predates it. `debug_bounds` returns the last rendered frame,
-/// so a lone read after a notify still sees the previous paint.
-fn force_frame(cx: &mut VisualTestContext) {
-    cx.refresh().ok();
-    cx.update(|_, _| {});
+    // Widget reconciliation is deferred out of control callbacks; let the
+    // effect cycle paint the settled control state before the assertions read
+    // it.
     cx.run_until_parked();
 }
 
-/// Wait, with frames, until a selector is gone. Rendering follows state by one
-/// frame, so a single read can still show the banner the panel already cleared.
-fn wait_until_absent(cx: &mut VisualTestContext, selector: &'static str) {
-    let deadline = Instant::now() + Duration::from_secs(15);
-    loop {
-        force_frame(cx);
-        if cx.debug_bounds(selector).is_none() {
-            return;
-        }
-        assert!(Instant::now() < deadline, "{selector} never disappeared");
-        std::thread::sleep(Duration::from_millis(1));
-    }
-}
-
 /// Wait for the About job to deliver before reading its rows. The initial
-/// state already renders `Unknown`, so only the present-value case can tell
-/// the difference; a hosted runner is slow enough to lose that race.
+/// state also renders `Unknown`, so only the present-value case can tell the
+/// difference; a hosted runner is slow enough to lose that race.
 fn settle_about(panel: &Entity<PreferencesPanel>, cx: &mut VisualTestContext) {
     let deadline = Instant::now() + Duration::from_secs(15);
     while panel.read_with(cx, |panel, _| panel.about.loading) {
@@ -176,7 +154,24 @@ fn settle_about(panel: &Entity<PreferencesPanel>, cx: &mut VisualTestContext) {
         cx.run_until_parked();
         std::thread::sleep(Duration::from_millis(1));
     }
-    force_frame(cx);
+    cx.run_until_parked();
+}
+
+/// The rendered banner is derived purely from the panel's error list, so the
+/// list is the frame-independent contract to assert. GPUI 0.2.2 never clears
+/// its per-window debug-bound map, which makes selector absence meaningless
+/// after a first paint.
+fn panel_error_named(
+    panel: &Entity<PreferencesPanel>,
+    cx: &mut VisualTestContext,
+    label: &str,
+) -> bool {
+    panel.read_with(cx, |panel, _| {
+        panel
+            .errors
+            .iter()
+            .any(|error| error.field.label() == label)
+    })
 }
 
 fn preferences_file(temp: &TempDir) -> PathBuf {
@@ -719,8 +714,7 @@ fn unrelated_success_keeps_the_previous_field_error_until_that_field_saves(
     settle(&panel, cx);
     fs::set_permissions(temp.0.join("data"), fs::Permissions::from_mode(0o700)).unwrap();
     assert!(
-        cx.debug_bounds("preferences-field-error-discovery.scanDepth")
-            .is_some(),
+        panel_error_named(&panel, cx, "discovery.scanDepth"),
         "the failed field is named before any unrelated save"
     );
 
@@ -731,8 +725,7 @@ fn unrelated_success_keeps_the_previous_field_error_until_that_field_saves(
     settle(&panel, cx);
     assert!(session.preferences().search.case_sensitive);
     assert!(
-        cx.debug_bounds("preferences-field-error-discovery.scanDepth")
-            .is_some(),
+        panel_error_named(&panel, cx, "discovery.scanDepth"),
         "an unrelated successful save must not clear the visible field error"
     );
 
@@ -742,11 +735,14 @@ fn unrelated_success_keeps_the_previous_field_error_until_that_field_saves(
     });
     settle(&panel, cx);
     assert_eq!(session.preferences().discovery.scan_depth, 8);
+    // The banner is rendered purely from this list, so an empty list is the
+    // clearing contract. Asserting the painted selector is absent would be
+    // wrong here: GPUI 0.2.2 never clears its per-window debug-bound map, so a
+    // selector that painted once stays readable for the window's lifetime.
     assert!(
         panel.read_with(cx, |panel, _| panel.errors.is_empty()),
         "the panel drops the error once the failed field saves"
     );
-    wait_until_absent(cx, "preferences-field-error-discovery.scanDepth");
 }
 
 #[gpui::test]
@@ -786,8 +782,8 @@ fn pre_commit_failure_rolls_back_without_claiming_a_replacement(cx: &mut TestApp
         "a pre-commit failure rolls the control back"
     );
     assert!(
-        cx.debug_bounds("preferences-field-error-paging.initialCount")
-            .is_some()
+        panel_error_named(&panel, cx, "paging.initialCount"),
+        "a pre-commit failure keeps its field error"
     );
     assert!(!preferences_file(&temp).exists());
 }
@@ -841,8 +837,7 @@ fn post_commit_failure_adopts_the_authoritative_value_without_a_second_write(
         "the control reconciles to the committed value, not the stale snapshot"
     );
     assert!(
-        cx.debug_bounds("preferences-field-error-paging.initialCount")
-            .is_some(),
+        panel_error_named(&panel, cx, "paging.initialCount"),
         "the durability error stays visible"
     );
     let saved = fs::read_to_string(preferences_file(&temp)).unwrap();
