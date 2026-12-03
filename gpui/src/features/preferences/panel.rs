@@ -211,7 +211,13 @@ impl PreferencesPanel {
                 app.stop_propagation();
                 return;
             }
-            if keystroke.key == "escape" && !keystroke.modifiers.modified() {
+            // An actions modal or confirm dialog painted above this panel owns
+            // the keyboard; Escape belongs to it, not to a preferences panel
+            // still visible underneath.
+            if !modal_owner
+                && keystroke.key == "escape"
+                && !keystroke.modifiers.modified()
+            {
                 let handled = weak
                     .update(app, |panel, cx| panel.handle_escape(window, cx))
                     .unwrap_or(false);
@@ -773,10 +779,19 @@ impl PreferencesPanel {
         self.flush_reconcile(cx);
         self.open_pending_restore(window, cx);
         if self.focus_pending {
-            if self.return_focus.is_none() {
-                self.return_focus = window.focused(cx);
+            // This panel registers below the actions modal. A programmatic
+            // open-panel request can arrive while a keyboard-owning modal
+            // (ActionModal or ConfirmDialog) is already focused; that modal
+            // keeps the keyboard and this lower layer must not steal it.
+            let modal_owner = window.context_stack().iter().any(|context| {
+                context.contains("ActionModal") || context.contains("ConfirmDialog")
+            });
+            if !modal_owner {
+                if self.return_focus.is_none() {
+                    self.return_focus = window.focused(cx);
+                }
+                window.focus(&self.focus);
             }
-            window.focus(&self.focus);
             self.focus_pending = false;
         }
         render::render_panel(self, cx)

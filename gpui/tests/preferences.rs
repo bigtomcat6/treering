@@ -1,11 +1,12 @@
 //! Mounted coverage for the preferences panel and About.
 //!
-//! Every test builds a fresh temporary HOME/data directory and no saved
-//! preferences file. The panel is constructed through the feature's public
-//! injectable seam; this target never registers the panel in `mounts.rs`, so
-//! other in-flight work owns the shared registration line.
+//! Most cases build the panel through the feature's injectable seam. One case
+//! renders the real `WindowView` with the production registration, proving the
+//! Cmd+, open/focus path, the typed About request and coexistence with the
+//! existing actions overlay.
 //!
-//! Run with DISPLAY and WAYLAND_DISPLAY unset.
+//! Every test builds a fresh temporary HOME/data directory and no saved
+//! preferences file. Run with DISPLAY and WAYLAND_DISPLAY unset.
 
 #[path = "../src/features/preferences/mod.rs"]
 mod preferences_feature;
@@ -27,7 +28,7 @@ mod session {
 }
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -35,8 +36,8 @@ use std::time::{Duration, Instant};
 
 use app_state::AppState;
 use gpui::{
-    AppContext, Context, Entity, IntoElement, Modifiers, Render, TestAppContext, VisualTestContext,
-    Window, div, point, prelude::*,
+    AppContext, Context, Entity, IntoElement, Modifiers, MouseButton, Render, TestAppContext,
+    VisualTestContext, Window, div, point, prelude::*, px,
 };
 use jobs::Jobs;
 use preferences_feature::{
@@ -44,6 +45,8 @@ use preferences_feature::{
     new_with_about, new_with_seams,
 };
 use session::{CoreSession, StorageMode};
+use treering::graph::ROW_HEIGHT;
+use treering::view::WindowView;
 use treering::widgets::TextInput;
 use treering_core::types::{CommitOrder, DateDisplay, FileView, Preferences, PreferencesPatch};
 
@@ -176,6 +179,88 @@ fn panel_error_named(
 
 fn preferences_file(temp: &TempDir) -> PathBuf {
     temp.0.join("data").join("preferences-v1.json")
+}
+
+/// Production-registration fixture: a real two-commit repository so the
+/// mounted actions overlay can prepare a context menu, all inside the
+/// temporary directory owned by the test.
+struct MountedRepo {
+    root: PathBuf,
+    _temp: TempDir,
+}
+
+impl MountedRepo {
+    fn new(label: &str) -> Self {
+        let temp = TempDir::new(label);
+        let root = temp.0.join("repo");
+        fs::create_dir_all(&root).unwrap();
+        let repo = Self {
+            root,
+            _temp: temp,
+        };
+        git(&repo.root, &["init", "-q", "-b", "main"]);
+        git(&repo.root, &["config", "user.name", "Fixture"]);
+        git(
+            &repo.root,
+            &["config", "user.email", "fixture@example.invalid"],
+        );
+        git(&repo.root, &["config", "commit.gpgsign", "false"]);
+        fs::write(repo.root.join("a.txt"), b"one\n").unwrap();
+        git(&repo.root, &["add", "a.txt"]);
+        git(&repo.root, &["commit", "-q", "-m", "one"]);
+        fs::write(repo.root.join("a.txt"), b"two\n").unwrap();
+        git(&repo.root, &["add", "a.txt"]);
+        git(&repo.root, &["commit", "-q", "-m", "two"]);
+        repo
+    }
+}
+
+fn git(root: &Path, args: &[&str]) -> String {
+    let executable = std::env::var_os("TEST_GIT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("git"));
+    let output = Command::new(executable)
+        .current_dir(root)
+        .args(args)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_ATTR_NOSYSTEM", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("HOME", root)
+        .env("XDG_CONFIG_HOME", root.join(".config"))
+        .env("GIT_AUTHOR_NAME", "Fixture")
+        .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
+        .env("GIT_COMMITTER_NAME", "Fixture")
+        .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
+        .output()
+        .expect("run fixture git");
+    assert!(
+        output.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
+/// Wait for a selector to paint inside the real window. Deferred overlays and
+/// the actions prepare worker deliver on the foreground executor, so the test
+/// must pump the executor while waiting rather than assume one frame.
+fn wait_for_selector(cx: &mut VisualTestContext, selector: &'static str, what: &str) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        cx.run_until_parked();
+        if cx.debug_bounds(selector).is_some() {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{what}: selector {selector} did not render before the deadline"
+        );
+        cx.executor().advance_clock(Duration::from_millis(20));
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 #[gpui::test]
@@ -953,4 +1038,139 @@ fn closed_panel_renders_nothing_and_grabs_nothing(cx: &mut TestAppContext) {
     panel.update(cx, |panel, cx| panel.hide_for_test(cx));
     cx.run_until_parked();
     assert!(cx.debug_bounds("preferences-panel").is_none());
+}
+
+/// One real mounted window through the production `mounts.rs` registration.
+///
+/// Covers the wiring only: Cmd+, opens and focuses the panel, a typed About
+/// request reaches the same mounted panel, the panel layer occludes the graph
+/// while closed overlays take no input, and the actions overlay stays painted
+/// and clickable above the preferences modal.
+#[gpui::test]
+fn mounted_window_opens_preferences_and_keeps_the_actions_overlay_usable(
+    cx: &mut TestAppContext,
+) {
+    let repo = MountedRepo::new("mounted-overlays");
+    let graph = treering::data::load_repo(&repo.root, 2_000).expect("load fixture graph");
+    let (window, cx) = cx.add_window_view(|window, cx| {
+        WindowView::new_loaded(repo.root.clone(), graph, Jobs::default(), window, cx)
+    });
+    let state = window.read_with(cx, |view, _| view.state());
+    let list = cx
+        .debug_bounds("treering-list")
+        .expect("graph list must render");
+    let row = point(
+        list.origin.x + px(300.0),
+        list.origin.y + px(ROW_HEIGHT / 2.0),
+    );
+    let focus = |cx: &mut VisualTestContext| cx.update(|window, cx| window.focused(cx));
+
+    // A closed preferences overlay is absent and still lets the graph reach
+    // the actions overlay.
+    assert!(cx.debug_bounds("preferences-panel").is_none());
+    cx.simulate_mouse_down(row, MouseButton::Right, Modifiers::none());
+    wait_for_selector(cx, "treering-action-menu", "actions menu");
+    assert!(cx.debug_bounds("preferences-panel").is_none());
+    let menu_focus = focus(cx).expect("the actions menu takes the keyboard");
+
+    // Open the production panel under the still-open actions menu. The panel
+    // entity is mounted and paints below; the keyboard-owning menu keeps
+    // focus, and the typed request reaches the same mounted panel.
+    state.update(cx, |state, cx| {
+        state.open_panel(app_state::PanelKind::Preferences)
+    });
+    wait_for_selector(cx, "preferences-panel", "preferences panel");
+    assert_eq!(
+        focus(cx).as_ref(),
+        Some(&menu_focus),
+        "a lower preferences layer must not steal keyboard focus from an Action modal"
+    );
+    assert!(
+        cx.debug_bounds("treering-action-menu").is_some(),
+        "opening preferences below the actions overlay must not unmount it"
+    );
+
+    // Clicking the menu entry proves the actions layer is above the
+    // preferences card: an occluded card would swallow this click.
+    click(cx, "treering-action-item-1");
+    wait_for_selector(cx, "treering-action-dialog", "actions dialog");
+    assert!(
+        cx.debug_bounds("preferences-panel").is_some(),
+        "the preferences modal stays visible under the actions dialog"
+    );
+
+    // The actions dialog owns the keyboard; Escape must not close a
+    // preferences panel visible underneath it.
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("preferences-panel").is_some(),
+        "an Action modal must keep Escape away from the preferences layer"
+    );
+    assert!(cx.debug_bounds("treering-action-dialog").is_some());
+
+    click(cx, "treering-action-cancel");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("treering-action-dialog").is_none());
+
+    // Escape closes the preferences layer once no modal owns the keyboard.
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("preferences-panel").is_none());
+
+    // With preferences closed, the same row reaches the actions overlay
+    // again: the closed layer contributes no hit target.
+    cx.simulate_mouse_down(row, MouseButton::Right, Modifiers::none());
+    wait_for_selector(cx, "treering-action-menu", "actions menu after close");
+    let menu_open_focus = focus(cx).expect("the reopened actions menu takes the keyboard");
+
+    // Cmd+, belongs to the focused Action modal, not to the closed panel
+    // below it.
+    cx.simulate_keystrokes("secondary-,");
+    cx.run_until_parked();
+    assert_eq!(
+        focus(cx),
+        Some(menu_open_focus.clone()),
+        "an Action modal keeps focus and suppresses the preferences shortcut"
+    );
+    assert!(
+        cx.debug_bounds("preferences-panel").is_none(),
+        "the shortcut must not open the closed preferences layer"
+    );
+
+    // Dismiss the menu through its backdrop, then use the shortcut so the
+    // typed About request reaches the same mounted entity.
+    let menu = cx
+        .debug_bounds("treering-action-menu")
+        .expect("actions menu after close");
+    cx.simulate_click(
+        point(menu.origin.x + menu.size.width / 2.0, list.origin.y + list.size.height - px(1.0)),
+        Modifiers::none(),
+    );
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("treering-action-menu").is_none(),
+        "clicking the menu backdrop dismisses it"
+    );
+    cx.simulate_keystrokes("secondary-,");
+    wait_for_selector(cx, "preferences-panel", "Cmd+, preferences panel");
+    let open_focus = focus(cx);
+    assert!(
+        open_focus.is_some() && open_focus.as_ref() != Some(&menu_focus),
+        "Cmd+, moves keyboard focus into the mounted preferences modal"
+    );
+    state.update(cx, |state, cx| {
+        state.open_panel(app_state::PanelKind::About)
+    });
+    wait_for_selector(cx, "preferences-about-version-Unknown", "About request");
+
+    // Escape closes preferences and restores the focus it took.
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("preferences-panel").is_none());
+    assert_ne!(
+        focus(cx),
+        open_focus,
+        "closing preferences restores the focus it took"
+    );
 }
