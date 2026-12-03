@@ -69,9 +69,11 @@ impl Mounts {
         //
         // Overlay mount point (deferred last), one line per feature. Lines are
         // ordered bottom-to-top: the preferences modal is below the actions
-        // modal so an Action dialog that owns the keyboard stays on top.
+        // modal, and the credential prompt is topmost so it owns focus over
+        // lower overlays.
         mount_overlay!(overlays, "features/preferences/mod.rs", state, window, cx);
         mount_overlay!(overlays, "features/actions/mod.rs", state, window, cx);
+        mount_overlay!(overlays, "features/prompts/mod.rs", state, window, cx);
 
         Self {
             sidebar,

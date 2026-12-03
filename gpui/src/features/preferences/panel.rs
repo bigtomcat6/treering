@@ -853,8 +853,14 @@ impl PreferencesPanel {
                 self.occluded_by_modal = true;
             } else if self.occluded_by_modal {
                 self.occluded_by_modal = false;
-                self.remember_return_focus(window, cx);
-                window.focus(&self.focus);
+                // The higher layer may have restored the exact child focus it
+                // took. Only reclaim the panel root when focus has already
+                // left this panel; otherwise a precise child focus survives,
+                // including across redraws while occluded.
+                if !self.focus.contains_focused(window, cx) {
+                    self.remember_return_focus(window, cx);
+                    window.focus(&self.focus);
+                }
             }
         }
         render::render_panel(self, cx)
