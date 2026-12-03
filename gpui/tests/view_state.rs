@@ -202,12 +202,13 @@ fn mount(
     cx: &mut TestAppContext,
     session: Arc<CoreSession>,
     jobs: Jobs,
-) -> (Entity<AppState>, &mut VisualTestContext) {
+) -> (Entity<AppState>, Entity<treering::graph::GraphView>, &mut VisualTestContext) {
     let (window, cx) = cx.add_window_view(|window, cx| {
         WindowView::new_launch_with_session(None, session, jobs, window, cx)
     });
     let state = window.read_with(cx, |view, _| view.state());
-    (state, cx)
+    let graph = window.read_with(cx, |view, _| view.graph());
+    (state, graph, cx)
 }
 
 fn repo_key(root: &Path) -> String {
@@ -285,7 +286,7 @@ fn restart_restores_exact_filter_columns_file_view_and_one_first_read() {
         let _workers = JoinWorkers(jobs.clone());
         let (repo_id, project_id, repository_id) = open_registered(&session, &root);
         let mut cx = TestAppContext::single();
-        let (state, cx) = mount(&mut cx, session.clone(), jobs);
+        let (state, graph, cx) = mount(&mut cx, session.clone(), jobs);
         state.update(cx, |state, cx| {
             state.open_session_repo(root.clone(), repo_id, None, cx)
         });
@@ -368,6 +369,10 @@ fn restart_restores_exact_filter_columns_file_view_and_one_first_read() {
 
         let column_widths = state.read_with(cx, |state, _| state.view_columns());
         assert_eq!(column_widths, ViewColumnWidths { author: 200, date: 140, hash: 110 });
+        let graph_columns = graph.read_with(cx, |graph, _| graph.column_widths());
+        assert_eq!(graph_columns.author, 200.0);
+        assert_eq!(graph_columns.date, 140.0);
+        assert_eq!(graph_columns.hash, 110.0);
         // The view was restored, not written back: a read-only restore never
         // starts a save.
         assert_eq!(state.read_with(cx, |state, _| state.view_save_count()), 0);
@@ -431,7 +436,7 @@ fn ab_switch_keeps_pending_edits_and_each_repository_saves_its_own_view(cx: &mut
     let _workers = JoinWorkers(jobs.clone());
     let (_, a_project, a_repo) = open_registered(&session, &a);
     let (b_id, b_project, b_repo) = open_registered(&session, &b);
-    let (state, cx) = mount(cx, session.clone(), jobs);
+    let (state, _graph, cx) = mount(cx, session.clone(), jobs);
     state.update(cx, |state, cx| {
         state.open_session_repo(a.clone(), reopen(&session, &a_project, &a_repo), None, cx)
     });
@@ -529,7 +534,7 @@ fn save_failure_keeps_dirty_values_and_attributes_the_error_to_its_repository(
     let jobs = Jobs::default();
     let _workers = JoinWorkers(jobs.clone());
     let (repo_id, _, _) = open_registered(&session, &root);
-    let (state, cx) = mount(cx, session.clone(), jobs);
+    let (state, _graph, cx) = mount(cx, session.clone(), jobs);
     state.update(cx, |state, cx| {
         state.open_session_repo(root.clone(), repo_id, None, cx)
     });
@@ -590,7 +595,7 @@ fn corrupt_view_data_uses_defaults_with_a_warning(cx: &mut TestAppContext) {
     let store_path = data.join("repo-states.json");
     fs::write(&store_path, b"not json").unwrap();
     let before = fs::read(&store_path).unwrap();
-    let (state, cx) = mount(cx, session.clone(), jobs);
+    let (state, _graph, cx) = mount(cx, session.clone(), jobs);
     state.update(cx, |state, cx| {
         state.open_session_repo(root.clone(), repo_id, None, cx)
     });
@@ -668,7 +673,7 @@ fn read_only_restore_and_edits_never_touch_the_store(cx: &mut TestAppContext) {
         .expect("read-only open of a registered repository");
     let jobs = Jobs::default();
     let _workers = JoinWorkers(jobs.clone());
-    let (state, cx) = mount(cx, Arc::clone(&reader), jobs);
+    let (state, _graph, cx) = mount(cx, Arc::clone(&reader), jobs);
     state.update(cx, |state, cx| {
         state.open_session_repo(root.clone(), opened.repo.repo_id, None, cx)
     });
@@ -720,7 +725,7 @@ fn vanished_saved_refs_warn_and_keep_survivors_or_default(cx: &mut TestAppContex
     let _workers = JoinWorkers(jobs.clone());
     let (_, a_project, a_repo) = open_registered(&session, &a);
     let (_, b_project, b_repo) = open_registered(&session, &b);
-    let (state, cx) = mount(cx, session.clone(), jobs);
+    let (state, _graph, cx) = mount(cx, session.clone(), jobs);
     state.update(cx, |state, cx| {
         state.open_session_repo(a.clone(), reopen(&session, &a_project, &a_repo), None, cx)
     });
@@ -793,6 +798,81 @@ fn vanished_saved_refs_warn_and_keep_survivors_or_default(cx: &mut TestAppContex
 }
 
 #[gpui::test]
+fn non_ascii_full_ref_identity_round_trips_losslessly(cx: &mut TestAppContext) {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    let _lock = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let temp = TempRoot::new("non-utf8");
+    let home = temp.0.join("home");
+    let data = temp.0.join("data");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&data).unwrap();
+    let root = temp.0.join("repo");
+    init_repo(&root, &home);
+    let head = git(&root, &home, &["rev-parse", "HEAD"]);
+    let raw_ref = "refs/heads/café".as_bytes().to_vec();
+    let output = Command::new(git_binary())
+        .current_dir(&root)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", &home)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .args([
+            OsString::from("update-ref"),
+            OsString::from_vec(raw_ref.clone()),
+            OsString::from(&head),
+        ])
+        .output()
+        .expect("create non-utf8 ref");
+    assert!(
+        output.status.success(),
+        "non-utf8 ref creation failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let session = CoreSession::open_in(data.clone()).unwrap();
+    let jobs = Jobs::default();
+    let _workers = JoinWorkers(jobs.clone());
+    let (_, project, repository) = open_registered(&session, &root);
+    let (state, _graph, cx) = mount(cx, session.clone(), jobs);
+    state.update(cx, |state, cx| {
+        state.open_session_repo(root.clone(), reopen(&session, &project, &repository), None, cx)
+    });
+    wait_graph(&state, cx);
+    state.update(cx, |state, cx| {
+        state.note_view_filter(
+            SavedBranchFilter {
+                mode: SavedFilterMode::Branches,
+                refs: vec![raw_ref.clone()],
+                globs: Vec::new(),
+            },
+            cx,
+        );
+    });
+    wait_until(cx, "non-utf8 save", |cx| {
+        state.read_with(cx, |state, _| state.view_save_count()) > 0
+            && data.join("repo-states.json").exists()
+    });
+    let contents = fs::read_to_string(data.join("repo-states.json")).unwrap();
+    assert!(contents.contains(&raw_hex(&raw_ref)), "{contents}");
+
+    // Reopen the same repository: the exact bytes, not a replacement character,
+    // must come back as the effective filter.
+    state.update(cx, |state, cx| {
+        state.open_session_repo(root.clone(), reopen(&session, &project, &repository), None, cx)
+    });
+    wait_graph(&state, cx);
+    state.read_with(cx, |state, _| {
+        assert_eq!(state.repository_view().branch_filter.refs, vec![raw_ref.clone()]);
+        match &state.graph_request().selection {
+            GraphSelectionRequest::Branches { ref_ids, .. } => assert!(!ref_ids.is_empty()),
+            other => panic!("expected restored branch filter, got {other:?}"),
+        }
+    });
+}
+
+#[gpui::test]
 fn fresh_repository_defaults_do_not_create_a_view_store(cx: &mut TestAppContext) {
     let _lock = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let temp = TempRoot::new("fresh");
@@ -806,7 +886,7 @@ fn fresh_repository_defaults_do_not_create_a_view_store(cx: &mut TestAppContext)
     let jobs = Jobs::default();
     let _workers = JoinWorkers(jobs.clone());
     let (repo_id, _, _) = open_registered(&session, &root);
-    let (state, cx) = mount(cx, session.clone(), jobs);
+    let (state, _graph, cx) = mount(cx, session.clone(), jobs);
     state.update(cx, |state, cx| {
         state.open_session_repo(root.clone(), repo_id, None, cx)
     });

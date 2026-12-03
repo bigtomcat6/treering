@@ -234,9 +234,6 @@ pub struct AppState {
     /// through its captured handle after the page switches to B.
     view_save_slot: JobSlot,
     view_save_in_flight: Option<crate::view_state::ViewSaveJob>,
-    /// The effective view options a restore installed; used to keep preference
-    /// edits from silently dropping freshly restored repository overrides.
-    view_restored_options: Option<GraphOptions>,
     #[cfg(debug_assertions)]
     refresh_reads: u64,
     #[cfg(debug_assertions)]
@@ -388,7 +385,6 @@ impl AppState {
             view_state: crate::view_state::ViewStateController::default(),
             view_save_slot: JobSlot::default(),
             view_save_in_flight: None,
-            view_restored_options: None,
             #[cfg(debug_assertions)]
             refresh_reads: 0,
             #[cfg(debug_assertions)]
@@ -513,7 +509,6 @@ impl AppState {
         self.graph_request = GraphRequest { selection, options: options.clone() };
         self.graph_query.options = options.clone();
         self.graph_query.branches = None;
-        self.view_restored_options = Some(options);
         if !warnings.is_empty() {
             let mut message = String::from("Saved repository view: ");
             let mut first = true;
@@ -632,6 +627,9 @@ impl AppState {
     }
 
     fn record_view_patch(&mut self, patch: ViewStatePatch, cx: &mut Context<Self>) -> bool {
+        if patch.is_empty() {
+            return false;
+        }
         let path = self.path.clone();
         let label = self.repository_label();
         let Some((token, has_handle)) =
@@ -1067,7 +1065,6 @@ impl AppState {
         let path = self.path.clone();
         let epoch = self.repo_epoch;
         self.view_state.begin_repo(path, epoch);
-        self.view_restored_options = None;
         self.set_selected_target(None);
         cx.notify();
     }
@@ -1103,7 +1100,6 @@ impl AppState {
         let path = self.path.clone();
         let epoch = self.repo_epoch;
         self.view_state.begin_repo(path, epoch);
-        self.view_restored_options = None;
         self.set_selected_target(None);
         cx.notify();
     }
@@ -1973,11 +1969,16 @@ impl AppState {
         let Some(session) = self.session.clone() else {
             return;
         };
-        let before_options = self.preferences.graph_options();
+        let before_options = self.effective_graph_options();
+        let before_preferences = self.preferences.clone();
         self.preferences = session.preferences();
-        let reload_graph = self.preferences.graph_options() != before_options;
+        if self.view_state.is_restored() {
+            let view_patch = preference_view_patch(&before_preferences, &self.preferences);
+            self.record_view_patch(view_patch, cx);
+        }
+        let reload_graph = self.effective_graph_options() != before_options;
         if reload_graph {
-            self.graph_request.options = self.preferences.graph_options();
+            self.graph_request.options = self.effective_graph_options();
             self.graph_query.options = self.graph_request.options.clone();
             self.refresh_graph(cx);
         }
