@@ -332,7 +332,21 @@ fn actual_service_replies_roundtrip_through_the_wire_contract() {
     roundtrip(&cancelled, "cancelled picker reply");
 
     let h = svc.history(initial(&info.repo_id)).unwrap();
-    roundtrip(&h, "history reply");
+    // `subject_utf8` is a local-only copy source and is deliberately excluded
+    // from the wire (`#[serde(skip)]`) so the public reply shape is unchanged.
+    // Prove the skipped field cannot alter the serialized reply, then compare
+    // the exact wire-visible value through the typed round-trip.
+    let wire = serde_json::to_value(&h).unwrap();
+    let mut wire_visible = h.clone();
+    for commit in &mut wire_visible.commits {
+        commit.subject_utf8 = None;
+    }
+    assert_eq!(
+        wire,
+        serde_json::to_value(&wire_visible).unwrap(),
+        "local-only subject bytes must not change the public history wire shape"
+    );
+    roundtrip(&wire_visible, "history reply");
     let d = svc
         .details(DetailsRequest {
             request_id: "d".into(),

@@ -745,7 +745,7 @@ fn confirmed_hard_resets_leave_ignored_destination_obstructions_intact() {
             let base = t.commit("base");
             t.write(b"ignored", b"tracked in target\n");
             t.write(b"parent/file", b"tracked in target\n");
-            t.git(&["add", "-f", "ignored", "parent/file"]);
+            t.git(&["add", "--force", "ignored", "parent/file"]);
             let target = t.commit("target");
             let action = if mode == "branch" {
                 t.git(&["branch", "retain-target", &target]);
@@ -770,7 +770,16 @@ fn confirmed_hard_resets_leave_ignored_destination_obstructions_intact() {
             assert_eq!(t.oid("HEAD"), head, "{mode}, {obstruction}");
             assert_eq!(t.git(&["ls-files", "--stage"]), index, "{mode}, {obstruction}");
             assert_eq!(read(&t, obstruction.as_bytes()), b"local bytes\n");
-            assert_eq!(result.unwrap_err().code, ErrorCode::InvalidFile);
+            let error = result.unwrap_err();
+            // A branch reset has no status-visible path at these ignored
+            // destinations, so the destination check names the obstruction.
+            // An uncommitted reset already bound the deleted paths by content;
+            // recreating them under the same status is a workspace change.
+            let expected = match (mode, obstruction) {
+                ("uncommitted", "ignored" | "parent/file/local") => ErrorCode::RepositoryChanged,
+                _ => ErrorCode::InvalidFile,
+            };
+            assert_eq!(error.code, expected);
         }
     }
 }
