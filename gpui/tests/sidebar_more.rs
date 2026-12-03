@@ -171,10 +171,16 @@ struct Fake {
     hides: AtomicUsize,
     sort_writes: AtomicUsize,
     scans: AtomicUsize,
+    cancelled_scans: AtomicUsize,
+    scan_gate: Mutex<Option<(Sender<()>, Receiver<()>)>>,
     tree_loads: AtomicUsize,
     opens: AtomicUsize,
     alias_gate: Mutex<Option<(Sender<()>, Receiver<()>)>>,
     hide_gate: Mutex<Option<(Sender<()>, Receiver<()>)>>,
+    hide_reply_gate: Mutex<Option<(Sender<()>, Receiver<()>)>>,
+    stale_hide_reply: AtomicBool,
+    sort_read_gate: Mutex<Option<(Sender<()>, Receiver<()>)>>,
+    fail_sort_read: AtomicBool,
     open_gate: Mutex<Option<(Sender<()>, Receiver<()>)>>,
     reorder_gate: Mutex<Option<(Sender<()>, Receiver<()>)>>,
 }
@@ -267,10 +273,16 @@ impl Fake {
             hides: AtomicUsize::new(0),
             sort_writes: AtomicUsize::new(0),
             scans: AtomicUsize::new(0),
+            cancelled_scans: AtomicUsize::new(0),
+            scan_gate: Mutex::new(None),
             tree_loads: AtomicUsize::new(0),
             opens: AtomicUsize::new(0),
             alias_gate: Mutex::new(None),
             hide_gate: Mutex::new(None),
+            hide_reply_gate: Mutex::new(None),
+            stale_hide_reply: AtomicBool::new(false),
+            sort_read_gate: Mutex::new(None),
+            fail_sort_read: AtomicBool::new(false),
             open_gate: Mutex::new(None),
             reorder_gate: Mutex::new(None),
         }
@@ -370,9 +382,13 @@ impl ProjectTreeBackend for Fake {
         &self,
         request: ScanRequest,
         _control: Arc<ScanControl>,
-        _cancel: treering_core::exec::CancelToken,
+        cancel: treering_core::exec::CancelToken,
     ) -> Result<ProjectSnapshot, AppError> {
         self.scans.fetch_add(1, Ordering::SeqCst);
+        pass_gate(&self.scan_gate);
+        if cancel.is_cancelled() {
+            self.cancelled_scans.fetch_add(1, Ordering::SeqCst);
+        }
         if self.scan_returns_tree.load(Ordering::SeqCst) {
             self.snapshot_with(Some(request.project_id()))
         } else {
@@ -570,10 +586,18 @@ impl ProjectTreeBackend for Fake {
         Self::bump_tree(&mut store, project_id);
         self.hides.fetch_add(1, Ordering::SeqCst);
         drop(store);
+        pass_gate(&self.hide_reply_gate);
+        if self.stale_hide_reply.load(Ordering::SeqCst) {
+            return Err(AppError::new("", ErrorCode::StaleRequest, "Active repository changed", true));
+        }
         self.snapshot_with(Some(project_id))
     }
 
     fn sidebar_sorts(&self) -> Result<BTreeMap<String, project_tree::RepoSort>, AppError> {
+        pass_gate(&self.sort_read_gate);
+        if self.fail_sort_read.load(Ordering::SeqCst) {
+            return Err(AppError::new("", ErrorCode::StorageFailed, "Sidecar unreadable", true));
+        }
         Ok(self.store.lock().unwrap().sorts.clone())
     }
 
@@ -2149,6 +2173,179 @@ fn repository_reorder_is_refused_in_derived_sort_modes_without_a_mode_write(
 }
 
 const SIDEBAR_PREFERENCES_MAX_BYTES: usize = 256 * 1024;
+
+#[gpui::test]
+fn rereview_oversized_save_preserves_the_preceding_valid_document(_cx: &mut TestAppContext) {
+    let temp = TempDir::new("prefs-write-limit");
+    let data = &temp.path;
+    let path = sidebar_file(data);
+    let base = document(&[("/fixture/alpha", "name"), ("/fixture/beta", "fullPath"), ("", "name")]);
+    let pad = "x".repeat((SIDEBAR_PREFERENCES_MAX_BYTES - base.len()) / 2);
+    let original = document(&[("/fixture/alpha", "name"), ("/fixture/beta", "fullPath"), (&pad, "name")]);
+    assert!(original.len() >= SIDEBAR_PREFERENCES_MAX_BYTES - 1);
+    std::fs::write(&path, &original).unwrap();
+    let backend = project_tree::CoreBackend::new(data.clone());
+    assert_eq!(backend.sidebar_sorts().unwrap().len(), 3);
+    let result = backend.set_sidebar_sort("/fixture/beta", project_tree::RepoSort::FullPath);
+    assert!(result.is_ok(), "an unchanged document at the limit is valid");
+    let before = std::fs::read(&path).unwrap();
+    let result = backend.set_sidebar_sort("/fixture/alpha", project_tree::RepoSort::Manual);
+    assert!(result.is_err(), "even a mode change that grows the file must obey the limit");
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert_eq!(backend.sidebar_sorts().unwrap()["/fixture/beta"], project_tree::RepoSort::FullPath);
+}
+
+#[gpui::test]
+fn rereview_cooperating_sidecar_writers_exclude_each_other(_cx: &mut TestAppContext) {
+    let temp = TempDir::new("prefs-cooperating-writers");
+    let backend = Arc::new(project_tree::CoreBackend::new(temp.path.clone()));
+    let other = backend.clone();
+    let (reply, attempt) = std::sync::mpsc::channel();
+    project_tree::set_sidebar_before_commit_for_test(move |_| {
+        std::thread::spawn(move || {
+            reply.send(other.set_sidebar_sort("/fixture/beta", project_tree::RepoSort::FullPath)).unwrap();
+        }).join().unwrap();
+    });
+    let first = backend.set_sidebar_sort("/fixture/alpha", project_tree::RepoSort::Name);
+    assert_eq!(attempt.recv().unwrap().unwrap_err().code, ErrorCode::Busy);
+    first.expect("the writer holding the transaction lock wins");
+    backend.set_sidebar_sort("/fixture/beta", project_tree::RepoSort::FullPath).unwrap();
+    let modes = backend.sidebar_sorts().unwrap();
+    assert_eq!(modes["/fixture/alpha"], project_tree::RepoSort::Name);
+    assert_eq!(modes["/fixture/beta"], project_tree::RepoSort::FullPath);
+}
+
+#[gpui::test]
+fn rereview_search_discovers_uncached_visible_and_hidden_repositories_after_core_restart(cx: &mut TestAppContext) {
+    let temp = TempDir::new("restart-search");
+    let data = temp.path.join("data");
+    let root = temp.path.join("project");
+    init_fixture_repo(&root.join("match-visible"), "visible");
+    init_fixture_repo(&root.join("match-hidden"), "hidden");
+    {
+        let backend = project_tree::CoreBackend::new(data.clone());
+        let AddProjectResult::Added { project_id, snapshot, .. } = backend.add_path(root).unwrap() else {
+            panic!("project registration did not add the fixture");
+        };
+        let service = backend.service_for_test();
+        let lease = service.begin_tree_scan(&treering_core::types::RefreshProjectTreeRequest {
+            request_id: "scan_fixture".into(),
+            project_id: project_id.clone(),
+            expected_generation: snapshot.list.projects[0].scan.generation,
+        }).unwrap();
+        let tree = service.refresh_project_tree(lease).unwrap().tree.unwrap();
+        let hidden = tree.repositories.iter().find(|repo| repo.relative_path == "match-hidden").unwrap();
+        backend.set_repository_hidden(&project_id, &hidden.repository_id, true).unwrap();
+        backend.update_expanded(&project_id, false).unwrap();
+    }
+
+    let backend = Arc::new(project_tree::CoreBackend::new(data));
+    let projects = backend.initialize().unwrap().list.projects;
+    assert_eq!(projects.len(), 1);
+    assert!(!projects[0].expanded);
+    assert_eq!(projects[0].scan.cached_count, 0, "a real restart must start without inventory");
+    let id = &projects[0].project_id;
+    let state = state_for(cx);
+    let (panel, cx) = mount_panel(cx, state, backend.clone());
+    load(cx, &panel);
+    click(cx, "treering-sidebar-search");
+    cx.simulate_input("match-");
+    wait_for(cx, &panel, |panel| {
+        let rows = panel.visible_row_keys();
+        rows.iter().any(|row| row.starts_with(&format!("repo:{id}:")))
+            && rows.iter().any(|row| row.starts_with(&format!("hidden-repo:{id}:")))
+    });
+    assert_eq!(panel.read_with(cx, |panel, _| panel.visible_repository_names(id)), ["match-visible"]);
+    cx.simulate_input("hidden");
+    wait_for(cx, &panel, |panel| panel.query() == "match-hidden");
+    assert!(panel.read_with(cx, |panel, _| panel.visible_repository_names(id)).is_empty());
+    assert!(panel.read_with(cx, |panel, _| panel.visible_row_keys()).iter().any(|row| row.starts_with("hidden-repo:")));
+    cx.simulate_keystrokes("escape");
+    wait_for(cx, &panel, |panel| panel.query().is_empty());
+    assert!(!backend.snapshot().unwrap().list.projects[0].expanded, "search must not persist expansion");
+}
+
+#[gpui::test]
+fn rereview_hide_reconciles_a_committed_change_after_an_unrelated_open(cx: &mut TestAppContext) {
+    let store = Fake::store();
+    let backend = Fake::instance(store.clone());
+    backend.stale_hide_reply.store(true, Ordering::SeqCst);
+    let (opening, release_open) = hold_gate(&backend.open_gate);
+    let (committed, release_hide) = hold_gate(&backend.hide_reply_gate);
+    let state = state_for(cx);
+    let (panel, cx) = mount_panel(cx, state.clone(), backend);
+    load(cx, &panel);
+    panel.update(cx, |panel, cx| panel.open_repository_for_test("project_b", "repo_b1", cx));
+    opening.recv_timeout(Duration::from_secs(3)).unwrap();
+    right_click(cx, "treering-project-tree-repo-project_b-repo_b2");
+    click(cx, "treering-project-tree-hide-repo_b2");
+    committed.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert!(store.lock().unwrap().trees["project_b"].iter().any(|row| row.repository_id == "repo_b2" && row.hidden));
+    release_open.send(()).unwrap();
+    wait_for(cx, &panel, |panel| panel.pending_open_repository_for_test().is_none());
+    assert_eq!(state.read_with(cx, |state, _| state.requested_path().to_path_buf()), PathBuf::from("/fixture/beta/zzz"));
+    release_hide.send(()).unwrap();
+    wait_for(cx, &panel, |panel| panel.state_settled());
+    assert!(panel.read_with(cx, |panel, _| panel.hidden_repository_ids("project_b")).contains(&"repo_b2".to_string()), "the UI must re-read the committed hidden flag after the stale reply");
+}
+
+#[gpui::test]
+fn rereview_clearing_search_cancels_only_its_serial_inventory_work(cx: &mut TestAppContext) {
+    let store = Fake::store();
+    for project in &mut store.lock().unwrap().projects {
+        project.expanded = false;
+        project.scan = scan(ScanState::Unscanned);
+        project.scan.cached_count = 0;
+    }
+    let backend = Arc::new(Fake {
+        read_only: true,
+        ..Fake::values(store)
+    });
+    backend.initial_tree.store(false, Ordering::SeqCst);
+    let (started, release) = hold_gate(&backend.scan_gate);
+    let state = state_for(cx);
+    let (panel, cx) = mount_panel(cx, state, backend.clone());
+    load(cx, &panel);
+    click(cx, "treering-sidebar-search");
+    cx.simulate_input("first");
+    started.recv_timeout(Duration::from_secs(3)).unwrap();
+    cx.simulate_input("x");
+    wait_for(cx, &panel, |panel| panel.query() == "firstx");
+    assert_eq!(backend.scans.load(Ordering::SeqCst), 1);
+    assert_eq!(panel.read_with(cx, |panel, _| panel.scan_queue_len_for_test()), 1);
+    cx.simulate_keystrokes("escape");
+    wait_for(cx, &panel, |panel| panel.query().is_empty());
+    assert_eq!(panel.read_with(cx, |panel, _| panel.scan_queue_len_for_test()), 0);
+    release.send(()).unwrap();
+    wait_for(cx, &panel, |_| backend.cancelled_scans.load(Ordering::SeqCst) == 1);
+    assert_eq!(backend.scans.load(Ordering::SeqCst), 1);
+}
+
+#[gpui::test]
+fn rereview_reorder_refuses_unknown_and_failed_mode_loads(cx: &mut TestAppContext) {
+    let backend = Fake::instance(Fake::store());
+    backend.fail_sort_read.store(true, Ordering::SeqCst);
+    let (reading, release) = hold_gate(&backend.sort_read_gate);
+    let state = state_for(cx);
+    let (panel, cx) = mount_panel(cx, state, backend.clone());
+    load(cx, &panel);
+    reading.recv_timeout(Duration::from_secs(3)).unwrap();
+    right_click(cx, "treering-project-tree-repo-project_b-repo_b2");
+    cx.simulate_keystrokes("alt-up");
+    wait_for(cx, &panel, |panel| panel.state_settled());
+    assert_eq!(backend.reorders.load(Ordering::SeqCst), 0, "a pending mode load is not Manual");
+    release.send(()).unwrap();
+    wait_for(cx, &panel, |panel| panel.notice_text_for_test().is_some_and(|text| text.contains("Sidecar unreadable")));
+    let from = cx.debug_bounds("treering-project-tree-repo-project_b-repo_b2").unwrap();
+    let to = cx.debug_bounds("treering-project-tree-repo-project_b-repo_b1").unwrap();
+    let mouse = |bounds: gpui::Bounds<gpui::Pixels>, y| point(bounds.origin.x + px(8.0), bounds.origin.y + px(y));
+    cx.simulate_mouse_down(mouse(from, 8.0), MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_move(mouse(from, 16.0), Some(MouseButton::Left), Modifiers::none());
+    cx.simulate_mouse_move(mouse(to, 8.0), Some(MouseButton::Left), Modifiers::none());
+    cx.simulate_mouse_up(mouse(to, 8.0), MouseButton::Left, Modifiers::none());
+    wait_for(cx, &panel, |panel| panel.state_settled());
+    assert_eq!(backend.reorders.load(Ordering::SeqCst), 0, "an unreadable mode must not enable drag reordering");
+}
 
 fn sidebar_file(data: &std::path::Path) -> PathBuf {
     data.join("sidebar-v1")

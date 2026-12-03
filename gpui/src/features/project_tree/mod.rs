@@ -283,6 +283,33 @@ fn write_sidebar_sort(root: &Path, key: &str, sort: RepoSort) -> Result<(), AppE
                 true,
             )
         })?;
+    // The lifetime store lease excludes other instances, not sibling jobs
+    // using the same backend. Keep this lock file in place across transactions.
+    let lock = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(root.join("sidebar-v1.lock"))
+        .map_err(|_| sidebar_preferences_error("lock could not be opened."))?;
+    if !lock.metadata().is_ok_and(|metadata| metadata.is_file()) {
+        return Err(sidebar_preferences_error("lock is not a regular file."));
+    }
+    match lock.try_lock() {
+        Ok(()) => {}
+        Err(TryLockError::WouldBlock) => {
+            return Err(AppError::new(
+                "",
+                ErrorCode::Busy,
+                "Sidebar preferences are being saved; try again.",
+                true,
+            ));
+        }
+        Err(TryLockError::Error(_)) => {
+            return Err(sidebar_preferences_error("could not be locked."));
+        }
+    }
     // The whole existing document is read up front. A missing file is the
     // only case that starts empty; a malformed or unreadable one stops the
     // save before any temp file could replace it.
@@ -293,6 +320,9 @@ fn write_sidebar_sort(root: &Path, key: &str, sort: RepoSort) -> Result<(), AppE
     };
     sorts.insert(key.to_string(), sort);
     let document = sidebar_document(&sorts);
+    if document.len() > SIDEBAR_MAX_BYTES {
+        return Err(sidebar_preferences_error("exceed the size limit."));
+    }
     let path = root.join(SIDEBAR_FILE);
     // Open the directory before renaming so a directory we cannot sync fails
     // while the old file is still intact.
@@ -304,15 +334,16 @@ fn write_sidebar_sort(root: &Path, key: &str, sort: RepoSort) -> Result<(), AppE
         std::process::id(),
         SEQUENCE.fetch_add(1, Ordering::Relaxed)
     ));
-    let write = (|| -> std::io::Result<()> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&temporary)?;
-        file.write_all(document.as_bytes())?;
-        file.sync_all()
-    })();
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&temporary)
+        .map_err(|_| sidebar_preferences_error("could not be saved."))?;
+    let write = file
+        .write_all(document.as_bytes())
+        .and_then(|_| file.sync_all());
+    drop(file);
     if write.is_err() {
         let _ = fs::remove_file(&temporary);
         return Err(sidebar_preferences_error("could not be saved."));
@@ -323,9 +354,8 @@ fn write_sidebar_sort(root: &Path, key: &str, sort: RepoSort) -> Result<(), AppE
             hook(&path);
         }
     });
-    // Re-read the destination after the temp file is durable. Another editor
-    // between this save's read and its rename makes the document differ; the
-    // save is refused rather than clobbering the newer content.
+    // Best effort for editors ignoring the lock: this detects changes already
+    // visible, but comparison and rename cannot atomically exclude such editors.
     let destination_changed = match (&original, read_sidebar_bytes(root)) {
         (None, Ok(None)) => false,
         (Some(expected), Ok(Some(current))) => current != *expected,
@@ -343,9 +373,9 @@ fn write_sidebar_sort(root: &Path, key: &str, sort: RepoSort) -> Result<(), AppE
         let _ = fs::remove_file(&temporary);
         return Err(sidebar_preferences_error("could not be saved."));
     }
-    directory
-        .sync_all()
-        .map_err(|_| sidebar_preferences_error("could not be saved."))
+    directory.sync_all().map_err(|_| {
+        sidebar_preferences_error("were replaced, but durability could not be confirmed.")
+    })
 }
 
 /// TreeRing's canonical desktop application-data namespace. The find toolbar
@@ -566,6 +596,7 @@ struct StatusMessage {
 #[derive(Debug)]
 struct ActiveScan {
     key: ScanKey,
+    search_only: bool,
     project_name: String,
     control: Arc<ScanControl>,
     cancel_notice: Option<StatusMessage>,
@@ -1303,7 +1334,7 @@ pub(super) struct ProjectTreePanel {
     names: HashMap<RepoKey, NameEntry>,
     name_inflight: bool,
     notice: Option<StatusMessage>,
-    scan_queue: VecDeque<String>,
+    scan_queue: VecDeque<(String, bool)>,
     active_scan: Option<ActiveScan>,
     /// Projects whose cached inventory is being read in the background for
     /// the active search. At most one read runs; the rest wait here.
@@ -1335,12 +1366,11 @@ pub(super) struct ProjectTreePanel {
     body_focus: FocusHandle,
     /// Per-project repository sort, mirrored from the feature-owned
     /// application-data file.
-    sorts: HashMap<String, RepoSort>,
+    sorts: Option<BTreeMap<String, RepoSort>>,
     hidden_group_expanded: HashMap<String, bool>,
     menu: Option<RowMenu>,
     alias_editor: Option<AliasEditor>,
     alias_generation: u64,
-    sorts_epoch: u64,
     #[cfg(test)]
     pick_override: Option<PathBuf>,
     init_slot: JobSlot,
@@ -1458,12 +1488,11 @@ impl ProjectTreePanel {
             search_input: search_input.clone(),
             selected: None,
             body_focus: cx.focus_handle(),
-            sorts: HashMap::new(),
+            sorts: None,
             hidden_group_expanded: HashMap::new(),
             menu: None,
             alias_editor: None,
             alias_generation: 0,
-            sorts_epoch: 0,
             #[cfg(test)]
             pick_override: None,
             init_slot: JobSlot::default(),
@@ -1482,13 +1511,11 @@ impl ProjectTreePanel {
             _search_observer: cx.observe(&search_input, |panel, input, cx| {
                 let query = input.read(cx).value();
                 if panel.query != query {
+                    let search_toggled = panel.query.is_empty() != query.is_empty();
                     panel.query = query;
-                    // A non-empty query reveals matching rows in collapsed
-                    // projects, including hidden ones. Their cached inventories
-                    // may not have been loaded since the last restart, so ask
-                    // for them off the UI thread. This never changes the
-                    // persisted expansion state.
-                    panel.request_search_inventories(cx);
+                    if search_toggled {
+                        panel.request_search_inventories(cx);
+                    }
                     panel.start_next_names(cx);
                     cx.notify();
                 }
@@ -1535,6 +1562,7 @@ impl ProjectTreePanel {
                     self.set_notice(in_use_message(), Tone::Info, cx);
                 }
                 self.enqueue_initial_scans(cx);
+                self.request_search_inventories(cx);
                 self.start_next_names(cx);
                 self.start_depth_read(cx);
                 self.start_load_sorts(cx);
@@ -1761,6 +1789,9 @@ impl ProjectTreePanel {
         let Some(backend) = self.backend.clone() else {
             return;
         };
+        if !self.state_inflight {
+            self.start_load_sorts(cx);
+        }
         let jobs = self.app.read_with(cx, |state, _| state.jobs());
         self.refresh_slot.start(
             &jobs,
@@ -1775,6 +1806,7 @@ impl ProjectTreePanel {
                     panel.names_retry_epoch = panel.names_retry_epoch.wrapping_add(1);
                     panel.adopt_snapshot(snapshot, cx);
                     panel.enqueue_all_expanded_scans(cx);
+                    panel.request_search_inventories(cx);
                     panel.start_next_names(cx);
                 }
                 Ok(Err(error)) => panel.set_notice(
@@ -2170,43 +2202,44 @@ impl ProjectTreePanel {
         );
     }
 
-    /// Request cached inventories missing from this window for the current
-    /// non-empty search. A project with no cached rows and an unscanned state
-    /// still needs a scan, but only expanded projects are scanned at startup.
-    /// Searching reads cached inventories, so a collapsed project with
-    /// `cached_count > 0` (including hidden rows) is loaded here without
-    /// touching its stored expansion.
+    /// Inventory is query-independent: edits reuse work and render only the
+    /// live filter. Clearing the search cancels work owned only by search.
     fn request_search_inventories(&mut self, cx: &mut Context<Self>) {
         if self.query.is_empty() {
+            self.inventory_queue.clear();
+            self.inventory_slot.invalidate();
+            self.inventory_inflight = None;
+            self.scan_queue.retain(|(_, search_only)| !search_only);
+            if self
+                .active_scan
+                .as_ref()
+                .is_some_and(|active| active.search_only && active.cancel_notice.is_none())
+            {
+                self.cancel_scan(cx);
+            }
             return;
         }
-        let mut requested = Vec::new();
+        let mut discover = Vec::new();
         for project in &self.projects {
             if project.status != ProjectStatus::Available {
                 continue;
             }
-            if project.scan.state == ScanState::Unscanned {
-                continue;
-            }
-            if self.trees.contains_key(&project.project_id) {
-                continue;
-            }
-            if project.scan.cached_count == 0 {
-                // A complete scan with no rows has nothing to read; a partial
-                // scan without cached rows would need a rescan, which search
-                // must not start silently.
-                continue;
-            }
-            requested.push(project.project_id.clone());
-        }
-
-        for project_id in requested {
-            if self.inventory_inflight.as_deref() == Some(project_id.as_str())
-                || self.inventory_queue.contains(&project_id)
+            let id = &project.project_id;
+            if project.scan.cached_count > 0 {
+                if !self.trees.contains_key(id)
+                    && self.inventory_inflight.as_ref() != Some(id)
+                    && !self.inventory_queue.contains(id)
+                {
+                    self.inventory_queue.push_back(id.clone());
+                }
+            } else if !self.is_expanded(project)
+                && matches!(project.scan.state, ScanState::Unscanned | ScanState::Cancelled)
             {
-                continue;
+                discover.push(id.clone());
             }
-            self.inventory_queue.push_back(project_id);
+        }
+        for id in discover {
+            self.queue_scan(id, true, cx);
         }
         self.start_next_inventory(cx);
     }
@@ -2258,12 +2291,25 @@ impl ProjectTreePanel {
     }
 
     fn enqueue_scan(&mut self, project_id: String, cx: &mut Context<Self>) {
-        if self
+        self.queue_scan(project_id, false, cx);
+    }
+
+    fn queue_scan(&mut self, project_id: String, search_only: bool, cx: &mut Context<Self>) {
+        if let Some(active) = self
             .active_scan
-            .as_ref()
-            .is_some_and(|active| active.key.project_id == project_id)
-            || self.scan_queue.contains(&project_id)
+            .as_mut()
+            .filter(|active| {
+                active.key.project_id == project_id
+                    && (!active.search_only || active.cancel_notice.is_none())
+            })
         {
+            active.search_only &= search_only;
+            return;
+        }
+        if let Some((_, queued_search_only)) =
+            self.scan_queue.iter_mut().find(|(id, _)| *id == project_id)
+        {
+            *queued_search_only &= search_only;
             return;
         }
         let Some(project) = self
@@ -2276,7 +2322,7 @@ impl ProjectTreePanel {
         if project.status != ProjectStatus::Available {
             return;
         }
-        self.scan_queue.push_back(project_id);
+        self.scan_queue.push_back((project_id, search_only));
         self.start_next_scan(cx);
     }
 
@@ -2285,7 +2331,7 @@ impl ProjectTreePanel {
             return;
         }
         loop {
-            let Some(project_id) = self.scan_queue.pop_front() else {
+            let Some((project_id, search_only)) = self.scan_queue.pop_front() else {
                 return;
             };
             let Some(project) = self
@@ -2299,6 +2345,13 @@ impl ProjectTreePanel {
             if project.status != ProjectStatus::Available {
                 continue;
             }
+            if search_only
+                && (self.query.is_empty()
+                    || project.scan.cached_count > 0
+                    || !matches!(project.scan.state, ScanState::Unscanned | ScanState::Cancelled))
+            {
+                continue;
+            }
             let Some(backend) = self.backend.clone() else {
                 return;
             };
@@ -2310,6 +2363,7 @@ impl ProjectTreePanel {
             let control = Arc::new(ScanControl::default());
             self.active_scan = Some(ActiveScan {
                 key: key.clone(),
+                search_only,
                 project_name: project
                     .alias
                     .clone()
@@ -2757,7 +2811,7 @@ impl ProjectTreePanel {
                         panel.expanded.remove(&removed_id);
                         panel.trees.remove(&removed_id);
                         panel.last_scan.remove(&removed_id);
-                        panel.scan_queue.retain(|id| id != &removed_id);
+                        panel.scan_queue.retain(|(id, _)| id != &removed_id);
                         panel.pending_open_project = None;
                         panel.set_notice(
                             "Project removed. Files on disk were not deleted.",
@@ -3096,11 +3150,9 @@ impl ProjectTreePanel {
             .collect()
     }
 
-    fn repository_sort_for(&self, project: &ProjectInfo) -> RepoSort {
-        self.sorts
-            .get(&project.display_path)
-            .copied()
-            .unwrap_or_default()
+    fn repository_sort_for(&self, project: &ProjectInfo) -> Option<RepoSort> {
+        let sorts = self.sorts.as_ref()?;
+        Some(sorts.get(&project.display_path).copied().unwrap_or_default())
     }
 
     fn ordered_repositories<'a>(
@@ -3109,7 +3161,7 @@ impl ProjectTreePanel {
         project: &ProjectInfo,
     ) -> Vec<&'a RepositoryNode> {
         let mut repositories: Vec<&RepositoryNode> = tree.repositories.iter().collect();
-        match self.repository_sort_for(project) {
+        match self.repository_sort_for(project).unwrap_or_default() {
             RepoSort::Manual => {}
             RepoSort::Name => repositories.sort_by(|left, right| {
                 let left_name = self.sorting_name(&left.display_name, &left.repo_key);
@@ -3271,6 +3323,7 @@ impl ProjectTreePanel {
         self.search_input
             .update(cx, |input, cx| input.set_value("", cx));
         self.query.clear();
+        self.request_search_inventories(cx);
         window.focus(&self.body_focus);
         cx.notify();
     }
@@ -3445,19 +3498,27 @@ impl ProjectTreePanel {
         let Some(backend) = self.backend.clone() else {
             return;
         };
-        let epoch = self.sorts_epoch;
+        self.sorts = None;
         let jobs = self.app.read_with(cx, |state, _| state.jobs());
         self.sort_slot.start(
             &jobs,
             cx,
             move |_| backend.sidebar_sorts(),
-            move |panel, result, cx| {
-                if let Ok(Ok(sorts)) = result
-                    && panel.sorts_epoch == epoch
-                {
-                    panel.sorts = sorts.into_iter().collect();
+            move |panel, result, cx| match result {
+                Ok(Ok(sorts)) => {
+                    panel.sorts = Some(sorts);
                     cx.notify();
                 }
+                Ok(Err(error)) => panel.set_notice(
+                    format!(
+                        "Could not load repository sort modes: {} Refresh to retry.",
+                        error.message
+                    ),
+                    Tone::Error,
+                    cx,
+                ),
+                Err(JobError::Shutdown) => {}
+                Err(error) => panel.set_notice(job_error(error), Tone::Error, cx),
             },
         );
     }
@@ -3478,21 +3539,24 @@ impl ProjectTreePanel {
         else {
             return;
         };
-        let previous = self.sorts.get(&project_path).copied();
+        let Some(sorts) = &self.sorts else {
+            self.set_notice(
+                "Repository sort mode is unavailable. Refresh to retry.",
+                Tone::Info,
+                cx,
+            );
+            return;
+        };
+        let previous = sorts.get(&project_path).copied();
         self.menu = None;
         if previous.unwrap_or_default() == sort {
             cx.notify();
             return;
         }
-        self.sorts.insert(project_path.clone(), sort);
-        self.hidden_group_expanded.remove(project_id);
-        self.sorts_epoch = self.sorts_epoch.wrapping_add(1);
-        cx.notify();
         let Some(backend) = self.backend.clone() else {
             return;
         };
         let key = project_path.clone();
-        let callback_key = key.clone();
         let callback_project_id = project_id.to_string();
         self.state_inflight = true;
         let jobs = self.app.read_with(cx, |state, _| state.jobs());
@@ -3503,30 +3567,24 @@ impl ProjectTreePanel {
             move |panel, result, cx| {
                 panel.state_inflight = false;
                 match result {
-                    Ok(Ok(())) => cx.notify(),
-                    Ok(Err(error)) => {
-                        if let Some(previous) = previous {
-                            panel.sorts.insert(callback_key.clone(), previous);
-                        } else {
-                            panel.sorts.remove(&callback_key);
+                    Ok(Ok(())) => {
+                        if let Some(sorts) = &mut panel.sorts {
+                            sorts.insert(project_path, sort);
                         }
-                        panel.sorts_epoch = panel.sorts_epoch.wrapping_add(1);
                         panel.hidden_group_expanded.remove(&callback_project_id);
+                        cx.notify();
+                    }
+                    Ok(Err(error)) => {
+                        panel.sorts = None;
                         panel.set_notice(
-                            format!("Could not save the repository order: {}", error.message),
+                            format!("Could not save the repository sort mode: {} Refresh to retry.", error.message),
                             Tone::Error,
                             cx,
                         );
                     }
                     Err(JobError::Shutdown) => {}
                     Err(error) => {
-                        if let Some(previous) = previous {
-                            panel.sorts.insert(callback_key.clone(), previous);
-                        } else {
-                            panel.sorts.remove(&callback_key);
-                        }
-                        panel.sorts_epoch = panel.sorts_epoch.wrapping_add(1);
-                        panel.hidden_group_expanded.remove(&callback_project_id);
+                        panel.sorts = None;
                         let text = job_error(error);
                         panel.set_notice(text, Tone::Error, cx);
                     }
@@ -3675,7 +3733,7 @@ impl ProjectTreePanel {
         // A derived sort is a view over the same identities. A drag cannot
         // define an order while Name/FullPath decides the sequence, and it
         // must never flip the stored mode to Manual as a side effect.
-        if self.repository_sort_for(project) != RepoSort::Manual {
+        if self.repository_sort_for(project) != Some(RepoSort::Manual) {
             self.set_notice(
                 "Switch this project to Manual sort before dragging repositories.",
                 Tone::Info,
@@ -3722,7 +3780,7 @@ impl ProjectTreePanel {
         else {
             return;
         };
-        if self.repository_sort_for(project) != RepoSort::Manual {
+        if self.repository_sort_for(project) != Some(RepoSort::Manual) {
             self.set_notice(
                 "Switch this project to Manual sort before reordering repositories.",
                 Tone::Info,
@@ -3784,7 +3842,7 @@ impl ProjectTreePanel {
         };
         // Reordering only defines the Manual sequence. A derived mode keeps
         // its stored mode and never rewrites it as a reorder side effect.
-        if self.repository_sort_for(project) != RepoSort::Manual {
+        if self.repository_sort_for(project) != Some(RepoSort::Manual) {
             self.set_notice(
                 "Switch this project to Manual sort before reordering repositories.",
                 Tone::Info,
@@ -3925,39 +3983,72 @@ impl ProjectTreePanel {
         let project = project_id.to_string();
         let repository = repository_id.to_string();
         let jobs = self.app.read_with(cx, |state, _| state.jobs());
+        let write_backend = backend.clone();
+        let write_project = project.clone();
+        let write_repository = repository.clone();
+        let success = if hidden {
+            "Repository hidden. Its folder was not changed."
+        } else {
+            "Repository restored."
+        };
         self.state_slot.start(
             &jobs,
             cx,
-            move |_| backend.set_repository_hidden(&project, &repository, hidden),
+            move |_| write_backend.set_repository_hidden(&write_project, &write_repository, hidden),
             move |panel, result, cx| {
-                panel.state_inflight = false;
-                match result {
-                    Ok(Ok(snapshot)) => {
+                let (failure, stale) = match result {
+                    Ok(Ok(snapshot)) if snapshot.list.revision >= panel.list_revision => {
+                        panel.state_inflight = false;
                         panel.adopt_snapshot(snapshot, cx);
-                        panel.set_notice(
-                            if hidden {
-                                "Repository hidden. Its folder was not changed."
+                        panel.set_notice(success, Tone::Success, cx);
+                        return;
+                    }
+                    Ok(Ok(_)) => ("The sidebar has a newer project list.".into(), true),
+                    Ok(Err(error)) => (error.message, error.code == ErrorCode::StaleRequest),
+                    Err(JobError::Shutdown) => {
+                        panel.state_inflight = false;
+                        return;
+                    }
+                    Err(error) => (job_error(error), false),
+                };
+                // Core may commit before rechecking the active repository stamp.
+                // Keep this mutation slot until an authoritative read settles;
+                // do not retry the write or interfere with the unrelated open.
+                let jobs = panel.app.read_with(cx, |state, _| state.jobs());
+                let read_project = project.clone();
+                panel.state_slot.start(
+                    &jobs,
+                    cx,
+                    move |_| backend.tree(&read_project),
+                    move |panel, result, cx| {
+                        panel.state_inflight = false;
+                        let refreshed = match result {
+                            Ok(Ok(snapshot)) if snapshot.list.revision >= panel.list_revision => {
+                                panel.adopt_snapshot(snapshot, cx);
+                                true
+                            }
+                            _ => false,
+                        };
+                        let confirmed = refreshed
+                            && panel.trees.get(&project).is_some_and(|tree| {
+                                tree.repositories.iter().any(|row| {
+                                    row.repository_id == repository && row.hidden == hidden
+                                })
+                            });
+                        if confirmed && stale {
+                            panel.set_notice(success, Tone::Success, cx);
+                        } else {
+                            let detail = if confirmed {
+                                "The tree reflects the requested visibility. "
+                            } else if !refreshed {
+                                "Refresh to verify the repository visibility. "
                             } else {
-                                "Repository restored."
-                            },
-                            Tone::Success,
-                            cx,
-                        );
-                    }
-                    Ok(Err(error)) => panel.set_notice(
-                        format!(
-                            "Could not change the repository visibility: {}",
-                            error.message
-                        ),
-                        Tone::Error,
-                        cx,
-                    ),
-                    Err(JobError::Shutdown) => {}
-                    Err(error) => {
-                        let text = job_error(error);
-                        panel.set_notice(text, Tone::Error, cx);
-                    }
-                }
+                                "The tree does not show the requested visibility. "
+                            };
+                            panel.set_notice(format!("{detail}{failure}"), Tone::Error, cx);
+                        }
+                    },
+                );
             },
         );
         cx.notify();
@@ -4187,7 +4278,7 @@ impl ProjectTreePanel {
         self.projects
             .iter()
             .find(|project| project.project_id == project_id)
-            .map(|project| self.repository_sort_for(project))
+            .and_then(|project| self.repository_sort_for(project))
             .unwrap_or_default()
     }
 
@@ -4889,7 +4980,7 @@ impl Render for ProjectTreePanel {
                                 })
                                 .px_1()
                                 .rounded_sm()
-                                .when(sorting == sort, |item| {
+                                .when(sorting == Some(sort), |item| {
                                     item.bg(rgb(0x2b3644)).text_color(rgb(ACCENT))
                                 })
                                 .child(SharedString::from(sort.label()))
@@ -5107,31 +5198,39 @@ impl Render for ProjectTreePanel {
                                 window.focus(&this.body_focus);
                                 this.open_repository(&pid, &rid, cx);
                             }))
-                            .on_drag(
-                                DragRepository {
-                                    project_id: project.project_id.clone(),
-                                    repository_id: repository_id.clone(),
-                                    label: SharedString::from(name.clone()),
-                                },
-                                |drag, _, _, cx| {
-                                    cx.new(|_| DragPreview {
-                                        label: drag.label.clone(),
-                                    })
+                            .when(
+                                sorting == Some(RepoSort::Manual)
+                                    && !self.read_only
+                                    && !self.state_inflight
+                                    && self.query.is_empty(),
+                                |row| {
+                                    row.on_drag(
+                                        DragRepository {
+                                            project_id: project.project_id.clone(),
+                                            repository_id: repository_id.clone(),
+                                            label: SharedString::from(name.clone()),
+                                        },
+                                        |drag, _, _, cx| {
+                                            cx.new(|_| DragPreview {
+                                                label: drag.label.clone(),
+                                            })
+                                        },
+                                    )
+                                    .on_drop::<DragRepository>(cx.listener({
+                                        let pid = project.project_id.clone();
+                                        let rid = repository_id.clone();
+                                        move |this, drag: &DragRepository, _, cx| {
+                                            this.drop_repository(
+                                                &drag.project_id,
+                                                &drag.repository_id,
+                                                &pid,
+                                                &rid,
+                                                cx,
+                                            );
+                                        }
+                                    }))
                                 },
                             )
-                            .on_drop::<DragRepository>(cx.listener({
-                                let pid = project.project_id.clone();
-                                let rid = repository_id.clone();
-                                move |this, drag: &DragRepository, _, cx| {
-                                    this.drop_repository(
-                                        &drag.project_id,
-                                        &drag.repository_id,
-                                        &pid,
-                                        &rid,
-                                        cx,
-                                    );
-                                }
-                            }))
                             .child(
                                 div()
                                     .flex_1()
@@ -6280,6 +6379,7 @@ mod tests {
             panel.initialized = true;
             panel.active_scan = Some(ActiveScan {
                 key: key.clone(),
+                search_only: false,
                 project_name: "fixture".into(),
                 control: control.clone(),
                 cancel_notice: None,
@@ -6444,6 +6544,7 @@ mod tests {
             );
             panel.active_scan = Some(ActiveScan {
                 key: scan_key.clone(),
+                search_only: false,
                 project_name: "fixture".into(),
                 control: Arc::new(ScanControl::default()),
                 cancel_notice: None,
