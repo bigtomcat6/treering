@@ -1050,15 +1050,6 @@ impl ActionsController {
             cx.notify();
             return Err(());
         }
-        // `graph_stale()` means a repository change has not been re-read yet.
-        // Writes stay refused until the refreshed graph is published; T6's
-        // `finish_action(repo_epoch, refresh_needed, cx)` will own the single
-        // completion path once integrated.
-        if self.state.read_with(cx, |state, _| state.graph_stale()) {
-            self.error = Some(copy::GRAPH_STALE.to_string());
-            cx.notify();
-            return Err(());
-        }
         if let Err(error) = prepared.verify_intent(&intent) {
             self.error = Some(error.message);
             cx.notify();
@@ -1279,10 +1270,6 @@ impl ActionsController {
         }
         if !self.prepared_is_current(&dialog.prepared, cx) {
             self.set_dialog_error(copy::STALE, cx);
-            return;
-        }
-        if self.state.read_with(cx, |state, _| state.graph_stale()) {
-            self.set_dialog_error(copy::GRAPH_STALE, cx);
             return;
         }
         let errors = validate_dialog(&dialog, &dialog.prepared.graph, cx);

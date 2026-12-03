@@ -610,3 +610,127 @@ fn graph_query_supports_sp1_actions() {
     assert_eq!(checked.status, ActionStatus::Succeeded);
     assert_eq!(t.git(&["symbolic-ref", "HEAD"]), "refs/heads/feature");
 }
+
+fn confirmed_request(f: &ActionFixture, action: Action) -> RunActionRequest {
+    RunActionRequest {
+        request_id: "confirmed".into(),
+        repo_id: f.repo.repo_id.clone(),
+        query_id: f.graph.as_ref().expect("graph query").query_id.clone(),
+        action,
+    }
+}
+
+#[test]
+fn confirmed_workspace_identity_refuses_a_post_consent_edit() {
+    let t = TestRepo::new(ObjectFormat::Sha1);
+    t.write(b"a", b"base\n");
+    t.commit("base");
+    t.write(b"a", b"staged\n");
+    t.git(&["add", "a"]);
+    let f = ActionFixture::open_graph(&t);
+    let workspace = f
+        .service
+        .capture_workspace_identity(&f.repo.repo_id, &f.graph.as_ref().unwrap().query_id, None)
+        .unwrap();
+    // An external writer changes the index after consent was captured.
+    t.write(b"a", b"outside\n");
+    t.git(&["add", "a"]);
+    let error = f
+        .service
+        .run_confirmed_action_workspace(
+            confirmed_request(&f, Action::ResetUncommitted { mode: UncommittedResetMode::Mixed }),
+            treering_core::exec::CancelToken::new(),
+            Some(workspace),
+        )
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::RepositoryChanged, "{}", error.message);
+    assert_eq!(t.git(&["show", ":a"]), "outside", "the refused reset must not touch the index");
+    assert_eq!(t.git(&["status", "--porcelain"]), "M  a");
+}
+
+#[test]
+fn confirmed_file_reset_refuses_a_changed_index_or_worktree() {
+    let t = TestRepo::new(ObjectFormat::Sha1);
+    t.write(b"m", b"one\n");
+    t.commit("base");
+    t.write(b"m", b"two\n");
+    let target = t.commit("change");
+    let f = ActionFixture::open_graph(&t);
+    let changes = details(&f, &f.graph.as_ref().unwrap().query_id, ChangeTarget::Commit { oid: target.clone() });
+    let file = find_file(&changes, "m");
+    let workspace = f
+        .service
+        .capture_workspace_identity(
+            &f.repo.repo_id,
+            &f.graph.as_ref().unwrap().query_id,
+            Some((&changes.details_id, &file.file_id)),
+        )
+        .unwrap();
+    let request = confirmed_request(
+        &f,
+        Action::ResetFileToRevision { details_id: changes.details_id.clone(), file_id: file.file_id.clone() },
+    );
+    // Staging a different version after consent must stop the reset; a
+    // worktree-only restore would otherwise look successful while the user's
+    // staged state changed underneath the confirmation.
+    t.write(b"m", b"staged-later\n");
+    t.git(&["add", "m"]);
+    let error = f
+        .service
+        .run_confirmed_action_workspace(
+            request.clone(),
+            treering_core::exec::CancelToken::new(),
+            Some(workspace),
+        )
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::RepositoryChanged, "{}", error.message);
+    assert_eq!(t.git(&["show", ":m"]), "staged-later", "the index must be untouched");
+
+    // A fresh capture succeeds and preserves the newly staged entry while
+    // restoring only the worktree to the commit version.
+    let workspace = f
+        .service
+        .capture_workspace_identity(
+            &f.repo.repo_id,
+            &f.graph.as_ref().unwrap().query_id,
+            Some((&changes.details_id, &file.file_id)),
+        )
+        .unwrap();
+    let result = f
+        .service
+        .run_confirmed_action_workspace(
+            request,
+            treering_core::exec::CancelToken::new(),
+            Some(workspace),
+        )
+        .unwrap();
+    assert_eq!(result.status, ActionStatus::Succeeded, "{:?}", result.steps);
+    assert_eq!(read(&t, b"m"), b"two\n");
+    assert_eq!(t.git(&["show", ":m"]), "staged-later", "staged entries survive a worktree-only restore");
+}
+
+#[test]
+fn confirmed_stash_selector_shift_is_rejected_before_git_runs() {
+    let t = TestRepo::new(ObjectFormat::Sha1);
+    t.write(b"a", b"base\n");
+    t.commit("base");
+    t.write(b"a", b"first\n");
+    t.git(&["stash", "push", "-m", "first"]);
+    let first_oid = t.oid("refs/stash@{0}");
+    let f = ActionFixture::open_graph(&t);
+    let stash = f.stash_id(0);
+    // Renumber the stored stash by pushing a new entry after the menu opened.
+    t.write(b"a", b"second\n");
+    t.git(&["stash", "push", "-m", "outside"]);
+    let error = f
+        .service
+        .run_confirmed_action_workspace(
+            confirmed_request(&f, Action::StashDrop { stash_id: stash }),
+            treering_core::exec::CancelToken::new(),
+            None,
+        )
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::RepositoryChanged, "{}", error.message);
+    assert_eq!(t.oid("refs/stash@{1}"), first_oid);
+    assert_eq!(stash_count(&t), 2);
+}

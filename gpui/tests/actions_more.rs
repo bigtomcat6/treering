@@ -1063,7 +1063,7 @@ fn graph_stale_disables_writes_but_not_copy(cx: &mut TestAppContext) {
     harness.open_menu(target, cx);
     assert_eq!(harness.menu_labels(cx).len(), 12);
     // Deliver a repository-changed notice exactly like a worker would.
-    harness.session.dispatch_notice(Notice::RepoChanged(1));
+    harness.session.dispatch_notice(Notice::RepoChanged { repo_id: harness.repo_id.clone(), revision: 1 });
     let state = harness.state.clone();
     let deadline = Instant::now() + Duration::from_secs(30);
     while !state.read_with(cx, |state, _| state.graph_stale()) {
