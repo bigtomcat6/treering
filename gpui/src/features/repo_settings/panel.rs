@@ -6,12 +6,10 @@
 //! redacted URLs. Add/edit/delete/prune require T14's action-owner adapter; the
 //! typed intent builders in [`super::model`] are ready for that adapter.
 
-use gpui::{AnyView, App, Context, Entity, IntoElement, Render, Window, div, prelude::*};
-use std::sync::Arc;
+use gpui::{AnyView, App, Context, Entity, IntoElement, Render, Subscription, Window, div, prelude::*};
 
 use crate::app_state::AppState;
-use crate::jobs::{JobSlot, Jobs};
-use crate::session::CoreSession;
+use crate::jobs::{JobError, JobSlot, Jobs};
 
 use super::model::{PanelPhase, PanelState, RemoteInfo};
 use super::read;
@@ -21,37 +19,53 @@ pub struct RepoSettingsPanel {
     jobs: Jobs,
     load_slot: JobSlot,
     panel: PanelState,
-    repo_epoch_at_load: u64,
-    repo_id_at_load: Option<String>,
+    repo: Option<RepoKey>,
+    _state_observer: Subscription,
+}
+
+// A config read depends on the repository binding, not the graph query or row.
+#[derive(Clone, PartialEq, Eq)]
+struct RepoKey {
+    epoch: u64,
+    id: String,
+}
+
+impl RepoKey {
+    fn current(state: &AppState) -> Option<Self> {
+        Some(Self {
+            epoch: state.repo_epoch(),
+            id: state.repo_session()?.repo_id.clone(),
+        })
+    }
 }
 
 impl RepoSettingsPanel {
-    fn new(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
+    pub fn new(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
         let jobs = state.read_with(cx, |state, _| state.jobs());
+        let observer = cx.observe(&state, |this, _, cx| this.sync_repo(cx));
         let mut this = Self {
             state,
             jobs,
             load_slot: JobSlot::default(),
-            panel: PanelState::loading(),
-            repo_epoch_at_load: 0,
-            repo_id_at_load: None,
+            panel: PanelState::no_repository(),
+            repo: None,
+            _state_observer: observer,
         };
-        this.reload(cx);
+        this.sync_repo(cx);
         this
     }
 
-    fn reload(&mut self, cx: &mut Context<Self>) {
-        let (session, repo_id, epoch) = self.state.read_with(cx, |state, _| {
-            (
-                state.session(),
-                state.repo_session().map(|repo| repo.repo_id.clone()),
-                state.repo_epoch(),
-            )
-        });
-        self.repo_epoch_at_load = epoch;
-        self.repo_id_at_load = repo_id.clone();
+    fn sync_repo(&mut self, cx: &mut Context<Self>) {
+        let (repo, session) = self
+            .state
+            .read_with(cx, |state, _| (RepoKey::current(state), state.session()));
+        if self.repo == repo {
+            return;
+        }
+        self.repo = repo.clone();
 
-        let (Some(session), Some(repo_id)) = (session, repo_id) else {
+        let (Some(repo), Some(session)) = (repo, session) else {
+            self.load_slot.invalidate();
             self.panel = PanelState::no_repository();
             cx.notify();
             return;
@@ -59,39 +73,40 @@ impl RepoSettingsPanel {
 
         self.panel = PanelState::loading();
         cx.notify();
+        let repo_id = repo.id.clone();
         self.load_slot.start(
             &self.jobs,
             cx,
-            move |_cancel| read_remotes_for_ui(&session, &repo_id),
-            move |this, result, cx| this.on_load(result, epoch, cx),
+            move |cancel| {
+                if cancel.is_cancelled() {
+                    return Err("Remote settings read was cancelled.".into());
+                }
+                read::read_remotes(&session, &repo_id)
+            },
+            move |this, result, cx| this.on_load(result, repo, cx),
         );
     }
 
     fn on_load(
         &mut self,
-        result: Result<Result<Vec<RemoteInfo>, String>, crate::jobs::JobError>,
-        expected_epoch: u64,
+        result: Result<Result<Vec<RemoteInfo>, String>, JobError>,
+        expected_repo: RepoKey,
         cx: &mut Context<Self>,
     ) {
+        let live_repo = self.state.read_with(cx, |state, _| RepoKey::current(state));
+        if live_repo.as_ref() != Some(&expected_repo) {
+            return;
+        }
         let result = match result {
             Ok(result) => result,
-            Err(crate::jobs::JobError::Shutdown) => return,
-            Err(crate::jobs::JobError::Spawn(error)) => {
+            Err(JobError::Shutdown) => return,
+            Err(JobError::Spawn(error)) => {
                 Err(format!("Remote settings worker could not start: {error}"))
             }
-            Err(crate::jobs::JobError::Disconnected) => {
+            Err(JobError::Disconnected) => {
                 Err("Remote settings worker stopped unexpectedly.".to_string())
             }
         };
-        let live = self.state.read_with(cx, |state, _| {
-            (
-                state.repo_epoch(),
-                state.repo_session().map(|repo| repo.repo_id.clone()),
-            )
-        });
-        if live.0 != expected_epoch || live.1.as_deref() != self.repo_id_at_load.as_deref() {
-            return; // stale result from another repository or snapshot
-        }
         match result {
             Ok(remotes) => self.panel = PanelState::ready(remotes),
             Err(message) => self.panel = PanelState::error(message),
@@ -99,17 +114,10 @@ impl RepoSettingsPanel {
         cx.notify();
     }
 
-    #[cfg(test)]
-    pub(crate) fn panel_state(&self) -> &PanelState {
+    #[cfg(debug_assertions)]
+    pub fn panel_state(&self) -> &PanelState {
         &self.panel
     }
-}
-
-fn read_remotes_for_ui(
-    session: &Arc<CoreSession>,
-    repo_id: &str,
-) -> Result<Vec<RemoteInfo>, String> {
-    read::read_remotes(session.as_ref(), repo_id)
 }
 
 impl Render for RepoSettingsPanel {

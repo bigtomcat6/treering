@@ -9,14 +9,20 @@
 //! Run headless with DISPLAY and WAYLAND_DISPLAY unset:
 //! `cargo test -p treering --test repo_settings --locked`
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
+use gpui::{AppContext, TestAppContext};
+use treering::app_state::{AppEvent, AppState, RowTarget};
+use treering::jobs::Jobs;
 use treering::repo_settings::{
-    ActionOwner, FormState, PanelState, RedactedUrl, RemoteInfo, SubmitError, UrlIntent,
-    action_failure_message, build_add_remote_intent, build_delete_remote_intent,
-    build_edit_remote_intent, build_prune_remote_intent, mask_url, read_remotes, submit,
+    ActionOwner, FormState, IntentError, PanelPhase, PanelState, RedactedUrl, RemoteInfo,
+    RepoSettingsPanel, SubmitError, UrlIntent, action_failure_message, build_add_remote_intent,
+    build_delete_remote_intent, build_edit_remote_intent, build_prune_remote_intent, mask_url,
+    read_remotes, submit,
 };
 use treering::session::CoreSession;
 use treering_core::exec::UserEnv;
@@ -294,6 +300,208 @@ fn session_read_returns_names_and_writable_revisions_without_urls() {
 }
 
 #[test]
+fn interim_lossy_remote_labels_never_get_write_authority() {
+    let fixture = Fixture::open("lossy-labels");
+    fixture.add_remote("origin", "https://example.invalid/origin.git", None);
+    fixture.add_remote("alias�", "https://example.invalid/valid-utf8.git", None);
+    fixture.add_remote("single�", "https://example.invalid/single.git", None);
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(fixture.repo_root.join(".git/config"))
+        .unwrap()
+        .write_all(b"[remote \"alias\xff\"]\n\turl = https://example.invalid/raw-a.git\n[remote \"alias\xfe\"]\n\turl = https://example.invalid/raw-b.git\n")
+        .unwrap();
+
+    let remotes = fixture.read().expect("read lossy-label fixture");
+    assert_eq!(
+        remotes
+            .iter()
+            .map(|row| row.name.as_str())
+            .collect::<Vec<_>>(),
+        ["alias�", "alias�", "alias�", "origin", "single�"]
+    );
+    for row in &remotes {
+        if row.name == "origin" {
+            assert!(row.expected_revision().is_ok());
+        } else {
+            assert!(row.revision.is_none(), "a lossy label must never carry a token");
+            assert!(row.expected_revision().is_err());
+        }
+    }
+    assert!(PanelState::ready(remotes).get_remote("alias�").is_none());
+}
+
+#[test]
+fn interim_scp_user_is_masked_even_when_path_contains_scheme_separator() {
+    assert_eq!(
+        mask_url("synthetic-user@example.invalid:folder/https://repo.git"),
+        "***@example.invalid:folder/https://repo.git"
+    );
+}
+
+#[test]
+fn interim_url_debug_is_opaque_even_for_incomplete_input() {
+    let incomplete = format!("https://user:{SYNTHETIC_CREDENTIAL}");
+    let plain = "https://example.invalid/opaque-path";
+    let form = FormState::Add {
+        name: "origin".into(),
+        fetch_url: incomplete.clone(),
+        push_url: plain.into(),
+    };
+    for debug in [
+        format!("{form:#?}"),
+        format!("{:?}", RedactedUrl::new(incomplete)),
+    ] {
+        assert!(!debug.contains(SYNTHETIC_CREDENTIAL));
+        assert!(!debug.contains("opaque-path"));
+    }
+}
+
+#[test]
+fn interim_action_request_debug_redacts_urls_without_changing_payload() {
+    let fetch = format!("https://user:{SYNTHETIC_CREDENTIAL}@example.invalid/fetch");
+    let push = "https://example.invalid/opaque-push";
+    let target = RowTarget::Commit { oid: "1".repeat(40) };
+    let add = build_add_remote_intent(
+        0,
+        0,
+        target.clone(),
+        "origin".into(),
+        fetch.clone(),
+        Some(push.into()),
+    );
+    let edit = build_edit_remote_intent(
+        0,
+        0,
+        target,
+        "origin".into(),
+        Some("rr_token".into()),
+        UrlIntent::Replace(fetch.clone()),
+        UrlIntent::Replace(push.into()),
+    )
+    .unwrap();
+    let mut owner = RecordingOwner::default();
+    for intent in [add, edit] {
+        let event = AppEvent::ActionRequested(intent.clone());
+        for debug in [format!("{intent:?}"), format!("{event:#?}")] {
+            assert!(!debug.contains(SYNTHETIC_CREDENTIAL));
+            assert!(!debug.contains("opaque-push"));
+        }
+        submit(&mut owner, intent).unwrap();
+    }
+    match (&owner.intents[0].action, &owner.intents[1].action) {
+        (
+            Action::AddRemote {
+                url: add_fetch,
+                push_url: Some(add_push),
+                ..
+            },
+            Action::EditRemote {
+                url: CoreUrlIntent::Replace { value: edit_fetch },
+                push_url: CoreUrlIntent::Replace { value: edit_push },
+                ..
+            },
+        ) => {
+            assert_eq!((add_fetch.as_str(), add_push.as_str()), (fetch.as_str(), push));
+            assert_eq!((edit_fetch.as_str(), edit_push.as_str()), (fetch.as_str(), push));
+        }
+        _ => panic!("owner did not receive the requested URL edits"),
+    }
+}
+
+#[test]
+fn interim_push_clear_requires_a_proven_fetch_fallback() {
+    for fetch in [
+        UrlIntent::Keep,
+        UrlIntent::Replace("https://example.invalid/fetch".into()),
+        UrlIntent::Clear,
+    ] {
+        let error = build_edit_remote_intent(
+            0,
+            0,
+            RowTarget::Commit { oid: "1".repeat(40) },
+            "origin".into(),
+            Some("rr_token".into()),
+            fetch,
+            UrlIntent::Clear,
+        )
+        .expect_err("the current snapshot cannot guarantee an effective fallback");
+        assert_eq!(error, IntentError::PushFallbackUnverified);
+    }
+}
+
+#[gpui::test]
+fn interim_panel_drops_old_rows_and_reloads_only_for_a_new_repo(cx: &mut TestAppContext) {
+    let fixture = Fixture::open("panel-switch");
+    fixture.add_remote("first", "https://example.invalid/first.git", None);
+    let jobs = Jobs::new();
+    let state = cx.new(|cx| {
+        let mut state =
+            AppState::new_launch_with_session(None, fixture.session.clone(), jobs.clone(), cx);
+        state.open_session_repo(fixture.repo_root.clone(), fixture.repo_id.clone(), None, cx);
+        state
+    });
+    let panel = cx.new(|cx| RepoSettingsPanel::new(state.clone(), cx));
+    let wait_for_worker = || {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !jobs.is_finished() {
+            assert!(Instant::now() < deadline, "remote read did not settle");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    let deliver = |cx: &mut TestAppContext| {
+        cx.executor().advance_clock(Duration::from_millis(20));
+        cx.run_until_parked();
+    };
+    state.update(cx, |state, cx| state.refresh_graph(cx));
+    wait_for_worker();
+    deliver(cx);
+    panel.read_with(cx, |panel, _| assert!(panel.panel_state().get_remote("first").is_some()));
+
+    state.update(cx, |state, cx| state.refresh_graph(cx));
+    panel.read_with(cx, |panel, _| assert!(panel.panel_state().get_remote("first").is_some()));
+
+    let second = fixture._temp.0.join("second");
+    init_repo(&second, &fixture.home);
+    add_remote(
+        &second,
+        &fixture.home,
+        "second",
+        "https://example.invalid/second.git",
+        None,
+    );
+    let (second_id, _) = open_repo(&fixture.session, &second);
+    state.update(cx, |state, cx| {
+        state.open_session_repo(second.clone(), second_id.clone(), None, cx)
+    });
+    panel.read_with(cx, |panel, _| {
+        let snapshot = panel.panel_state();
+        assert_eq!(snapshot.phase, PanelPhase::Loading);
+        assert!(snapshot.remotes.is_empty() && snapshot.form.is_none() && snapshot.confirm.is_none());
+    });
+    wait_for_worker();
+    deliver(cx);
+    panel.read_with(cx, |panel, _| {
+        let snapshot = panel.panel_state();
+        assert!(snapshot.get_remote("second").is_some());
+        assert!(snapshot.get_remote("first").is_none());
+    });
+
+    // Leave a completed read queued while dropping the binding. Even that
+    // success must not overwrite the no-repository phase.
+    state.update(cx, |state, cx| {
+        state.open_session_repo(second.clone(), second_id, None, cx)
+    });
+    wait_for_worker();
+    state.update(cx, |state, cx| state.open_repo(second.join("unbound"), cx));
+    deliver(cx);
+    panel.read_with(cx, |panel, _| {
+        assert_eq!(panel.panel_state().phase, PanelPhase::NoRepository);
+        assert!(panel.panel_state().remotes.is_empty());
+    });
+}
+
+#[test]
 fn presentation_and_form_debug_redact_credentials() {
     assert_eq!(
         mask_url(&format!("https://user:{SYNTHETIC_CREDENTIAL}@example.invalid/repo.git")),
@@ -335,7 +543,7 @@ fn presentation_and_form_debug_redact_credentials() {
     );
     let debug = format!("{:?}", remote);
     assert!(!debug.contains(SYNTHETIC_CREDENTIAL));
-    assert!(debug.contains("***"));
+    assert!(debug.contains("<redacted>"));
 
     let fetch = FormState::Add {
         name: "origin".into(),
@@ -343,7 +551,7 @@ fn presentation_and_form_debug_redact_credentials() {
         push_url: "ssh://git@example.invalid/push.git".into(),
     };
     assert!(!format!("{:?}", fetch).contains(SYNTHETIC_CREDENTIAL));
-    assert!(format!("{:?}", fetch).contains("***"));
+    assert!(format!("{:?}", fetch).contains("<redacted>"));
 
     let edit = FormState::Edit {
         name: "origin".into(),
@@ -411,7 +619,7 @@ fn intent_builders_cover_add_and_three_edit_intents() {
         "origin".into(),
         Some("rr_token".into()),
         UrlIntent::Replace("https://example.invalid/fetch.git".into()),
-        UrlIntent::Clear,
+        UrlIntent::Keep,
     )
     .expect("replace intent");
     let clearing = build_edit_remote_intent(
@@ -436,7 +644,7 @@ fn intent_builders_cover_add_and_three_edit_intents() {
             CoreUrlIntent::Replace {
                 value: "https://example.invalid/fetch.git".into(),
             },
-            CoreUrlIntent::Clear {},
+            CoreUrlIntent::Unchanged {},
         ),
         (
             clearing,

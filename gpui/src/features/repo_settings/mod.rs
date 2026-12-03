@@ -17,6 +17,8 @@ pub use model::{
     submit,
 };
 pub use read::{read_error_message, read_remotes};
+#[cfg(debug_assertions)]
+pub use panel::RepoSettingsPanel;
 
 use gpui::{AnyView, App, Entity, Window};
 

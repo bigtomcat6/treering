@@ -16,6 +16,7 @@
 //! written through the same core service.
 
 use std::cell::RefCell;
+use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::os::unix::io::AsRawFd;
@@ -477,7 +478,7 @@ pub struct RepoSession {
 /// One prefilled core action request from another feature. Only the actions
 /// panel may execute it; `needs_dialog` records whether a confirmation surface
 /// is still required.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ActionIntent {
     pub repo_epoch: u64,
     pub graph_revision: u64,
@@ -485,6 +486,27 @@ pub struct ActionIntent {
     pub target: crate::app_state::RowTarget,
     pub description: String,
     pub needs_dialog: bool,
+}
+
+impl fmt::Debug for ActionIntent {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        use treering_core::types::Action;
+        // Keep the payload intact for the owner, but never format remote URL input.
+        let (action, description): (&dyn fmt::Debug, &dyn fmt::Debug) = match &self.action {
+            Action::AddRemote { .. } => (&"AddRemote(<redacted>)", &"<redacted>"),
+            Action::EditRemote { .. } => (&"EditRemote(<redacted>)", &"<redacted>"),
+            action => (action, &self.description),
+        };
+        formatter
+            .debug_struct("ActionIntent")
+            .field("repo_epoch", &self.repo_epoch)
+            .field("graph_revision", &self.graph_revision)
+            .field("action", action)
+            .field("target", &self.target)
+            .field("description", description)
+            .field("needs_dialog", &self.needs_dialog)
+            .finish()
+    }
 }
 
 #[cfg(test)]

@@ -2,8 +2,8 @@
 //!
 //! The read goes through the one application [`CoreSession`] and the exact
 //! bound `repo_id`; it never discovers or registers a repository path. Core's
-//! renderer projection currently withholds credential-bearing URLs, so the
-//! returned rows carry `None` URLs and only the opaque writable revision.
+//! renderer projection withholds all configured URLs. Only unambiguous rows may
+//! carry revisions.
 
 use treering_core::types::{ErrorCode, RepoConfigRequest};
 
@@ -43,5 +43,11 @@ pub fn read_remotes(session: &CoreSession, repo_id: &str) -> Result<Vec<RemoteIn
         .map(RemoteInfo::from_config)
         .collect();
     remotes.sort_by(|left, right| left.name.cmp(&right.name));
+    for index in 1..remotes.len() {
+        if remotes[index - 1].name == remotes[index].name {
+            remotes[index - 1].revision = None;
+            remotes[index].revision = None;
+        }
+    }
     Ok(remotes)
 }

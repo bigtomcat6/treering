@@ -16,8 +16,7 @@ pub const CONFLICT_MESSAGE: &str = "Remote configuration changed; reload.";
 
 /// A configured URL that is safe to render and to include in `Debug` output.
 ///
-/// The real value is kept only so a future edit form can prefill it; every
-/// presentation path masks embedded credentials.
+/// Display masks user info; `Debug` never includes any URL text.
 #[derive(Clone, PartialEq, Eq)]
 pub struct RedactedUrl(String);
 
@@ -40,7 +39,7 @@ impl fmt::Display for RedactedUrl {
 
 impl fmt::Debug for RedactedUrl {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(self, formatter)
+        formatter.write_str("<redacted>")
     }
 }
 
@@ -49,12 +48,19 @@ impl fmt::Debug for RedactedUrl {
 /// Only the authority/user part is masked; an `@` later in the path is left
 /// alone. Credentials may also appear in a scp-like `user@host:path` remote.
 pub fn mask_url(url: &str) -> String {
-    if let Some(scheme_end) = url.find("://") {
-        let authority_start = scheme_end + 3;
+    if let Some((scheme, _)) = url.split_once("://")
+        && scheme.as_bytes().split_first().is_some_and(|(first, rest)| {
+            first.is_ascii_alphabetic()
+                && rest
+                    .iter()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"+-.".contains(byte))
+        })
+    {
+        let authority_start = scheme.len() + 3;
         let authority_end = url[authority_start..]
             .find(['/', '?', '#'])
             .map_or(url.len(), |offset| authority_start + offset);
-        if let Some(at) = url[authority_start..authority_end].find('@') {
+        if let Some(at) = url[authority_start..authority_end].rfind('@') {
             let at = authority_start + at;
             if at > authority_start {
                 return format!("{}{}{}", &url[..authority_start], "***", &url[at..]);
@@ -71,7 +77,7 @@ pub fn mask_url(url: &str) -> String {
     if let (Some(at), Some(colon)) = (at, colon) {
         if at > 0
             && at < colon
-            && slash.is_none_or(|slash| at < slash)
+            && slash.is_none_or(|slash| colon < slash)
             && !url[..at].bytes().any(|byte| byte.is_ascii_whitespace())
         {
             return format!("***{}", &url[at..]);
@@ -92,21 +98,19 @@ pub struct RemoteInfo {
 
 impl RemoteInfo {
     pub fn from_config(config: RemoteConfig) -> Self {
+        let revision = require_revision(&config.name, config.revision).ok();
         Self {
             name: config.name,
             url: config.url.map(RedactedUrl::new),
             push_url: config.push_url.map(RedactedUrl::new),
-            revision: config.revision,
+            revision,
         }
     }
 
     /// A fresh, non-empty revision token is required for every existing-remote
     /// edit. A missing token means this snapshot cannot authorize that write.
     pub fn expected_revision(&self) -> Result<String, IntentError> {
-        self.revision
-            .clone()
-            .filter(|revision| !revision.is_empty())
-            .ok_or(IntentError::MissingRevision)
+        require_revision(&self.name, self.revision.clone())
     }
 
     /// The fetch URL for display; a configured push URL overrides it only for
@@ -124,9 +128,8 @@ impl RemoteInfo {
     }
 }
 
-/// Three-way URL edit. `Clear` is meaningful for a push URL; clearing the fetch
-/// URL is represented exactly as core's [`CoreUrlIntent::Clear`] and left to
-/// core's validation.
+/// Three-way URL edit. Fetch clear is passed to core for validation; push clear
+/// is refused until the action owner can guarantee an effective fetch fallback.
 #[derive(Clone, PartialEq, Eq)]
 pub enum UrlIntent {
     Keep,
@@ -183,15 +186,11 @@ pub enum FormState {
 impl fmt::Debug for FormState {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Add {
-                name,
-                fetch_url,
-                push_url,
-            } => formatter
+            Self::Add { name, .. } => formatter
                 .debug_struct("Add")
                 .field("name", name)
-                .field("fetch_url", &RedactedUrl::new(fetch_url.clone()))
-                .field("push_url", &RedactedUrl::new(push_url.clone()))
+                .field("fetch_url", &"<redacted>")
+                .field("push_url", &"<redacted>")
                 .finish(),
             Self::Edit {
                 name,
@@ -278,7 +277,9 @@ impl PanelState {
     }
 
     pub fn get_remote(&self, name: &str) -> Option<&RemoteInfo> {
-        self.remotes.iter().find(|remote| remote.name == name)
+        let mut matches = self.remotes.iter().filter(|remote| remote.name == name);
+        let row = matches.next()?;
+        matches.next().is_none().then_some(row)
     }
 
     pub fn is_editing(&self, name: &str) -> bool {
@@ -295,14 +296,32 @@ impl PanelState {
 pub enum IntentError {
     /// No non-empty revision token was available for an existing remote.
     MissingRevision,
+    LossyRemoteName,
+    PushFallbackUnverified,
 }
 
 impl IntentError {
     pub fn message(self) -> &'static str {
         match self {
             Self::MissingRevision => CONFLICT_MESSAGE,
+            Self::LossyRemoteName => {
+                "This remote name cannot be identified exactly; edit it outside TreeRing."
+            }
+            Self::PushFallbackUnverified => {
+                "Cannot verify the fetch fallback. Keep or replace the push URL."
+            }
         }
     }
+}
+
+fn require_revision(name: &str, revision: Option<String>) -> Result<String, IntentError> {
+    // Core's lossy projection can issue a literal U+FFFD remote's token to a different row.
+    if name.contains('\u{fffd}') {
+        return Err(IntentError::LossyRemoteName);
+    }
+    revision
+        .filter(|revision| !revision.is_empty())
+        .ok_or(IntentError::MissingRevision)
 }
 
 impl fmt::Display for IntentError {
@@ -385,9 +404,12 @@ pub fn build_edit_remote_intent(
     fetch_intent: UrlIntent,
     push_intent: UrlIntent,
 ) -> Result<ActionIntent, IntentError> {
-    let expected_revision = expected_revision
-        .filter(|revision| !revision.is_empty())
-        .ok_or(IntentError::MissingRevision)?;
+    let expected_revision = require_revision(&name, expected_revision)?;
+    // Renderer URLs are withheld, and even a replacement does not prove the
+    // effective push resolution. T14 must guarantee fallback at execution.
+    if push_intent == UrlIntent::Clear {
+        return Err(IntentError::PushFallbackUnverified);
+    }
     let action = Action::EditRemote {
         name: name.clone(),
         new_name: name.clone(),
@@ -413,9 +435,7 @@ pub fn build_delete_remote_intent(
     name: String,
     expected_revision: Option<String>,
 ) -> Result<ActionIntent, IntentError> {
-    let expected_revision = expected_revision
-        .filter(|revision| !revision.is_empty())
-        .ok_or(IntentError::MissingRevision)?;
+    let expected_revision = require_revision(&name, expected_revision)?;
     let action = Action::DeleteRemote {
         name: name.clone(),
         expected_revision,
@@ -438,9 +458,7 @@ pub fn build_prune_remote_intent(
     name: String,
     expected_revision: Option<String>,
 ) -> Result<ActionIntent, IntentError> {
-    let expected_revision = expected_revision
-        .filter(|revision| !revision.is_empty())
-        .ok_or(IntentError::MissingRevision)?;
+    let expected_revision = require_revision(&name, expected_revision)?;
     let action = Action::PruneRemote {
         name: name.clone(),
         expected_revision,
