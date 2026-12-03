@@ -966,6 +966,13 @@ fn branch_filter_selects_and_removes_the_exact_ref(cx: &mut TestAppContext) {
     harness.open_menu(target, cx);
     let labels = harness.menu_labels(cx);
     assert_eq!(labels[6], actions::copy::MENU_SELECT_IN_FILTER);
+    // Copy branch name is exact and comes from the retained ref identity.
+    harness.choose_menu(5, cx);
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|item| item.text()),
+        Some("feature".to_string())
+    );
+    harness.open_menu(harness.ref_target(b"refs/heads/feature", &head, cx), cx);
     let expected_ref_id = harness
         .result
         .refs
