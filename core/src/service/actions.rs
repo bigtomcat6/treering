@@ -3,7 +3,7 @@ use std::{ffi::OsString, os::unix::ffi::OsStringExt, time::{Duration,Instant}};
 
 use crate::{
     actions::{ActionCtx, ActionExtras, PrContext, WriteSettings},
-    askpass::{AskpassBroker, AskpassGrant},
+    askpass::{AskpassBroker, AskpassGrant, PromptOwner},
     exec::CancelToken,
     git::{Budget, NativeRef, Repo, WorktreeEntryState, WorktreeGuard, WorkspaceEntry, WorkspaceKind, read_index_bytes, read_index_record, read_status_bytes, read_worktree_file_state, read_workspace_affected, read_tag_details_with_sig, tag_signature, verify_env},
     session::{ActionLease, ResolvedAction, Session},
@@ -78,6 +78,19 @@ fn begin_action_with_cancel(
         lease.cancel = cancel.clone();
     }
     Ok((lease, repo, action))
+}
+
+fn prompt_slot_live(s: &Session, owner: &PromptOwner) -> bool {
+    match (&owner.scope, &s.action) {
+        (Some(scope), Some(slot)) => slot.slot == scope.slot && slot.request_id == owner.action_request_id && !slot.cancel.is_cancelled(),
+        // Standalone broker grants do not stand in for a Service action.
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+fn prompt_repo_live(s: &Session, owner: &PromptOwner) -> bool {
+    owner.scope.as_ref().is_none_or(|scope| s.epoch == scope.epoch && s.repo_binding(&scope.repo_id).is_ok())
 }
 
 struct ConfirmedPreview {
@@ -461,7 +474,7 @@ impl Service {
             let network = action.has_network();
             let deadline = if network { crate::actions::network_deadline() } else { crate::actions::deadline() };
             let network_env = if network {
-                match self.grant_askpass(&request_id)? {
+                match self.grant_askpass(&req.repo_id, guard.lease.as_ref().expect("active action lease"))? {
                     Some(grant) => {
                         let copy = env.with_askpass(&grant);
                         guard.grant = Some(grant);
@@ -481,10 +494,15 @@ impl Service {
         result.map_err(|mut e| { e.request_id = request_id; e })
     }
 
-    fn grant_askpass(&self, request_id: &str) -> Result<Option<AskpassGrant>, AppError> {
+    fn grant_askpass(&self, repo_id: &str, lease: &ActionLease) -> Result<Option<AskpassGrant>, AppError> {
+        let s = self.lock()?;
+        s.repo_binding(repo_id)?;
+        if !s.action.as_ref().is_some_and(|slot| slot.slot == lease.slot) || lease.cancel.is_cancelled() {
+            return Err(error(ErrorCode::Cancelled, "动作已取消"));
+        }
         let broker = self.askpass.lock().unwrap_or_else(|p| p.into_inner());
         match broker.as_ref() {
-            Some(broker) => broker.grant(request_id).map(Some),
+            Some(broker) => broker.grant_scoped(&lease.request_id, repo_id, s.epoch, lease.slot).map(Some),
             None => Ok(None),
         }
     }
@@ -547,10 +565,12 @@ impl Service {
 
     pub fn cancel_action(&self, req: CancelActionRequest) -> Result<CancelActionResult, AppError> {
         validate_id(&req.action_request_id, 64).map_err(|c| error(c, "动作标识不合法"))?;
-        let cancelled = { self.lock()?.cancel_action(&req.action_request_id) };
+        let mut s = self.lock()?;
+        let cancelled = s.cancel_action(&req.action_request_id);
         if cancelled {
+            let slot = s.action.as_ref().expect("cancelled action still holds its slot").slot;
             let broker = self.askpass.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(broker) = broker.as_ref() { broker.cancel_for(&req.action_request_id); }
+            if let Some(broker) = broker.as_ref() { broker.cancel_for_slot(slot); }
         }
         Ok(CancelActionResult { cancelled })
     }
@@ -559,28 +579,71 @@ impl Service {
         *self.askpass.lock().unwrap_or_else(|p| p.into_inner()) = Some(broker);
     }
 
-    pub fn get_prompt(&self, _req: GetPromptRequest) -> Result<PromptState, AppError> {
-        let broker = self.askpass.lock().unwrap_or_else(|p| p.into_inner());
-        let prompt = broker.as_ref().and_then(AskpassBroker::pending).map(|prompt| PromptViewWire {
-            prompt_id: prompt.prompt_id,
-            action_request_id: prompt.action_request_id,
-            text: prompt.text,
-            secret: prompt.secret,
-        });
-        Ok(PromptState { prompt })
+    pub fn get_prompt(&self, req: GetPromptRequest) -> Result<PromptState, AppError> {
+        let request_id = req.request_id.clone();
+        let result: Result<PromptState, AppError> = (|| {
+            validate_id(&req.request_id, 64).map_err(|c| error(c, "提示请求标识不合法"))?;
+            if let Some(repo_id) = req.repo_id.as_deref() {
+                validate_id(repo_id, 128).map_err(|c| error(c, "仓库标识不合法"))?;
+            }
+            let s = self.lock()?;
+            s.live()?;
+            let broker = self.askpass.lock().unwrap_or_else(|p| p.into_inner());
+            // Legacy get has no repo field; only the single live grant can supply it.
+            let view = broker.as_ref().and_then(|broker| broker.pending_if(|owner|
+                req.repo_id.as_deref().is_none_or(|repo| owner.repo_id() == Some(repo))
+                    && prompt_slot_live(&s, owner) && prompt_repo_live(&s, owner)));
+            Ok(PromptState { prompt: view.map(|view| PromptViewWire {
+                prompt_id: view.prompt_id,
+                action_request_id: view.action_request_id,
+                text: view.text,
+                secret: view.secret,
+            }) })
+        })();
+        result.map_err(|mut e| { e.request_id = request_id; e })
     }
 
     pub fn answer_prompt(&self, req: AnswerPromptRequest) -> Result<AnswerPromptResult, AppError> {
-        let request_id = req.request_id.clone();
-        let result = (|| {
-            validate_id(&req.prompt_id, 128).map_err(|c| error(c, "凭据提示标识不合法"))?;
-            let broker = self.askpass.lock().unwrap_or_else(|p| p.into_inner());
-            match broker.as_ref() {
-                Some(broker) => broker.answer(&req.prompt_id, req.answer.as_deref()),
-                None => Ok(false),
+        self.answer_prompt_inner(req, None)
+    }
+
+    /// Native window settlement: require the exact repository scope and let
+    /// the worker's cancellation veto acceptance. Cancel-only notice cleanup
+    /// may omit the action ID, which is resolved from the exact pending grant.
+    pub fn answer_prompt_cancellable(&self, req: AnswerPromptRequest, cancel: CancelToken) -> Result<AnswerPromptResult, AppError> {
+        self.answer_prompt_inner(req, Some(&cancel))
+    }
+
+    fn answer_prompt_inner(&self, req: AnswerPromptRequest, cancel: Option<&CancelToken>) -> Result<AnswerPromptResult, AppError> {
+        let AnswerPromptRequest { request_id, prompt_id, answer, repo_id, action_request_id } = req;
+        let response_request_id = request_id.clone();
+        let result: Result<bool, AppError> = (|| {
+            validate_id(&request_id, 64).map_err(|c| error(c, "请求标识不合法"))?;
+            validate_id(&prompt_id, 128).map_err(|c| error(c, "凭据提示标识不合法"))?;
+            if let Some(repo_id) = repo_id.as_deref() {
+                validate_id(repo_id, 128).map_err(|c| error(c, "仓库标识不合法"))?;
             }
+            if let Some(action_id) = action_request_id.as_deref() {
+                validate_id(action_id, 64).map_err(|c| error(c, "动作标识不合法"))?;
+            }
+            let legacy = cancel.is_none() && repo_id.is_none() && action_request_id.is_none();
+            let cancelling = answer.is_none();
+            if !legacy && action_request_id.is_none() && !(cancel.is_some() && cancelling) { return Ok(false); }
+            let s = self.lock()?;
+            s.live()?;
+            let broker = self.askpass.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(broker) = broker.as_ref() else { return Ok(false); };
+            broker.answer_if(&prompt_id, answer, cancel, |owner| {
+                // The broker resolves legacy ownership only after matching the
+                // exact prompt ID and active grant, in this same transaction.
+                (legacy || owner.repo_id() == repo_id.as_deref())
+                    && action_request_id.as_ref().is_none_or(|id| id == &owner.action_request_id)
+                    && prompt_slot_live(&s, owner)
+                    // Explicit cleanup may settle the exact old slot after repo invalidation.
+                    && ((!legacy && cancelling) || prompt_repo_live(&s, owner))
+            })
         })();
-        result.map(|accepted| AnswerPromptResult { accepted }).map_err(|mut e| { e.request_id = request_id; e })
+        result.map(|accepted| AnswerPromptResult { accepted }).map_err(|mut e| { e.request_id = response_request_id; e })
     }
 
     /// Configured remote URLs may embed credentials, so they never cross IPC.
@@ -715,6 +778,80 @@ impl Service {
 mod tests {
     use super::*;
     use crate::exec::CancelToken;
+
+    #[test]
+    fn askpass_legacy_settlement_checks_slot_and_repository_epoch() {
+        use crate::{notice::Notice, test_common::{ActionFixture, TestRepo}};
+        use std::{io::{BufRead, BufReader, Write}, os::unix::net::UnixStream, sync::{Arc, mpsc}};
+
+        let t = TestRepo::new(ObjectFormat::Sha1);
+        t.write(b"a", b"one\n");
+        t.commit("one");
+        let fixture = ActionFixture::open(&t);
+        let service = &fixture.service;
+        let repo_id = &fixture.repo.repo_id;
+        let (tx, rx) = mpsc::channel();
+        let broker = AskpassBroker::start_in(&t.root, "/usr/bin/true".into(), Some(Arc::new(move |notice| {
+            tx.send(notice).unwrap();
+        }))).unwrap();
+        let socket = broker.socket_dir().join("s");
+        service.set_askpass(broker);
+
+        let begin = || service.lock().unwrap().begin_archive("reuse").unwrap();
+        let prompt = |grant: &AskpassGrant| {
+            let token = &grant.env().iter().find(|(key, _)| key == "TREERING_ASKPASS_TOKEN").unwrap().1;
+            let mut helper = UnixStream::connect(&socket).unwrap();
+            helper.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            writeln!(helper, "{}", serde_json::json!({"token": token.to_str().unwrap(), "prompt": "Password:"})).unwrap();
+            let Notice::PromptPending(generation) = rx.recv_timeout(Duration::from_secs(5)).unwrap() else { panic!("expected prompt notice"); };
+            (format!("prompt_{generation}"), helper)
+        };
+        let get = || service.get_prompt(serde_json::from_str(r#"{"requestId":"get"}"#).unwrap()).unwrap().prompt;
+        let legacy = |id: &str| service.answer_prompt(serde_json::from_value(serde_json::json!({
+            "requestId": "cancel", "promptId": id, "answer": null,
+        })).unwrap()).unwrap().accepted;
+        let cancelled = |helper| {
+            let mut line = String::new();
+            BufReader::new(helper).read_line(&mut line).unwrap();
+            assert_eq!(line, "{\"cancel\":true}\n");
+        };
+
+        let first = begin();
+        let first_grant = service.grant_askpass(repo_id, &first).unwrap().unwrap();
+        let (old_id, old_helper) = prompt(&first_grant);
+        assert_eq!(get().unwrap().prompt_id, old_id);
+        service.lock().unwrap().finish_action(&first);
+        let second = begin();
+        assert!(get().is_none(), "the new slot's reused request ID cannot adopt the old grant");
+        assert!(!legacy(&old_id));
+        drop(first_grant);
+        cancelled(old_helper);
+
+        let second_grant = service.grant_askpass(repo_id, &second).unwrap().unwrap();
+        let (live_id, live_helper) = prompt(&second_grant);
+        assert!(!legacy(&old_id));
+        let token = CancelToken::new();
+        token.cancel();
+        assert!(!service.answer_prompt_cancellable(AnswerPromptRequest {
+            request_id: "cancelled-worker".into(), prompt_id: live_id.clone(), repo_id: Some(repo_id.clone()),
+            action_request_id: Some("reuse".into()), answer: Some(SecretAnswer::new("fixture".into())),
+        }, token).unwrap().accepted);
+        assert_eq!(get().unwrap().prompt_id, live_id);
+        assert!(legacy(&live_id));
+        cancelled(live_helper);
+
+        let (stale_id, stale_helper) = prompt(&second_grant);
+        service.invalidate();
+        assert!(get().is_none());
+        assert!(!legacy(&stale_id));
+        for (scope, accepted) in [("repo_other", false), (repo_id.as_str(), true)] {
+            assert_eq!(service.answer_prompt_cancellable(AnswerPromptRequest {
+                request_id: "close".into(), prompt_id: stale_id.clone(), repo_id: Some(scope.into()),
+                action_request_id: None, answer: None,
+            }, CancelToken::new()).unwrap().accepted, accepted);
+        }
+        cancelled(stale_helper);
+    }
 
     #[test]
     fn caller_token_is_installed_in_slot_and_lease_before_unlock() {
