@@ -24,15 +24,21 @@
 //! `AppState`; the GPUI thread only receives finished values and rechecks the
 //! live list revision, scan key or tree revision before applying them.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions, TryLockError};
+use std::io::Write as _;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Instant;
 
+use gpui::{
+    AnyView, App, ClickEvent, Context, Entity, ExternalPaths, FocusHandle, IntoElement,
+    KeyDownEvent, MouseButton, MouseDownEvent, PathPromptOptions, Render, SharedString,
+    Subscription, Window, div, prelude::*, px, rgb,
+};
 use treering_core::exec::CancelToken;
 use treering_core::git::{DiscoveryEnv, ReadCancellation, Runner};
 use treering_core::service::{DropAdmission, PickerLease, Service};
@@ -40,15 +46,13 @@ use treering_core::types::{
     AddProjectResult, AppError, CancelProjectScanRequest, DiscoveryPatch, ErrorCode,
     GetRepoNamesRequest, GetSettingsRequest, PreferencesPatch, ProjectInfo, ProjectSnapshot,
     ProjectStatus, ProjectTree, RefreshProjectTreeRequest, RepoKey, RepoName, RepoNamesResult,
-    ScanReason, ScanState, TreeStateChange, UpdateProjectTreeStateRequest, UpdateSettingsRequest,
-};
-use gpui::{
-    AnyView, App, ClickEvent, Context, Entity, ExternalPaths, IntoElement, PathPromptOptions,
-    Render, SharedString, Subscription, Window, div, prelude::*, px, rgb,
+    RepositoryNode, ScanReason, ScanState, TreeStateChange, UpdateProjectTreeStateRequest,
+    UpdateSettingsRequest,
 };
 
 use crate::app_state::{AppState, CoreSession, StorageMode};
 use crate::jobs::{JobError, JobSlot};
+use crate::widgets::TextInput;
 
 const PANEL_BG: u32 = 0x1e2126;
 const ROW_BG: u32 = 0x1a1d21;
@@ -74,6 +78,161 @@ fn next_request_id(prefix: &str) -> String {
         "{prefix}_{}",
         REQUEST_IDS.fetch_add(1, Ordering::Relaxed) + 1
     )
+}
+
+/// Per-project repository order in the sidebar. Manual means the order stored
+/// through the project-tree service; Name and FullPath are derived views over
+/// the same repository identities and do not rewrite stored order.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum RepoSort {
+    #[default]
+    Manual,
+    Name,
+    FullPath,
+}
+
+impl RepoSort {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Manual => "Manual",
+            Self::Name => "Name",
+            Self::FullPath => "Full path",
+        }
+    }
+
+    fn file_value(self) -> &'static str {
+        match self {
+            Self::Manual => "manual",
+            Self::Name => "name",
+            Self::FullPath => "fullPath",
+        }
+    }
+
+    fn from_file_value(value: &str) -> Option<Self> {
+        match value {
+            "manual" => Some(Self::Manual),
+            "name" => Some(Self::Name),
+            "fullPath" => Some(Self::FullPath),
+            _ => None,
+        }
+    }
+}
+
+/// Feature-owned presentation preferences. Only per-project repository sort
+/// modes are stored here; core owns project order, aliases and hidden leaves.
+/// The file is a bounded tab-separated format so no new dependency enters the
+/// GPUI crate. Its key is the hex-encoded display path: core project ids are
+/// allocated per process and therefore not stable across a restart, and the
+/// hex form keeps the user's absolute path out of plain text.
+const SIDEBAR_FILE: &str = "sidebar-v1";
+const SIDEBAR_HEADER: &str = "treering-sidebar-v1";
+
+fn encode_sidebar_key(key: &str) -> String {
+    let digits = b"0123456789abcdef";
+    key.as_bytes()
+        .iter()
+        .flat_map(|byte| {
+            [
+                digits[(byte >> 4) as usize] as char,
+                digits[(byte & 0x0f) as usize] as char,
+            ]
+        })
+        .collect()
+}
+
+fn decode_sidebar_key(key: &str) -> Option<String> {
+    let bytes = key.as_bytes();
+    if !bytes.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut decoded = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.chunks_exact(2) {
+        let high = match pair[0] {
+            b'0'..=b'9' => pair[0] - b'0',
+            b'a'..=b'f' => pair[0] - b'a' + 10,
+            _ => return None,
+        };
+        let low = match pair[1] {
+            b'0'..=b'9' => pair[1] - b'0',
+            b'a'..=b'f' => pair[1] - b'a' + 10,
+            _ => return None,
+        };
+        decoded.push(high * 16 + low);
+    }
+    String::from_utf8(decoded).ok()
+}
+
+fn read_sidebar_sorts(root: &Path) -> BTreeMap<String, RepoSort> {
+    let path = root.join(SIDEBAR_FILE);
+    let Ok(text) = fs::read_to_string(&path) else {
+        return BTreeMap::new();
+    };
+    let mut lines = text.lines();
+    if lines.next() != Some(SIDEBAR_HEADER) {
+        return BTreeMap::new();
+    }
+    let mut sorts = BTreeMap::new();
+    for line in lines {
+        let mut parts = line.splitn(3, '\t');
+        let (Some("sort"), Some(key), Some(mode)) = (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        if let (Some(key), Some(sort)) = (decode_sidebar_key(key), RepoSort::from_file_value(mode))
+        {
+            sorts.insert(key, sort);
+        }
+    }
+    sorts
+}
+
+fn write_sidebar_sort(root: &Path, key: &str, sort: RepoSort) -> Result<(), AppError> {
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(root)
+        .map_err(|error| {
+            AppError::new(
+                "",
+                ErrorCode::StorageFailed,
+                &format!("Sidebar preferences directory could not be created: {error}"),
+                true,
+            )
+        })?;
+    let mut sorts = read_sidebar_sorts(root);
+    sorts.insert(key.to_string(), sort);
+    let mut document = format!("{SIDEBAR_HEADER}\n");
+    for (key, sort) in sorts {
+        document.push_str(&format!(
+            "sort\t{}\t{}\n",
+            encode_sidebar_key(&key),
+            sort.file_value()
+        ));
+    }
+    let path = root.join(SIDEBAR_FILE);
+    // Rename is atomic within one directory; a failed write never truncates the
+    // last good sidebar preferences.
+    let temporary = root.join(format!("{SIDEBAR_FILE}.tmp"));
+    let written = (|| -> std::io::Result<()> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&temporary)?;
+        file.write_all(document.as_bytes())?;
+        file.sync_all()?;
+        fs::rename(&temporary, &path)
+    })();
+    written.map_err(|error| {
+        let _ = fs::remove_file(&temporary);
+        AppError::new(
+            "",
+            ErrorCode::StorageFailed,
+            &format!("Sidebar preferences could not be saved: {error}"),
+            true,
+        )
+    })
 }
 
 /// TreeRing's canonical desktop application-data namespace. The find toolbar
@@ -209,14 +368,14 @@ impl Drop for StoreLock {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct ScanKey {
+pub(super) struct ScanKey {
     project_id: String,
     request_id: String,
     generation: u64,
 }
 
 #[derive(Debug, Default)]
-struct ScanControl {
+pub(super) struct ScanControl {
     phase: Mutex<ScanPhase>,
 }
 
@@ -260,7 +419,7 @@ impl ScanControl {
 }
 
 #[derive(Clone, Debug)]
-struct ScanRequest {
+pub(super) struct ScanRequest {
     project_id: String,
     expected_generation: u64,
     request_id: String,
@@ -309,7 +468,7 @@ struct NamesBatch {
 /// The blocking project-tree operations used by the panel. The real
 /// implementation is [`CoreBackend`]; tests may substitute a deterministic
 /// backend without changing the panel's job/stale-result path.
-trait ProjectTreeBackend: Send + Sync {
+pub(super) trait ProjectTreeBackend: Send + Sync {
     fn initialize(&self) -> Result<ProjectSnapshot, AppError>;
     fn snapshot(&self) -> Result<ProjectSnapshot, AppError>;
     fn tree(&self, project_id: &str) -> Result<ProjectSnapshot, AppError>;
@@ -346,12 +505,60 @@ trait ProjectTreeBackend: Send + Sync {
     fn read_only(&self) -> bool {
         false
     }
+    /// Persist the complete project order (every project id, once).
+    fn reorder_projects(&self, _order: &[String]) -> Result<ProjectSnapshot, AppError> {
+        Err(unsupported_seam("project reordering"))
+    }
+    /// Persist the complete manual repository order for one project.
+    fn reorder_repositories(
+        &self,
+        _project_id: &str,
+        _order: &[String],
+    ) -> Result<ProjectSnapshot, AppError> {
+        Err(unsupported_seam("repository reordering"))
+    }
+    /// Persist a display alias; `None` restores the folder name.
+    fn update_alias(
+        &self,
+        _project_id: &str,
+        _alias: Option<String>,
+    ) -> Result<ProjectSnapshot, AppError> {
+        Err(unsupported_seam("project aliases"))
+    }
+    /// Persist the hidden flag for one repository; repository files never change.
+    fn set_repository_hidden(
+        &self,
+        _project_id: &str,
+        _repository_id: &str,
+        _hidden: bool,
+    ) -> Result<ProjectSnapshot, AppError> {
+        Err(unsupported_seam("repository hiding"))
+    }
+    /// The stored per-project repository sort modes, keyed by the project's
+    /// display path (stable across restarts), read in one batch. Absence from
+    /// the map is Manual.
+    fn sidebar_sorts(&self) -> Result<BTreeMap<String, RepoSort>, AppError> {
+        Ok(BTreeMap::new())
+    }
+    /// Persist one project's repository sort mode under its display path.
+    fn set_sidebar_sort(&self, _project_path: &str, _sort: RepoSort) -> Result<(), AppError> {
+        Ok(())
+    }
+}
+
+fn unsupported_seam(operation: &str) -> AppError {
+    AppError::new(
+        "",
+        ErrorCode::InvalidRequest,
+        &format!("This fixture backend does not support {operation}."),
+        false,
+    )
 }
 
 /// One core picker lease held while the native dialog is open. The dialog can
 /// finish after shutdown or after the panel is gone; dropping the lease without
 /// consuming it releases the core picker slot.
-trait PickLease: Send {
+pub(super) trait PickLease: Send {
     fn add_selected(&self, path: PathBuf) -> Result<AddProjectResult, AppError>;
     fn cancel_picker(&self) -> Result<AddProjectResult, AppError>;
 }
@@ -364,7 +571,7 @@ enum CoreInit {
     ReadOnly,
 }
 
-struct CoreBackend {
+pub(super) struct CoreBackend {
     service: Arc<Service>,
     session: Option<Arc<CoreSession>>,
     data_dir: PathBuf,
@@ -373,7 +580,7 @@ struct CoreBackend {
 }
 
 impl CoreBackend {
-    fn new(data_dir: PathBuf) -> Self {
+    pub(super) fn new(data_dir: PathBuf) -> Self {
         let service = Service::new(
             Runner::new(),
             DiscoveryEnv {
@@ -407,7 +614,6 @@ impl CoreBackend {
             writer_lock: Mutex::new(None),
         }
     }
-
 
     /// Bind the private store only after the user asks to load it. The writer
     /// lock is acquired before `bind_data_dir` and kept for this backend's
@@ -579,6 +785,71 @@ impl ProjectTreeBackend for CoreBackend {
         self.service.remove_project(&lease, project_id)
     }
 
+    fn reorder_projects(&self, order: &[String]) -> Result<ProjectSnapshot, AppError> {
+        self.ensure_writable()?;
+        let lease = self.service.begin_project_operation()?;
+        self.service.reorder_projects(&lease, None, order)
+    }
+
+    fn reorder_repositories(
+        &self,
+        project_id: &str,
+        order: &[String],
+    ) -> Result<ProjectSnapshot, AppError> {
+        self.ensure_writable()?;
+        let lease = self.service.begin_project_operation()?;
+        self.service
+            .reorder_projects(&lease, Some(project_id), order)
+    }
+
+    fn update_alias(
+        &self,
+        project_id: &str,
+        alias: Option<String>,
+    ) -> Result<ProjectSnapshot, AppError> {
+        self.ensure_writable()?;
+        let lease = self.service.begin_project_operation()?;
+        self.service.update_project_tree_state(
+            &lease,
+            &UpdateProjectTreeStateRequest {
+                request_id: next_request_id("pt_alias"),
+                project_id: project_id.to_string(),
+                change: TreeStateChange::Alias { alias },
+            },
+        )
+    }
+
+    fn set_repository_hidden(
+        &self,
+        project_id: &str,
+        repository_id: &str,
+        hidden: bool,
+    ) -> Result<ProjectSnapshot, AppError> {
+        self.ensure_writable()?;
+        let lease = self.service.begin_project_operation()?;
+        self.service.update_project_tree_state(
+            &lease,
+            &UpdateProjectTreeStateRequest {
+                request_id: next_request_id("pt_hidden"),
+                project_id: project_id.to_string(),
+                change: TreeStateChange::Hidden {
+                    repository_id: repository_id.to_string(),
+                    hidden,
+                },
+            },
+        )
+    }
+
+    fn sidebar_sorts(&self) -> Result<BTreeMap<String, RepoSort>, AppError> {
+        self.ensure_initialized()?;
+        Ok(read_sidebar_sorts(&self.data_dir))
+    }
+
+    fn set_sidebar_sort(&self, project_path: &str, sort: RepoSort) -> Result<(), AppError> {
+        self.ensure_writable()?;
+        write_sidebar_sort(&self.data_dir, project_path, sort)
+    }
+
     fn scan_depth(&self) -> Result<u8, AppError> {
         self.ensure_initialized()?;
         if let Some(session) = &self.session {
@@ -604,7 +875,9 @@ impl ProjectTreeBackend for CoreBackend {
                     }),
                     ..PreferencesPatch::default()
                 })
-                .map_err(|error| AppError::new("", ErrorCode::StorageFailed, error.message(), false))?;
+                .map_err(|error| {
+                    AppError::new("", ErrorCode::StorageFailed, error.message(), false)
+                })?;
             return Ok(session.preferences().discovery.scan_depth);
         }
         Ok(self
@@ -632,10 +905,13 @@ impl ProjectTreeBackend for CoreBackend {
         self.ensure_initialized()?;
         // A fixture backend may have bound the store without discovering Git
         // yet. This is a read-only probe and is retried only when missing.
-        if self.session.is_none() && !cancel.is_cancelled() && self.service.current_git().is_none() {
+        if self.session.is_none() && !cancel.is_cancelled() && self.service.current_git().is_none()
+        {
             let _ = self.service.bootstrap();
         }
-        let prepared = self.service.prepare_project_open(project_id, repository_id, cancel)?;
+        let prepared = self
+            .service
+            .prepare_project_open(project_id, repository_id, cancel)?;
         Ok(Some((self.service.clone(), prepared)))
     }
 
@@ -656,7 +932,9 @@ impl ProjectTreeBackend for CoreBackend {
     ) -> Result<ProjectSnapshot, AppError> {
         self.ensure_initialized()?;
         if self.is_read_only() {
-            return self.service.read_only_scan(&request.project_id, &ReadCancellation::from(cancel));
+            return self
+                .service
+                .read_only_scan(&request.project_id, &ReadCancellation::from(cancel));
         }
         let lease = self.service.begin_tree_scan(&RefreshProjectTreeRequest {
             request_id: request.request_id.clone(),
@@ -813,6 +1091,72 @@ fn job_error(error: JobError) -> String {
     }
 }
 
+/// One row in the caller-visible, filtered and ordered sidebar. Identity is
+/// always the full project/repository id; display names and aliases never
+/// replace the identity used for selection and actions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum RowKey {
+    Project(String),
+    Repository {
+        project_id: String,
+        repository_id: String,
+    },
+    HiddenGroup(String),
+    HiddenRepository {
+        project_id: String,
+        repository_id: String,
+    },
+}
+
+/// One menu opened by a right click. It is drawn inline below its row so it
+/// needs no floating overlay and cannot outlive the row that produced it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RowMenu {
+    Project(String),
+    Repository {
+        project_id: String,
+        repository_id: String,
+    },
+}
+
+/// The alias editor state. It owns one shared text field entity so keyboard
+/// focus and IME state survive every sidebar repaint.
+struct AliasEditor {
+    project_id: String,
+    input: Entity<TextInput>,
+    saving: bool,
+}
+
+#[derive(Clone, Debug)]
+struct DragProject {
+    project_id: String,
+    label: SharedString,
+}
+
+#[derive(Clone, Debug)]
+struct DragRepository {
+    project_id: String,
+    repository_id: String,
+    label: SharedString,
+}
+
+struct DragPreview {
+    label: SharedString,
+}
+
+impl Render for DragPreview {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_2()
+            .py_1()
+            .rounded_sm()
+            .bg(rgb(SELECTED_BG))
+            .text_color(rgb(ACCENT))
+            .text_xs()
+            .child(self.label.clone())
+    }
+}
+
 /// The sidebar entity. All state here is feature-owned; the graph only sees
 /// `AppState::open_repo`/`refresh_graph`.
 pub(super) struct ProjectTreePanel {
@@ -845,6 +1189,20 @@ pub(super) struct ProjectTreePanel {
     depth: u8,
     depth_loaded: bool,
     depth_busy: bool,
+    /// Case-insensitive substring filter over names and paths. Empty shows all.
+    query: String,
+    search_input: Entity<TextInput>,
+    /// Keyboard cursor over the filtered/ordered visible rows. It stores exact
+    /// identities so a filtered view never aliases two repositories.
+    selected: Option<RowKey>,
+    body_focus: FocusHandle,
+    /// Per-project repository sort, mirrored from the feature-owned
+    /// application-data file.
+    sorts: HashMap<String, RepoSort>,
+    hidden_group_expanded: HashMap<String, bool>,
+    menu: Option<RowMenu>,
+    alias_editor: Option<AliasEditor>,
+    sorts_epoch: u64,
     #[cfg(test)]
     pick_override: Option<PathBuf>,
     init_slot: JobSlot,
@@ -854,10 +1212,12 @@ pub(super) struct ProjectTreePanel {
     tree_slot: JobSlot,
     action_slot: JobSlot,
     state_slot: JobSlot,
+    sort_slot: JobSlot,
     scan_slot: JobSlot,
     names_slot: JobSlot,
     depth_slot: JobSlot,
     _state_observer: Subscription,
+    _search_observer: Subscription,
     _preferences_subscription: Subscription,
     _activation_observer: Option<Subscription>,
 }
@@ -872,7 +1232,9 @@ pub(super) fn mount(state: Entity<AppState>, window: &mut Window, cx: &mut App) 
             None
         } else {
             session
-                .map(|session| Arc::new(CoreBackend::from_session(session)) as Arc<dyn ProjectTreeBackend>)
+                .map(|session| {
+                    Arc::new(CoreBackend::from_session(session)) as Arc<dyn ProjectTreeBackend>
+                })
                 .or_else(|| {
                     private_app_data_dir()
                         .map(|dir| Arc::new(CoreBackend::new(dir)) as Arc<dyn ProjectTreeBackend>)
@@ -885,7 +1247,7 @@ pub(super) fn mount(state: Entity<AppState>, window: &mut Window, cx: &mut App) 
 }
 
 impl ProjectTreePanel {
-    fn new(
+    pub(super) fn new(
         app: Entity<AppState>,
         backend: Option<Arc<dyn ProjectTreeBackend>>,
         cx: &mut Context<Self>,
@@ -912,6 +1274,14 @@ impl ProjectTreePanel {
         let observer_state = app.clone();
         let startup_folder = app.read_with(cx, |state, _| {
             state.startup_path().map(std::path::Path::to_path_buf)
+        });
+        let search_input = cx.new(|cx| {
+            TextInput::with_selector(
+                "",
+                "Search projects and repositories",
+                "treering-sidebar-search",
+                cx,
+            )
         });
         Self {
             app,
@@ -943,6 +1313,15 @@ impl ProjectTreePanel {
             depth: 3,
             depth_loaded: false,
             depth_busy: false,
+            query: String::new(),
+            search_input: search_input.clone(),
+            selected: None,
+            body_focus: cx.focus_handle(),
+            sorts: HashMap::new(),
+            hidden_group_expanded: HashMap::new(),
+            menu: None,
+            alias_editor: None,
+            sorts_epoch: 0,
             #[cfg(test)]
             pick_override: None,
             init_slot: JobSlot::default(),
@@ -952,10 +1331,19 @@ impl ProjectTreePanel {
             tree_slot: JobSlot::default(),
             action_slot: JobSlot::default(),
             state_slot: JobSlot::default(),
+            sort_slot: JobSlot::default(),
             scan_slot: JobSlot::default(),
             names_slot: JobSlot::default(),
             depth_slot: JobSlot::default(),
             _state_observer: cx.observe(&observer_state, |_, _, cx| cx.notify()),
+            _search_observer: cx.observe(&search_input, |panel, input, cx| {
+                let query = input.read(cx).value();
+                if panel.query != query {
+                    panel.query = query;
+                    panel.start_next_names(cx);
+                    cx.notify();
+                }
+            }),
             _preferences_subscription: cx.subscribe(
                 &observer_state,
                 |panel: &mut Self, state, event: &crate::app_state::AppEvent, cx| {
@@ -985,7 +1373,10 @@ impl ProjectTreePanel {
         self.loading = false;
         match result {
             Ok(Ok(snapshot)) => {
-                self.read_only = self.backend.as_ref().is_some_and(|backend| backend.read_only());
+                self.read_only = self
+                    .backend
+                    .as_ref()
+                    .is_some_and(|backend| backend.read_only());
                 self.initialized = true;
                 self.adopt_snapshot(snapshot, cx);
                 self.seed_last_scans();
@@ -997,6 +1388,7 @@ impl ProjectTreePanel {
                 self.enqueue_initial_scans(cx);
                 self.start_next_names(cx);
                 self.start_depth_read(cx);
+                self.start_load_sorts(cx);
                 self.start_startup_folder(cx);
             }
             Ok(Err(error)) => {
@@ -1823,7 +2215,10 @@ impl ProjectTreePanel {
         };
         if self.read_only {
             self.scan_slot.request_cancel();
-            active.cancel_notice = Some(StatusMessage { text: "Cancelling scan…".into(), tone: Tone::Info });
+            active.cancel_notice = Some(StatusMessage {
+                text: "Cancelling scan…".into(),
+                tone: Tone::Info,
+            });
             cx.notify();
             return;
         }
@@ -1852,12 +2247,14 @@ impl ProjectTreePanel {
     }
 
     fn current_repo_keys(&self) -> HashSet<RepoKey> {
+        // A filtered project can reveal its repositories without changing the
+        // stored expanded flag, and hidden rows still display effective names.
+        // Request names for every repository the panel can render.
         self.projects
             .iter()
-            .filter(|project| self.is_expanded(project))
+            .filter(|project| self.display_expanded(project))
             .filter_map(|project| self.trees.get(&project.project_id))
             .flat_map(|tree| tree.repositories.iter())
-            .filter(|repository| !repository.hidden)
             .map(|repository| repository.repo_key.clone())
             .collect()
     }
@@ -2255,8 +2652,7 @@ impl ProjectTreePanel {
             return;
         }
         let Some(backend) = self.backend.clone() else {
-            self.app
-                .update(cx, |state, cx| state.open_repo(path, cx));
+            self.app.update(cx, |state, cx| state.open_repo(path, cx));
             return;
         };
         let key = (project_id.to_string(), repository_id.to_string());
@@ -2264,7 +2660,8 @@ impl ProjectTreePanel {
             return;
         }
         self.pending_open_repository = Some(key.clone());
-        self.app.update(cx, |state, cx| state.set_repo_switch_pending(true, cx));
+        self.app
+            .update(cx, |state, cx| state.set_repo_switch_pending(true, cx));
         let jobs = self.app.read_with(cx, |state, _| state.jobs());
         let project = project_id.to_string();
         let repository = repository_id.to_string();
@@ -2347,6 +2744,1218 @@ impl ProjectTreePanel {
             None => (display_name.to_string(), false),
         }
     }
+
+    /// The name used for Name sorting. Only a confirmed stored name may
+    /// reorder rows; a pending or failed read keeps the filesystem name.
+    fn sorting_name(&self, display_name: &str, key: &RepoKey) -> String {
+        match self.names.get(key) {
+            Some(entry) if entry.status == NameStatus::Confirmed => entry
+                .name
+                .clone()
+                .unwrap_or_else(|| display_name.to_string()),
+            _ => display_name.to_string(),
+        }
+    }
+
+    fn project_name(&self, project: &ProjectInfo) -> String {
+        project
+            .alias
+            .clone()
+            .unwrap_or_else(|| project.display_name.clone())
+    }
+
+    fn query_lower(&self) -> String {
+        self.query.to_lowercase()
+    }
+
+    fn project_matches(&self, project: &ProjectInfo, query: &str) -> bool {
+        self.project_name(project).to_lowercase().contains(query)
+            || project.display_path.to_lowercase().contains(query)
+    }
+
+    fn repository_matches(&self, repository: &RepositoryNode, query: &str) -> bool {
+        let (name, _) = self.effective_name(&repository.display_name, &repository.repo_key);
+        name.to_lowercase().contains(query)
+            || repository.relative_path.to_lowercase().contains(query)
+            || repository.display_path.to_lowercase().contains(query)
+    }
+
+    /// Repositories in the current per-project order, including hidden ones.
+    /// Manual order is the stored core order; the derived modes are stable
+    /// views over the same identities.
+    fn visible_repository_ids_for(&self, tree: &ProjectTree, project_id: &str) -> Vec<String> {
+        let Some(project) = self
+            .projects
+            .iter()
+            .find(|project| project.project_id == project_id)
+        else {
+            return Vec::new();
+        };
+        self.visible_repositories(tree, project)
+            .into_iter()
+            .map(|repository| repository.repository_id.clone())
+            .collect()
+    }
+
+    fn repository_sort_for(&self, project: &ProjectInfo) -> RepoSort {
+        self.sorts
+            .get(&project.display_path)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    fn ordered_repositories<'a>(
+        &self,
+        tree: &'a ProjectTree,
+        project: &ProjectInfo,
+    ) -> Vec<&'a RepositoryNode> {
+        let mut repositories: Vec<&RepositoryNode> = tree.repositories.iter().collect();
+        match self.repository_sort_for(project) {
+            RepoSort::Manual => {}
+            RepoSort::Name => repositories.sort_by(|left, right| {
+                let left_name = self.sorting_name(&left.display_name, &left.repo_key);
+                let right_name = self.sorting_name(&right.display_name, &right.repo_key);
+                left_name
+                    .to_lowercase()
+                    .cmp(&right_name.to_lowercase())
+                    .then_with(|| left_name.cmp(&right_name))
+                    .then_with(|| left.repo_key.as_str().cmp(right.repo_key.as_str()))
+            }),
+            RepoSort::FullPath => repositories.sort_by(|left, right| {
+                left.display_path
+                    .to_lowercase()
+                    .cmp(&right.display_path.to_lowercase())
+                    .then_with(|| left.display_path.cmp(&right.display_path))
+                    .then_with(|| left.repo_key.as_str().cmp(right.repo_key.as_str()))
+            }),
+        }
+        repositories
+    }
+
+    fn visible_repositories<'a>(
+        &self,
+        tree: &'a ProjectTree,
+        project: &ProjectInfo,
+    ) -> Vec<&'a RepositoryNode> {
+        let query = self.query_lower();
+        let project_matches = query.is_empty() || self.project_matches(project, &query);
+        let all = self.ordered_repositories(tree, project);
+        all.into_iter()
+            .filter(|repository| !repository.hidden)
+            .filter(|repository| project_matches || self.repository_matches(repository, &query))
+            .collect()
+    }
+
+    fn hidden_repositories<'a>(
+        &self,
+        tree: &'a ProjectTree,
+        project: &ProjectInfo,
+    ) -> Vec<&'a RepositoryNode> {
+        let query = self.query_lower();
+        let project_matches = query.is_empty() || self.project_matches(project, &query);
+        self.ordered_repositories(tree, project)
+            .into_iter()
+            .filter(|repository| repository.hidden)
+            .filter(|repository| project_matches || self.repository_matches(repository, &query))
+            .collect()
+    }
+
+    fn project_visible(&self, project: &ProjectInfo) -> bool {
+        let query = self.query_lower();
+        if query.is_empty() || self.project_matches(project, &query) {
+            return true;
+        }
+        self.trees.get(&project.project_id).is_some_and(|tree| {
+            tree.repositories
+                .iter()
+                .any(|repository| self.repository_matches(repository, &query))
+        })
+    }
+
+    /// A project is expanded for display when the user expanded it. While a
+    /// filter is active every visible project expands to reveal its matching
+    /// repositories, without changing the stored expanded flag.
+    fn display_expanded(&self, project: &ProjectInfo) -> bool {
+        !self.query.is_empty() || self.is_expanded(project)
+    }
+
+    fn hidden_group_visible(&self, tree: &ProjectTree, project: &ProjectInfo) -> bool {
+        let query = self.query_lower();
+        let project_matches = query.is_empty() || self.project_matches(project, &query);
+        tree.repositories.iter().any(|repository| {
+            repository.hidden && (project_matches || self.repository_matches(repository, &query))
+        })
+    }
+
+    fn visible_hidden_group_expanded(&self, project_id: &str) -> bool {
+        self.hidden_group_expanded
+            .get(project_id)
+            .copied()
+            .unwrap_or(false)
+    }
+
+    /// The exact keyboard-navigation rows, matching the rendered filter and
+    /// order. Identities are full ids, never row indexes.
+    fn visible_rows(&self) -> Vec<RowKey> {
+        let mut rows = Vec::new();
+        for project in self
+            .projects
+            .iter()
+            .filter(|project| self.project_visible(project))
+        {
+            rows.push(RowKey::Project(project.project_id.clone()));
+            if !self.display_expanded(project) {
+                continue;
+            }
+            if let Some(tree) = self.trees.get(&project.project_id) {
+                for repository in self.visible_repositories(tree, project) {
+                    rows.push(RowKey::Repository {
+                        project_id: project.project_id.clone(),
+                        repository_id: repository.repository_id.clone(),
+                    });
+                }
+                if self.hidden_group_visible(tree, project) {
+                    rows.push(RowKey::HiddenGroup(project.project_id.clone()));
+                    if self.visible_hidden_group_expanded(&project.project_id) {
+                        for repository in self.hidden_repositories(tree, project) {
+                            rows.push(RowKey::HiddenRepository {
+                                project_id: project.project_id.clone(),
+                                repository_id: repository.repository_id.clone(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        rows
+    }
+
+    fn selected_index(&self) -> Option<usize> {
+        let selected = self.selected.as_ref()?;
+        self.visible_rows().iter().position(|row| row == selected)
+    }
+
+    fn move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let rows = self.visible_rows();
+        if rows.is_empty() {
+            self.selected = None;
+            cx.notify();
+            return;
+        }
+        let next = match self.selected_index() {
+            Some(index) => (index as isize + delta).clamp(0, rows.len() as isize - 1) as usize,
+            None if delta >= 0 => 0,
+            None => rows.len() - 1,
+        };
+        self.selected = Some(rows[next].clone());
+        cx.notify();
+    }
+
+    fn selected_project_id(&self) -> Option<String> {
+        match self.selected.as_ref()? {
+            RowKey::Project(project_id)
+            | RowKey::HiddenGroup(project_id)
+            | RowKey::Repository { project_id, .. }
+            | RowKey::HiddenRepository { project_id, .. } => Some(project_id.clone()),
+        }
+    }
+
+    fn clear_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.query.is_empty() && self.search_input.read(cx).value().is_empty() {
+            window.focus(&self.body_focus);
+            return;
+        }
+        self.search_input
+            .update(cx, |input, cx| input.set_value("", cx));
+        self.query.clear();
+        window.focus(&self.body_focus);
+        cx.notify();
+    }
+
+    fn on_search_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.keystroke.modifiers.modified() {
+            return;
+        }
+        match event.keystroke.key.as_str() {
+            "escape" => {
+                self.clear_search(window, cx);
+                cx.stop_propagation();
+            }
+            // Arrows navigate the filtered rows without leaving the field, so
+            // a user can type and then inspect matches from the keyboard.
+            "up" => {
+                self.move_selection(-1, cx);
+                cx.stop_propagation();
+            }
+            "down" => {
+                self.move_selection(1, cx);
+                cx.stop_propagation();
+            }
+            _ => {}
+        }
+    }
+
+    fn on_body_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.alias_editor.is_some() {
+            return;
+        }
+        let keystroke = &event.keystroke;
+        if keystroke.modifiers.alt {
+            match keystroke.key.as_str() {
+                "up" => {
+                    self.move_current_row(-1, cx);
+                    cx.stop_propagation();
+                }
+                "down" => {
+                    self.move_current_row(1, cx);
+                    cx.stop_propagation();
+                }
+                _ => {}
+            }
+            return;
+        }
+        if keystroke.modifiers.platform || keystroke.modifiers.control {
+            return;
+        }
+        match keystroke.key.as_str() {
+            "up" => {
+                self.move_selection(-1, cx);
+                cx.stop_propagation();
+            }
+            "down" => {
+                self.move_selection(1, cx);
+                cx.stop_propagation();
+            }
+            "left" => {
+                self.keyboard_collapse(cx);
+                cx.stop_propagation();
+            }
+            "right" => {
+                self.keyboard_expand(cx);
+                cx.stop_propagation();
+            }
+            "enter" => {
+                self.keyboard_activate(cx);
+                cx.stop_propagation();
+            }
+            "escape" => {
+                self.clear_search(window, cx);
+                cx.stop_propagation();
+            }
+            _ => {}
+        }
+    }
+
+    fn keyboard_collapse(&mut self, cx: &mut Context<Self>) {
+        match self.selected.clone() {
+            Some(RowKey::Project(project_id)) => {
+                let expanded = self
+                    .projects
+                    .iter()
+                    .find(|project| project.project_id == project_id)
+                    .is_some_and(|project| self.is_expanded(project));
+                if expanded {
+                    self.toggle_project(&project_id, cx);
+                }
+            }
+            Some(RowKey::HiddenGroup(project_id)) => {
+                self.hidden_group_expanded.insert(project_id, false);
+                cx.notify();
+            }
+            Some(RowKey::Repository { project_id, .. }) => {
+                self.selected = Some(RowKey::Project(project_id));
+                cx.notify();
+            }
+            Some(RowKey::HiddenRepository { project_id, .. }) => {
+                self.selected = Some(RowKey::HiddenGroup(project_id));
+                cx.notify();
+            }
+            None => {}
+        }
+    }
+
+    fn keyboard_expand(&mut self, cx: &mut Context<Self>) {
+        match self.selected.clone() {
+            Some(RowKey::Project(project_id)) => {
+                let expanded = self
+                    .projects
+                    .iter()
+                    .find(|project| project.project_id == project_id)
+                    .is_some_and(|project| self.is_expanded(project));
+                if !expanded {
+                    self.toggle_project(&project_id, cx);
+                }
+            }
+            Some(RowKey::HiddenGroup(project_id)) => {
+                self.hidden_group_expanded.insert(project_id, true);
+                cx.notify();
+            }
+            Some(RowKey::Repository { project_id, .. }) => {
+                let collapsed = self
+                    .projects
+                    .iter()
+                    .find(|project| project.project_id == project_id)
+                    .is_some_and(|project| !self.is_expanded(project));
+                if collapsed {
+                    self.toggle_project(&project_id, cx);
+                }
+            }
+            Some(RowKey::HiddenRepository { project_id, .. }) => {
+                self.hidden_group_expanded.insert(project_id, true);
+                cx.notify();
+            }
+            None => {}
+        }
+    }
+
+    fn keyboard_activate(&mut self, cx: &mut Context<Self>) {
+        match self.selected.clone() {
+            Some(RowKey::Project(project_id)) => self.toggle_project(&project_id, cx),
+            Some(RowKey::HiddenGroup(project_id)) => {
+                let expanded = self.visible_hidden_group_expanded(&project_id);
+                self.hidden_group_expanded.insert(project_id, !expanded);
+                cx.notify();
+            }
+            Some(RowKey::Repository {
+                project_id,
+                repository_id,
+            })
+            | Some(RowKey::HiddenRepository {
+                project_id,
+                repository_id,
+            }) => self.open_repository(&project_id, &repository_id, cx),
+            None => {}
+        }
+    }
+
+    fn start_load_sorts(&mut self, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let epoch = self.sorts_epoch;
+        let jobs = self.app.read_with(cx, |state, _| state.jobs());
+        self.sort_slot.start(
+            &jobs,
+            cx,
+            move |_| backend.sidebar_sorts(),
+            move |panel, result, cx| {
+                if let Ok(Ok(sorts)) = result
+                    && panel.sorts_epoch == epoch
+                {
+                    panel.sorts = sorts.into_iter().collect();
+                    cx.notify();
+                }
+            },
+        );
+    }
+
+    fn set_repository_sort(&mut self, project_id: &str, sort: RepoSort, cx: &mut Context<Self>) {
+        if self.read_only {
+            self.set_notice(in_use_message(), Tone::Info, cx);
+            return;
+        }
+        if self.state_inflight {
+            return;
+        }
+        let Some(project_path) = self
+            .projects
+            .iter()
+            .find(|project| project.project_id == project_id)
+            .map(|project| project.display_path.clone())
+        else {
+            return;
+        };
+        let previous = self.sorts.get(&project_path).copied();
+        self.menu = None;
+        if previous.unwrap_or_default() == sort {
+            cx.notify();
+            return;
+        }
+        self.sorts.insert(project_path.clone(), sort);
+        self.hidden_group_expanded.remove(project_id);
+        self.sorts_epoch = self.sorts_epoch.wrapping_add(1);
+        cx.notify();
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let key = project_path.clone();
+        let callback_key = key.clone();
+        let callback_project_id = project_id.to_string();
+        self.state_inflight = true;
+        let jobs = self.app.read_with(cx, |state, _| state.jobs());
+        self.state_slot.start(
+            &jobs,
+            cx,
+            move |_| backend.set_sidebar_sort(&key, sort),
+            move |panel, result, cx| {
+                panel.state_inflight = false;
+                match result {
+                    Ok(Ok(())) => cx.notify(),
+                    Ok(Err(error)) => {
+                        if let Some(previous) = previous {
+                            panel.sorts.insert(callback_key.clone(), previous);
+                        } else {
+                            panel.sorts.remove(&callback_key);
+                        }
+                        panel.sorts_epoch = panel.sorts_epoch.wrapping_add(1);
+                        panel.hidden_group_expanded.remove(&callback_project_id);
+                        panel.set_notice(
+                            format!("Could not save the repository order: {}", error.message),
+                            Tone::Error,
+                            cx,
+                        );
+                    }
+                    Err(JobError::Shutdown) => {}
+                    Err(error) => {
+                        if let Some(previous) = previous {
+                            panel.sorts.insert(callback_key.clone(), previous);
+                        } else {
+                            panel.sorts.remove(&callback_key);
+                        }
+                        panel.sorts_epoch = panel.sorts_epoch.wrapping_add(1);
+                        panel.hidden_group_expanded.remove(&callback_project_id);
+                        let text = job_error(error);
+                        panel.set_notice(text, Tone::Error, cx);
+                    }
+                }
+            },
+        );
+    }
+
+    fn full_project_order(&self) -> Vec<String> {
+        self.projects
+            .iter()
+            .map(|project| project.project_id.clone())
+            .collect()
+    }
+
+    fn move_current_project(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let Some(project_id) = self.selected_project_id() else {
+            return;
+        };
+        let visible: Vec<String> = self
+            .projects
+            .iter()
+            .filter(|project| self.project_visible(project))
+            .map(|project| project.project_id.clone())
+            .collect();
+        let Some(index) = visible.iter().position(|id| id == &project_id) else {
+            return;
+        };
+        let neighbor = (index as isize + delta).clamp(0, visible.len() as isize - 1) as usize;
+        if neighbor == index {
+            return;
+        }
+        let target_id = visible[neighbor].clone();
+        let order = self.full_project_order();
+        let Some(target) = order.iter().position(|id| id == &target_id) else {
+            return;
+        };
+        self.persist_project_order(&project_id, target, cx);
+    }
+
+    fn move_current_row(&mut self, delta: isize, cx: &mut Context<Self>) {
+        match self.selected.clone() {
+            Some(RowKey::Repository { .. }) => self.move_current_repository(delta, cx),
+            Some(RowKey::Project(_)) | Some(RowKey::HiddenGroup(_)) => {
+                self.move_current_project(delta, cx)
+            }
+            // Hidden rows do not participate in the manual order.
+            Some(RowKey::HiddenRepository { .. }) | None => {}
+        }
+    }
+
+    fn drop_project(&mut self, project_id: &str, target_id: &str, cx: &mut Context<Self>) {
+        if project_id == target_id {
+            return;
+        }
+        let order = self.full_project_order();
+        let Some(target) = order.iter().position(|id| id == target_id) else {
+            return;
+        };
+        self.persist_project_order(project_id, target, cx);
+    }
+
+    fn persist_project_order(
+        &mut self,
+        project_id: &str,
+        target_index: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if self.read_only {
+            self.set_notice(in_use_message(), Tone::Info, cx);
+            return;
+        }
+        if self.state_inflight {
+            self.set_notice(
+                "A sidebar change is still saving; try again.",
+                Tone::Info,
+                cx,
+            );
+            return;
+        }
+        let mut order = self.full_project_order();
+        let Some(index) = order.iter().position(|id| id == project_id) else {
+            return;
+        };
+        order.remove(index);
+        let target = target_index.min(order.len());
+        order.insert(target, project_id.to_string());
+        if order == self.full_project_order() {
+            return;
+        }
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        self.state_inflight = true;
+        self.menu = None;
+        self.notice = None;
+        let jobs = self.app.read_with(cx, |state, _| state.jobs());
+        self.state_slot.start(
+            &jobs,
+            cx,
+            move |_| backend.reorder_projects(&order),
+            |panel, result, cx| {
+                panel.state_inflight = false;
+                match result {
+                    Ok(Ok(snapshot)) => {
+                        panel.adopt_snapshot(snapshot, cx);
+                    }
+                    Ok(Err(error)) => panel.set_notice(
+                        format!("Could not save the project order: {}", error.message),
+                        Tone::Error,
+                        cx,
+                    ),
+                    Err(JobError::Shutdown) => {}
+                    Err(error) => {
+                        let text = job_error(error);
+                        panel.set_notice(text, Tone::Error, cx);
+                    }
+                }
+                cx.notify();
+            },
+        );
+        cx.notify();
+    }
+
+    fn drop_repository(
+        &mut self,
+        drag_project: &str,
+        drag_repository: &str,
+        target_project: &str,
+        target_repository: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if drag_project != target_project || drag_repository == target_repository {
+            return;
+        }
+        let Some(tree) = self.trees.get(target_project) else {
+            return;
+        };
+        let Some(project) = self
+            .projects
+            .iter()
+            .find(|project| project.project_id == target_project)
+        else {
+            return;
+        };
+        let mut visible: Vec<String> = self
+            .visible_repositories(tree, project)
+            .into_iter()
+            .map(|repository| repository.repository_id.clone())
+            .collect();
+        let Some(from) = visible.iter().position(|id| id == drag_repository) else {
+            return;
+        };
+        let Some(target) = visible.iter().position(|id| id == target_repository) else {
+            return;
+        };
+        visible.remove(from);
+        let insert_at = if from < target {
+            target.saturating_sub(1) + 1
+        } else {
+            target
+        };
+        visible.insert(insert_at.min(visible.len()), drag_repository.to_string());
+        self.persist_repository_order(target_project, &visible, cx);
+    }
+
+    fn move_current_repository(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let Some(RowKey::Repository {
+            project_id,
+            repository_id,
+        }) = self.selected.clone()
+        else {
+            return;
+        };
+        let Some(tree) = self.trees.get(&project_id) else {
+            return;
+        };
+        let Some(project) = self
+            .projects
+            .iter()
+            .find(|project| project.project_id == project_id)
+        else {
+            return;
+        };
+        let mut visible: Vec<String> = self
+            .visible_repositories(tree, project)
+            .into_iter()
+            .map(|repository| repository.repository_id.clone())
+            .collect();
+        let Some(index) = visible.iter().position(|id| id == &repository_id) else {
+            return;
+        };
+        let neighbor = (index as isize + delta).clamp(0, visible.len() as isize - 1) as usize;
+        if neighbor == index {
+            return;
+        }
+        visible.swap(index, neighbor);
+        self.persist_repository_order(&project_id, &visible, cx);
+    }
+
+    /// Persist a new Manual order from the caller-visible repository order.
+    /// Hidden rows keep their stored slots, so hiding never scrambles the
+    /// visible sequence and the core receives every repository id once.
+    fn persist_repository_order(
+        &mut self,
+        project_id: &str,
+        visible_order: &[String],
+        cx: &mut Context<Self>,
+    ) {
+        if self.read_only {
+            self.set_notice(in_use_message(), Tone::Info, cx);
+            return;
+        }
+        if self.state_inflight {
+            self.set_notice(
+                "A sidebar change is still saving; try again.",
+                Tone::Info,
+                cx,
+            );
+            return;
+        }
+        if !self.query.is_empty() {
+            self.set_notice(
+                "Clear the search filter before reordering repositories.",
+                Tone::Info,
+                cx,
+            );
+            return;
+        }
+        let Some(tree) = self.trees.get(project_id) else {
+            return;
+        };
+        let current_visible: Vec<String> = self.visible_repository_ids_for(tree, project_id);
+        let visible = visible_order.to_vec();
+        if visible == current_visible {
+            // No visible move: never flip a derived sort to Manual silently.
+            return;
+        }
+        let mut slots = visible.into_iter();
+        let order: Vec<String> = tree
+            .repositories
+            .iter()
+            .map(|repository| {
+                if repository.hidden {
+                    repository.repository_id.clone()
+                } else {
+                    slots
+                        .next()
+                        .unwrap_or_else(|| repository.repository_id.clone())
+                }
+            })
+            .collect();
+        let Some(project_path) = self
+            .projects
+            .iter()
+            .find(|project| project.project_id == project_id)
+            .map(|project| project.display_path.clone())
+        else {
+            return;
+        };
+        if order
+            == tree
+                .repositories
+                .iter()
+                .map(|r| r.repository_id.clone())
+                .collect::<Vec<_>>()
+        {
+            return;
+        }
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let id = project_id.to_string();
+        self.state_inflight = true;
+        self.menu = None;
+        self.notice = None;
+        // Reordering is the Manual mode by definition; the mode write and the
+        // order write share one serialized worker.
+        let previous_sort = self.sorts.get(&project_path).copied();
+        self.sorts.insert(project_path.clone(), RepoSort::Manual);
+        self.sorts_epoch = self.sorts_epoch.wrapping_add(1);
+        let jobs = self.app.read_with(cx, |state, _| state.jobs());
+        let sort_key = project_path.clone();
+        let callback_key = project_path.clone();
+        self.state_slot.start(
+            &jobs,
+            cx,
+            move |_| {
+                backend.set_sidebar_sort(&sort_key, RepoSort::Manual)?;
+                backend.reorder_repositories(&id, &order)
+            },
+            move |panel, result, cx| {
+                panel.state_inflight = false;
+                match result {
+                    Ok(Ok(snapshot)) => {
+                        panel.adopt_snapshot(snapshot, cx);
+                    }
+                    Ok(Err(error)) => {
+                        if let Some(previous) = previous_sort {
+                            panel.sorts.insert(callback_key.clone(), previous);
+                        } else {
+                            panel.sorts.remove(&callback_key);
+                        }
+                        panel.set_notice(
+                            format!("Could not save the repository order: {}", error.message),
+                            Tone::Error,
+                            cx,
+                        );
+                    }
+                    Err(JobError::Shutdown) => {}
+                    Err(error) => {
+                        if let Some(previous) = previous_sort {
+                            panel.sorts.insert(callback_key.clone(), previous);
+                        } else {
+                            panel.sorts.remove(&callback_key);
+                        }
+                        let text = job_error(error);
+                        panel.set_notice(text, Tone::Error, cx);
+                    }
+                }
+                cx.notify();
+            },
+        );
+        cx.notify();
+    }
+
+    fn set_repository_hidden(
+        &mut self,
+        project_id: &str,
+        repository_id: &str,
+        hidden: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.read_only {
+            self.set_notice(in_use_message(), Tone::Info, cx);
+            return;
+        }
+        if self.state_inflight {
+            self.set_notice(
+                "A sidebar change is still saving; try again.",
+                Tone::Info,
+                cx,
+            );
+            return;
+        }
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        self.state_inflight = true;
+        self.menu = None;
+        self.notice = None;
+        if hidden {
+            self.selected = Some(RowKey::HiddenGroup(project_id.to_string()));
+        }
+        let project = project_id.to_string();
+        let repository = repository_id.to_string();
+        let jobs = self.app.read_with(cx, |state, _| state.jobs());
+        self.state_slot.start(
+            &jobs,
+            cx,
+            move |_| backend.set_repository_hidden(&project, &repository, hidden),
+            move |panel, result, cx| {
+                panel.state_inflight = false;
+                match result {
+                    Ok(Ok(snapshot)) => {
+                        panel.adopt_snapshot(snapshot, cx);
+                        panel.set_notice(
+                            if hidden {
+                                "Repository hidden. Its folder was not changed."
+                            } else {
+                                "Repository restored."
+                            },
+                            Tone::Success,
+                            cx,
+                        );
+                    }
+                    Ok(Err(error)) => panel.set_notice(
+                        format!(
+                            "Could not change the repository visibility: {}",
+                            error.message
+                        ),
+                        Tone::Error,
+                        cx,
+                    ),
+                    Err(JobError::Shutdown) => {}
+                    Err(error) => {
+                        let text = job_error(error);
+                        panel.set_notice(text, Tone::Error, cx);
+                    }
+                }
+            },
+        );
+        cx.notify();
+    }
+
+    fn request_rename(&mut self, project_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only {
+            self.set_notice(in_use_message(), Tone::Info, cx);
+            return;
+        }
+        let Some(project) = self
+            .projects
+            .iter()
+            .find(|project| project.project_id == project_id)
+            .cloned()
+        else {
+            return;
+        };
+        let initial = project
+            .alias
+            .clone()
+            .unwrap_or_else(|| project.display_name.clone());
+        let input = cx.new(|cx| {
+            TextInput::with_selector(initial, "Display name", "treering-sidebar-alias-input", cx)
+        });
+        self.alias_editor = Some(AliasEditor {
+            project_id: project_id.to_string(),
+            input: input.clone(),
+            saving: false,
+        });
+        self.menu = None;
+        window.focus(&input.read(cx).focus_handle());
+        cx.notify();
+    }
+
+    fn commit_alias(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editor) = self.alias_editor.as_mut() else {
+            return;
+        };
+        if editor.saving {
+            return;
+        }
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let text = editor.input.read(cx).value();
+        let alias = if text.trim().is_empty() {
+            None
+        } else {
+            Some(text)
+        };
+        editor.saving = true;
+        let project = editor.project_id.clone();
+        // The editor keeps its text until the save settles, but the body
+        // regains focus so navigation is not trapped in a stale field.
+        window.focus(&self.body_focus);
+        let jobs = self.app.read_with(cx, |state, _| state.jobs());
+        self.state_slot.start(
+            &jobs,
+            cx,
+            move |_| backend.update_alias(&project, alias),
+            move |panel, result, cx| {
+                let Some(editor) = panel.alias_editor.as_mut() else {
+                    return;
+                };
+                editor.saving = false;
+                let editor_project = editor.project_id.clone();
+                match result {
+                    Ok(Ok(snapshot)) => {
+                        let cleared = snapshot
+                            .list
+                            .projects
+                            .iter()
+                            .find(|project| project.project_id == editor_project)
+                            .is_some_and(|project| project.alias.is_none());
+                        panel.adopt_snapshot(snapshot, cx);
+                        panel.alias_editor = None;
+                        panel.set_notice(
+                            if cleared {
+                                "Alias cleared; the folder name is shown again."
+                            } else {
+                                "Project renamed. Files on disk were not changed."
+                            },
+                            Tone::Success,
+                            cx,
+                        );
+                    }
+                    Ok(Err(error)) => panel.set_notice(
+                        format!("Could not save the project name: {}", error.message),
+                        Tone::Error,
+                        cx,
+                    ),
+                    Err(JobError::Shutdown) => {}
+                    Err(error) => {
+                        let text = job_error(error);
+                        panel.set_notice(text, Tone::Error, cx);
+                    }
+                }
+            },
+        );
+        cx.notify();
+    }
+
+    fn cancel_alias(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.alias_editor.take().is_some() {
+            window.focus(&self.body_focus);
+            cx.notify();
+        }
+    }
+
+    fn on_alias_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.keystroke.modifiers.modified() {
+            return;
+        }
+        match event.keystroke.key.as_str() {
+            "enter" => {
+                self.commit_alias(window, cx);
+                cx.stop_propagation();
+            }
+            "escape" => {
+                self.cancel_alias(window, cx);
+                cx.stop_propagation();
+            }
+            _ => {}
+        }
+    }
+
+    fn toggle_hidden_group(&mut self, project_id: &str, cx: &mut Context<Self>) {
+        let expanded = self
+            .hidden_group_expanded
+            .get(project_id)
+            .copied()
+            .unwrap_or(false);
+        self.hidden_group_expanded
+            .insert(project_id.to_string(), !expanded);
+        cx.notify();
+    }
+}
+
+/// Narrow inspection seam for the dedicated headless T13 target. The panel
+/// stays feature-private; these helpers only expose the user-visible filter,
+/// order and selection state the integration test asserts on.
+#[cfg(test)]
+#[allow(dead_code)] // the sidebar_more target uses this seam; project_tree does not
+impl ProjectTreePanel {
+    pub(super) fn query(&self) -> &str {
+        &self.query
+    }
+
+    pub(super) fn is_initialized(&self) -> bool {
+        self.initialized
+    }
+
+    pub(super) fn project_count(&self) -> usize {
+        self.projects.len()
+    }
+
+    pub(super) fn body_focus_handle(&self) -> FocusHandle {
+        self.body_focus.clone()
+    }
+
+    pub(super) fn visible_project_ids(&self) -> Vec<String> {
+        self.projects
+            .iter()
+            .filter(|project| self.project_visible(project))
+            .map(|project| project.project_id.clone())
+            .collect()
+    }
+
+    pub(super) fn project_order(&self) -> Vec<String> {
+        self.projects
+            .iter()
+            .map(|project| project.project_id.clone())
+            .collect()
+    }
+
+    pub(super) fn project_display_order(&self) -> Vec<String> {
+        self.projects
+            .iter()
+            .map(|project| self.project_name(project))
+            .collect()
+    }
+
+    pub(super) fn project_id_by_name(&self, name: &str) -> Option<String> {
+        self.projects
+            .iter()
+            .find(|project| project.display_name == name)
+            .map(|project| project.project_id.clone())
+    }
+
+    pub(super) fn repository_sort(&self, project_id: &str) -> RepoSort {
+        self.projects
+            .iter()
+            .find(|project| project.project_id == project_id)
+            .map(|project| self.repository_sort_for(project))
+            .unwrap_or_default()
+    }
+
+    pub(super) fn alias_editor_open(&self) -> bool {
+        self.alias_editor.is_some()
+    }
+
+    pub(super) fn alias(&self, project_id: &str) -> Option<String> {
+        self.projects
+            .iter()
+            .find(|project| project.project_id == project_id)
+            .and_then(|project| project.alias.clone())
+    }
+
+    pub(super) fn state_settled(&self) -> bool {
+        !self.state_inflight && !self.action_busy
+    }
+
+    pub(super) fn selected_row_is_project(&self, project_id: &str) -> bool {
+        matches!(&self.selected, Some(RowKey::Project(id)) if id == project_id)
+    }
+
+    pub(super) fn selected_row_is_repository(&self, project_id: &str, repository_id: &str) -> bool {
+        matches!(
+            &self.selected,
+            Some(RowKey::Repository { project_id: selected_project, repository_id: selected_repo })
+                if selected_project == project_id && selected_repo == repository_id
+        )
+    }
+
+    pub(super) fn visible_repository_ids(&self, project_id: &str) -> Vec<String> {
+        let Some(project) = self
+            .projects
+            .iter()
+            .find(|project| project.project_id == project_id)
+        else {
+            return Vec::new();
+        };
+        let Some(tree) = self.trees.get(project_id) else {
+            return Vec::new();
+        };
+        self.visible_repositories(tree, project)
+            .into_iter()
+            .map(|repository| repository.repository_id.clone())
+            .collect()
+    }
+
+    pub(super) fn visible_repository_names(&self, project_id: &str) -> Vec<String> {
+        let Some(project) = self
+            .projects
+            .iter()
+            .find(|project| project.project_id == project_id)
+        else {
+            return Vec::new();
+        };
+        let Some(tree) = self.trees.get(project_id) else {
+            return Vec::new();
+        };
+        self.visible_repositories(tree, project)
+            .into_iter()
+            .map(|repository| {
+                self.effective_name(&repository.display_name, &repository.repo_key)
+                    .0
+            })
+            .collect()
+    }
+
+    pub(super) fn hidden_repository_keys(&self, project_id: &str) -> Vec<String> {
+        self.trees
+            .get(project_id)
+            .map(|tree| {
+                tree.repositories
+                    .iter()
+                    .filter(|repository| repository.hidden)
+                    .map(|repository| repository.repo_key.as_str().to_string())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub(super) fn repository_key(&self, project_id: &str, repository_id: &str) -> Option<String> {
+        self.trees.get(project_id).and_then(|tree| {
+            tree.repositories
+                .iter()
+                .find(|repository| repository.repository_id == repository_id)
+                .map(|repository| repository.repo_key.as_str().to_string())
+        })
+    }
+
+    pub(super) fn hidden_repository_ids(&self, project_id: &str) -> Vec<String> {
+        if !self
+            .projects
+            .iter()
+            .any(|project| project.project_id == project_id)
+        {
+            return Vec::new();
+        }
+        let Some(tree) = self.trees.get(project_id) else {
+            return Vec::new();
+        };
+        tree.repositories
+            .iter()
+            .filter(|repository| repository.hidden)
+            .map(|repository| repository.repository_id.clone())
+            .collect()
+    }
+
+    pub(super) fn names_settled(&self) -> bool {
+        !self.name_inflight
+            && self
+                .names
+                .values()
+                .all(|entry| entry.status == NameStatus::Confirmed)
+    }
+
+    pub(super) fn hidden_group_total(&self, project_id: &str) -> usize {
+        self.trees
+            .get(project_id)
+            .map(|tree| {
+                tree.repositories
+                    .iter()
+                    .filter(|repository| repository.hidden)
+                    .count()
+            })
+            .unwrap_or_default()
+    }
+
+    pub(super) fn hidden_group_expanded(&self, project_id: &str) -> bool {
+        self.hidden_group_expanded
+            .get(project_id)
+            .copied()
+            .unwrap_or(false)
+    }
+
+    pub(super) fn open_repository_for_test(
+        &mut self,
+        project_id: &str,
+        repository_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_repository(project_id, repository_id, cx);
+    }
 }
 
 fn observe_activation_event(
@@ -2398,8 +4007,8 @@ impl Render for ProjectTreePanel {
                     }))
             };
             if !self.read_only {
-                header_controls = header_controls
-                    .child(depth_button("−", "treering-project-tree-depth-dec", -1));
+                header_controls =
+                    header_controls.child(depth_button("−", "treering-project-tree-depth-dec", -1));
             }
             header_controls = header_controls.child(
                 div()
@@ -2408,8 +4017,8 @@ impl Render for ProjectTreePanel {
                     .child(SharedString::from(format!("Depth {}", self.depth))),
             );
             if !self.read_only {
-                header_controls = header_controls
-                    .child(depth_button("+", "treering-project-tree-depth-inc", 1));
+                header_controls =
+                    header_controls.child(depth_button("+", "treering-project-tree-depth-inc", 1));
             }
         }
         root = root.child(
@@ -2442,12 +4051,7 @@ impl Render for ProjectTreePanel {
         }
 
         if self.backend.is_some() && (self.initialized || !self.loading) {
-            let mut controls = div()
-                .flex()
-                .items_center()
-                .gap_1()
-                .h(px(24.0))
-                .px_2();
+            let mut controls = div().flex().items_center().gap_1().h(px(24.0)).px_2();
             if self.initialized && !self.read_only {
                 controls = controls.child(
                     div()
@@ -2466,17 +4070,15 @@ impl Render for ProjectTreePanel {
                 );
             }
             controls = controls.child(
-                    div()
-                        .id("pt-refresh")
-                        .debug_selector(|| "treering-project-tree-refresh".to_string())
-                        .px_1()
-                        .rounded_sm()
-                        .text_color(rgb(DIM))
-                        .child("Refresh")
-                        .on_click(
-                            cx.listener(|this, _: &ClickEvent, _, cx| this.start_refresh(cx)),
-                        ),
-                );
+                div()
+                    .id("pt-refresh")
+                    .debug_selector(|| "treering-project-tree-refresh".to_string())
+                    .px_1()
+                    .rounded_sm()
+                    .text_color(rgb(DIM))
+                    .child("Refresh")
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.start_refresh(cx))),
+            );
             if self.active_scan.is_some() {
                 controls = controls.child(
                     div()
@@ -2523,13 +4125,53 @@ impl Render for ProjectTreePanel {
             );
         }
 
+        // The search field is a persistent entity so typing focus, selection and
+        // IME state survive every filtered repaint.
+        if self.backend.is_some() {
+            let search = self.search_input.clone();
+            root = root.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .px_2()
+                    .py_1()
+                    .on_key_down(cx.listener(Self::on_search_key_down))
+                    .child(div().flex_1().min_w_0().child(search))
+                    .child(
+                        div()
+                            .id("pt-search-clear")
+                            .debug_selector(|| "treering-sidebar-search-clear".to_string())
+                            .px_1()
+                            .rounded_sm()
+                            .text_color(if self.query.is_empty() {
+                                rgb(FAINT)
+                            } else {
+                                rgb(DIM)
+                            })
+                            .child("×")
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                this.clear_search(window, cx);
+                            })),
+                    ),
+            );
+        }
+
+        let body_focus = self.body_focus.clone();
         let mut body = div()
             .id("pt-body")
             .debug_selector(|| "treering-project-tree-body".to_string())
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
-            .py_1();
+            .py_1()
+            .track_focus(&body_focus)
+            .key_context("ProjectTree")
+            .on_key_down(cx.listener(Self::on_body_key_down))
+            .on_mouse_down(MouseButton::Left, {
+                let focus = body_focus.clone();
+                move |_, window, _| window.focus(&focus)
+            });
 
         if self.backend.is_none() {
             body = body.child(
@@ -2597,19 +4239,45 @@ impl Render for ProjectTreePanel {
             }
         }
 
-        for project in &self.projects {
+        let query = self.query_lower();
+        let visible_projects = self
+            .projects
+            .iter()
+            .filter(|project| self.project_visible(project))
+            .collect::<Vec<_>>();
+        if self.initialized && !self.projects.is_empty() && visible_projects.is_empty() {
+            body = body.child(
+                div()
+                    .debug_selector(|| "treering-project-tree-no-matches".to_string())
+                    .px_2()
+                    .py_2()
+                    .text_color(rgb(DIM))
+                    .child(SharedString::from(format!(
+                        "No projects or repositories match \u{201c}{}\u{201d}.",
+                        self.query
+                    ))),
+            );
+        }
+        for project in visible_projects {
             let project_id = project.project_id.clone();
-            let expanded = self.is_expanded(project);
-            let display_name = project
-                .alias
-                .clone()
-                .unwrap_or(project.display_name.clone());
+            let expanded = self.display_expanded(project);
+            let display_name = self.project_name(project);
+
             let chip = match &self.active_scan {
                 Some(active) if active.key.project_id == project_id => "scanning".to_string(),
                 _ => scan_label(project),
             };
             let pending_remove_here =
                 self.pending_remove.as_deref() == Some(project.project_id.as_str());
+            let selected_here = matches!(
+                &self.selected,
+                Some(RowKey::Project(id)) if id == &project_id
+            );
+            let menu_here = matches!(
+                &self.menu,
+                Some(RowMenu::Project(id)) if id == &project_id
+            );
+            let sorting = self.repository_sort_for(project);
             let mut row = div()
                 .id(SharedString::from(format!("pt-project-{project_id}")))
                 .debug_selector({
@@ -2621,14 +4289,50 @@ impl Render for ProjectTreePanel {
                 .items_center()
                 .gap_1()
                 .px_2()
-                .bg(rgb(ROW_BG))
+                .bg(if selected_here {
+                    rgb(SELECTED_BG)
+                } else {
+                    rgb(ROW_BG)
+                })
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener({
+                        let menu_id = project_id.clone();
+                        move |this: &mut Self, _: &MouseDownEvent, window, cx| {
+                            this.selected = Some(RowKey::Project(menu_id.clone()));
+                            this.menu = Some(RowMenu::Project(menu_id.clone()));
+                            window.focus(&this.body_focus);
+                            cx.notify();
+                        }
+                    }),
+                )
                 .on_click(cx.listener({
                     let toggle_id = project_id.clone();
-                    move |this, _: &ClickEvent, _, cx| {
+                    move |this, _: &ClickEvent, window, cx| {
+                        this.selected = Some(RowKey::Project(toggle_id.clone()));
+                        this.menu = None;
+                        window.focus(&this.body_focus);
                         this.toggle_project(&toggle_id, cx);
                     }
                 }))
-                .child(if expanded { "▾" } else { "▸" })
+                .on_drag(
+                    DragProject {
+                        project_id: project_id.clone(),
+                        label: SharedString::from(display_name.clone()),
+                    },
+                    |drag, _, _, cx| {
+                        cx.new(|_| DragPreview {
+                            label: drag.label.clone(),
+                        })
+                    },
+                )
+                .on_drop::<DragProject>(cx.listener({
+                    let target = project_id.clone();
+                    move |this, drag: &DragProject, _, cx| {
+                        this.drop_project(&drag.project_id, &target, cx);
+                    }
+                }))
+                .child(if expanded { "\u{25be}" } else { "\u{25b8}" })
                 .child(
                     div()
                         .flex_1()
@@ -2641,23 +4345,22 @@ impl Render for ProjectTreePanel {
             if !pending_remove_here {
                 let pid_rescan = project_id.clone();
                 let pid_remove = project_id.clone();
-                row = row
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("pt-rescan-{project_id}")))
-                            .debug_selector({
-                                let id = project_id.clone();
-                                move || format!("treering-project-tree-rescan-{id}")
-                            })
-                            .px_1()
-                            .rounded_sm()
-                            .text_color(rgb(DIM))
-                            .child("Rescan")
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                cx.stop_propagation();
-                                this.rescan_project(&pid_rescan, cx);
-                            })),
-                    );
+                row = row.child(
+                    div()
+                        .id(SharedString::from(format!("pt-rescan-{project_id}")))
+                        .debug_selector({
+                            let id = project_id.clone();
+                            move || format!("treering-project-tree-rescan-{id}")
+                        })
+                        .px_1()
+                        .rounded_sm()
+                        .text_color(rgb(DIM))
+                        .child("Rescan")
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.rescan_project(&pid_rescan, cx);
+                        })),
+                );
                 if !self.read_only {
                     row = row.child(
                         div()
@@ -2669,7 +4372,7 @@ impl Render for ProjectTreePanel {
                             .px_1()
                             .rounded_sm()
                             .text_color(rgb(WARNING))
-                            .child("Remove…")
+                            .child("Remove\u{2026}")
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                 cx.stop_propagation();
                                 this.request_remove(&pid_remove, cx);
@@ -2678,6 +4381,129 @@ impl Render for ProjectTreePanel {
                 }
             }
             body = body.child(row);
+            if menu_here {
+                let mut menu = div()
+                    .debug_selector({
+                        let id = project_id.clone();
+                        move || format!("treering-project-tree-menu-project-{id}")
+                    })
+                    .pl(px(28.0))
+                    .pr_2()
+                    .py_1()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .text_color(rgb(TEXT));
+                if self.read_only {
+                    menu = menu.child(
+                        div()
+                            .text_color(rgb(DIM))
+                            .child("Project changes are disabled in this window."),
+                    );
+                }
+                if !self.read_only {
+                    let rename_id = project_id.clone();
+                    menu = menu.child(
+                        div()
+                            .id(SharedString::from(format!("pt-rename-{project_id}")))
+                            .debug_selector({
+                                let id = project_id.clone();
+                                move || format!("treering-project-tree-rename-{id}")
+                            })
+                            .px_1()
+                            .rounded_sm()
+                            .bg(rgb(0x2b3644))
+                            .text_color(rgb(ACCENT))
+                            .child("Rename\u{2026}")
+                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                cx.stop_propagation();
+                                this.request_rename(&rename_id, window, cx);
+                            })),
+                    );
+                    for (sort, suffix) in [
+                        (RepoSort::Manual, "manual"),
+                        (RepoSort::Name, "name"),
+                        (RepoSort::FullPath, "full-path"),
+                    ] {
+                        let sort_id = project_id.clone();
+                        menu = menu.child(
+                            div()
+                                .id(SharedString::from(format!("pt-sort-{suffix}-{project_id}")))
+                                .debug_selector({
+                                    let id = project_id.clone();
+                                    let suffix = suffix.to_string();
+                                    move || format!("treering-project-tree-sort-{suffix}-{id}")
+                                })
+                                .px_1()
+                                .rounded_sm()
+                                .when(sorting == sort, |item| {
+                                    item.bg(rgb(0x2b3644)).text_color(rgb(ACCENT))
+                                })
+                                .child(SharedString::from(sort.label()))
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    this.set_repository_sort(&sort_id, sort, cx);
+                                })),
+                        );
+                    }
+                }
+                body = body.child(menu);
+            }
+            if let Some(editor) = &self.alias_editor
+                && editor.project_id == project_id
+            {
+                let input = editor.input.clone();
+                let save_id = project_id.clone();
+                let cancel_id = project_id.clone();
+                body = body.child(
+                    div()
+                        .debug_selector({
+                            let id = project_id.clone();
+                            move || format!("treering-project-tree-alias-editor-{id}")
+                        })
+                        .pl(px(28.0))
+                        .pr_2()
+                        .py_1()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .on_key_down(cx.listener(Self::on_alias_key_down))
+                        .child(div().flex_1().min_w_0().child(input))
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("pt-alias-save-{save_id}")))
+                                .debug_selector({
+                                    let id = save_id.clone();
+                                    move || format!("treering-project-tree-alias-save-{id}")
+                                })
+                                .px_1()
+                                .rounded_sm()
+                                .bg(rgb(0x2b3644))
+                                .text_color(rgb(SUCCESS))
+                                .child("Save")
+                                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                    cx.stop_propagation();
+                                    this.commit_alias(window, cx);
+                                })),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("pt-alias-cancel-{cancel_id}")))
+                                .debug_selector({
+                                    let id = cancel_id.clone();
+                                    move || format!("treering-project-tree-alias-cancel-{id}")
+                                })
+                                .px_1()
+                                .rounded_sm()
+                                .text_color(rgb(DIM))
+                                .child("Cancel")
+                                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                    cx.stop_propagation();
+                                    this.cancel_alias(window, cx);
+                                })),
+                        ),
+                );
+            }
             if pending_remove_here {
                 let confirm_id = project_id.clone();
                 let cancel_id = project_id.clone();
@@ -2735,8 +4561,25 @@ impl Render for ProjectTreePanel {
                 continue;
             }
             match self.trees.get(&project.project_id) {
-                Some(tree) if !tree.repositories.is_empty() => {
-                    for repository in tree.repositories.iter().filter(|node| !node.hidden) {
+                Some(tree) => {
+                    let visible = self.visible_repositories(tree, project);
+                    let hidden = self.hidden_repositories(tree, project);
+                    let hidden_total = tree
+                        .repositories
+                        .iter()
+                        .filter(|repository| repository.hidden)
+                        .count();
+                    let hidden_group_visible = self.hidden_group_visible(tree, project);
+                    if visible.is_empty() && !hidden_group_visible {
+                        body = body.child(div().pl(px(28.0)).py_1().text_color(rgb(FAINT)).child(
+                            SharedString::from(if query.is_empty() {
+                                "No repositories in this range."
+                            } else {
+                                "No repositories match this filter."
+                            }),
+                        ));
+                    }
+                    for repository in visible {
                         let repository_id = repository.repository_id.clone();
                         let repo_key = repository.repo_key.clone();
                         let display = repository.display_name.clone();
@@ -2752,6 +4595,17 @@ impl Render for ProjectTreePanel {
                         });
                         let pid = project.project_id.clone();
                         let rid = repository_id.clone();
+
+                        let selected_repo = matches!(
+                            &self.selected,
+                            Some(RowKey::Repository { project_id, repository_id })
+                                if project_id == &pid && repository_id == &rid
+                        );
+                        let menu_repo = matches!(
+                            &self.menu,
+                            Some(RowMenu::Repository { project_id, repository_id })
+                                if project_id == &pid && repository_id == &rid
+                        );
                         let mut repo_row = div()
                             .id(SharedString::from(format!("pt-repo-{repository_id}")))
                             .debug_selector({
@@ -2765,14 +4619,64 @@ impl Render for ProjectTreePanel {
                             .gap_1()
                             .pl(px(28.0))
                             .pr_2()
-                            .bg(if current {
+                            .bg(if selected_repo || current {
                                 rgb(SELECTED_BG)
                             } else {
                                 rgb(PANEL_BG)
                             })
                             .text_color(if current { rgb(ACCENT) } else { rgb(TEXT) })
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener({
+                                    let pid = pid.clone();
+                                    let rid = rid.clone();
+                                    move |this: &mut Self, _: &MouseDownEvent, window, cx| {
+                                        this.selected = Some(RowKey::Repository {
+                                            project_id: pid.clone(),
+                                            repository_id: rid.clone(),
+                                        });
+                                        this.menu = Some(RowMenu::Repository {
+                                            project_id: pid.clone(),
+                                            repository_id: rid.clone(),
+                                        });
+                                        window.focus(&this.body_focus);
+                                        cx.notify();
+                                    }
+                                }),
+                            )
+                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                this.selected = Some(RowKey::Repository {
+                                    project_id: pid.clone(),
+                                    repository_id: rid.clone(),
+                                });
+                                this.menu = None;
+                                window.focus(&this.body_focus);
                                 this.open_repository(&pid, &rid, cx);
+                            }))
+                            .on_drag(
+                                DragRepository {
+                                    project_id: project.project_id.clone(),
+                                    repository_id: repository_id.clone(),
+                                    label: SharedString::from(name.clone()),
+                                },
+                                |drag, _, _, cx| {
+                                    cx.new(|_| DragPreview {
+                                        label: drag.label.clone(),
+                                    })
+                                },
+                            )
+                            .on_drop::<DragRepository>(cx.listener({
+                                let pid = project.project_id.clone();
+                                let rid = repository_id.clone();
+                                move |this, drag: &DragRepository, _, cx| {
+                                    this.drop_repository(
+                                        &drag.project_id,
+                                        &drag.repository_id,
+                                        &pid,
+                                        &rid,
+                                        cx,
+                                    );
+                                }
                             }))
                             .child(
                                 div()
@@ -2793,23 +4697,209 @@ impl Render for ProjectTreePanel {
                                 div()
                                     .debug_selector({
                                         let rid = repository.repository_id.clone();
-                                        move || format!("treering-project-tree-name-unconfirmed-{rid}")
+                                        move || {
+                                            format!("treering-project-tree-name-unconfirmed-{rid}")
+                                        }
                                     })
                                     .text_color(rgb(WARNING))
                                     .child("name unconfirmed"),
                             );
                         }
                         body = body.child(repo_row);
+                        if menu_repo {
+                            let hide_id = repository_id.clone();
+                            let hide_pid = project.project_id.clone();
+                            if self.read_only {
+                                body = body.child(
+                                    div()
+                                        .debug_selector({
+                                            let pid = hide_pid.clone();
+                                            let rid = hide_id.clone();
+                                            move || {
+                                                format!(
+                                                    "treering-project-tree-menu-repo-{pid}-{rid}"
+                                                )
+                                            }
+                                        })
+                                        .pl(px(44.0))
+                                        .pr_2()
+                                        .py_1()
+                                        .text_color(rgb(DIM))
+                                        .child("Repository changes are disabled in this window."),
+                                );
+                            } else {
+                                body = body.child(
+                                    div()
+                                        .debug_selector({
+                                            let pid = hide_pid.clone();
+                                            let rid = hide_id.clone();
+                                            move || {
+                                                format!(
+                                                    "treering-project-tree-menu-repo-{pid}-{rid}"
+                                                )
+                                            }
+                                        })
+                                        .pl(px(44.0))
+                                        .pr_2()
+                                        .py_1()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "pt-hide-{hide_id}"
+                                                )))
+                                                .debug_selector({
+                                                    let rid = hide_id.clone();
+                                                    move || {
+                                                        format!("treering-project-tree-hide-{rid}")
+                                                    }
+                                                })
+                                                .px_1()
+                                                .rounded_sm()
+                                                .bg(rgb(0x2b3644))
+                                                .text_color(rgb(WARNING))
+                                                .child("Hide repository")
+                                                .on_click(cx.listener(
+                                                    move |this, _: &ClickEvent, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.set_repository_hidden(
+                                                            &hide_pid, &hide_id, true, cx,
+                                                        );
+                                                    },
+                                                )),
+                                        ),
+                                );
+                            }
+                        }
                     }
-                }
-                Some(_) => {
-                    body = body.child(
-                        div()
-                            .pl(px(28.0))
-                            .py_1()
-                            .text_color(rgb(FAINT))
-                            .child("No repositories in this range."),
-                    );
+                    if hidden_group_visible {
+                        let group_expanded = self.visible_hidden_group_expanded(&project_id);
+                        let group_selected = matches!(
+                            &self.selected,
+                            Some(RowKey::HiddenGroup(id)) if id == &project_id
+                        );
+                        body = body.child(
+                            div()
+                                .id(SharedString::from(format!("pt-hidden-group-{project_id}")))
+                                .debug_selector({
+                                    let id = project_id.clone();
+                                    move || format!("treering-project-tree-hidden-group-{id}")
+                                })
+                                .h(px(ROW_HEIGHT))
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .pl(px(28.0))
+                                .pr_2()
+                                .bg(if group_selected {
+                                    rgb(SELECTED_BG)
+                                } else {
+                                    rgb(PANEL_BG)
+                                })
+                                .text_color(rgb(DIM))
+                                .on_click(cx.listener({
+                                    let id = project_id.clone();
+                                    move |this, _: &ClickEvent, window, cx| {
+                                        this.selected = Some(RowKey::HiddenGroup(id.clone()));
+                                        this.menu = None;
+                                        window.focus(&this.body_focus);
+                                        this.toggle_hidden_group(&id, cx);
+                                    }
+                                }))
+                                .child(if group_expanded {
+                                    "\u{25be}"
+                                } else {
+                                    "\u{25b8}"
+                                })
+                                .child(SharedString::from(format!("Hidden ({hidden_total})"))),
+                        );
+                        if group_expanded {
+                            for repository in hidden {
+                                let repository_id = repository.repository_id.clone();
+                                let repo_key = repository.repo_key.clone();
+                                let display = repository.display_name.clone();
+                                let (name, _) = self.effective_name(&display, &repo_key);
+                                let pid = project.project_id.clone();
+                                let rid = repository_id.clone();
+                                body = body.child(
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "pt-hidden-{repository_id}"
+                                        )))
+                                        .debug_selector({
+                                            let pid = pid.clone();
+                                            let rid = rid.clone();
+                                            move || {
+                                                format!(
+                                                    "treering-project-tree-hidden-repo-{pid}-{rid}"
+                                                )
+                                            }
+                                        })
+                                        .h(px(ROW_HEIGHT))
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .pl(px(44.0))
+                                        .pr_2()
+                                        .text_color(rgb(FAINT))
+                                        .on_mouse_down(MouseButton::Right, cx.listener({
+                                            let pid = pid.clone();
+                                            let rid = rid.clone();
+                                            move |this: &mut Self, _: &MouseDownEvent, window, cx| {
+                                                this.selected = Some(RowKey::HiddenRepository {
+                                                    project_id: pid.clone(),
+                                                    repository_id: rid.clone(),
+                                                });
+                                                window.focus(&this.body_focus);
+                                                cx.notify();
+                                            }
+                                        }))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .child(SharedString::from(name)),
+                                        )
+                                        .child(if self.read_only {
+                                            div()
+                                                .text_color(rgb(DIM))
+                                                .child("Restore is disabled")
+                                                .into_any_element()
+                                        } else {
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "pt-restore-{repository_id}"
+                                                )))
+                                                .debug_selector({
+                                                    let pid = pid.clone();
+                                                    let rid = rid.clone();
+                                                    move || {
+                                                        format!(
+                                                            "treering-project-tree-restore-{pid}-{rid}"
+                                                        )
+                                                    }
+                                                })
+                                                .px_1()
+                                                .rounded_sm()
+                                                .text_color(rgb(ACCENT))
+                                                .child("Restore")
+                                                .on_click(cx.listener(
+                                                    move |this, _: &ClickEvent, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.set_repository_hidden(
+                                                            &pid, &rid, false, cx,
+                                                        );
+                                                    },
+                                                ))
+                                                .into_any_element()
+                                        }),
+                                );
+                            }
+                        }
+                    }
                 }
                 None => {
                     let text = if project.scan.state == ScanState::Scanning
@@ -2818,7 +4908,7 @@ impl Render for ProjectTreePanel {
                             .as_ref()
                             .is_some_and(|active| active.key.project_id == project.project_id)
                     {
-                        "Scanning…".to_string()
+                        "Scanning\u{2026}".to_string()
                     } else if project.status == ProjectStatus::Missing {
                         "Project folder is missing or inaccessible.".to_string()
                     } else if project.status == ProjectStatus::Blocked {
@@ -3347,7 +5437,8 @@ mod tests {
                     true,
                 ));
             }
-            if self.cancelled.load(Ordering::SeqCst) || (self.browse_only && cancel.is_cancelled()) {
+            if self.cancelled.load(Ordering::SeqCst) || (self.browse_only && cancel.is_cancelled())
+            {
                 Ok(self.after_scan.lock().unwrap().clone())
             } else if self.after_depth.lock().unwrap().is_some() {
                 Ok(self.after_depth.lock().unwrap().clone().unwrap())
@@ -3680,24 +5771,42 @@ mod tests {
     #[gpui::test]
     fn browse_scan_can_be_cancelled(cx: &mut TestAppContext) {
         let project = |generation, state, reason| {
-            project_info("project_1", "fixture", "/fixture", true, generation,
-                scan_info(generation, state, 0, reason))
+            project_info(
+                "project_1",
+                "fixture",
+                "/fixture",
+                true,
+                generation,
+                scan_info(generation, state, 0, reason),
+            )
         };
         let initial = snapshot(1, vec![project(0, ScanState::Unscanned, None)], None);
-        let cancelled = snapshot(2, vec![project(1, ScanState::Cancelled, Some(ScanReason::Cancelled))], None);
+        let cancelled = snapshot(
+            2,
+            vec![project(
+                1,
+                ScanState::Cancelled,
+                Some(ScanReason::Cancelled),
+            )],
+            None,
+        );
         let (started_tx, started_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
-        let mut fake = FakeBackend::new(initial, cancelled, Some(started_tx), Some(release_rx), None);
+        let mut fake =
+            FakeBackend::new(initial, cancelled, Some(started_tx), Some(release_rx), None);
         fake.browse_only = true;
         let state = state_for(cx);
         let (panel, cx) = mount_panel(cx, state, Arc::new(fake));
         load_panel(cx, &panel);
-        started_rx.recv_timeout(Duration::from_secs(5)).expect("browse scan started");
+        started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("browse scan started");
         cx.run_until_parked();
         click(cx, "treering-project-tree-cancel");
         release_tx.send(()).unwrap();
-        wait_for(cx, &panel, |panel| panel.active_scan.is_none()
-            && panel.projects[0].scan.state == ScanState::Cancelled);
+        wait_for(cx, &panel, |panel| {
+            panel.active_scan.is_none() && panel.projects[0].scan.state == ScanState::Cancelled
+        });
         assert!(cx.debug_bounds("treering-project-tree-read-only").is_some());
     }
 
@@ -4538,9 +6647,15 @@ mod tests {
         let (started_tx, started_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
         let fake = Arc::new(
-            FakeBackend::new(initial, rescanned.clone(), Some(started_tx), Some(release_rx), None)
-                .with_depth_rescan(rescanned)
-                .with_revoked_scan(),
+            FakeBackend::new(
+                initial,
+                rescanned.clone(),
+                Some(started_tx),
+                Some(release_rx),
+                None,
+            )
+            .with_depth_rescan(rescanned)
+            .with_revoked_scan(),
         );
         let state = state_for(cx);
         let (panel, cx) = mount_panel(cx, state, fake.clone());
@@ -4566,7 +6681,11 @@ mod tests {
             1,
             "the depth save must still commit while the scan is in flight"
         );
-        assert_eq!(fake.cancels.load(Ordering::SeqCst), 0, "depth already cancelled from the worker");
+        assert_eq!(
+            fake.cancels.load(Ordering::SeqCst),
+            0,
+            "depth already cancelled from the worker"
+        );
         assert!(
             panel.read_with(cx, |panel, _| panel.active_scan.is_some()),
             "the in-flight scan must stay tracked until it settles"
@@ -4855,10 +6974,11 @@ mod tests {
         );
         assert!(
             panel.read_with(cx, |panel, _| {
-                panel
-                    .trees
-                    .values()
-                    .any(|tree| tree.repositories.iter().any(|node| node.relative_path == "nested/repo"))
+                panel.trees.values().any(|tree| {
+                    tree.repositories
+                        .iter()
+                        .any(|node| node.relative_path == "nested/repo")
+                })
             }),
             "the browse-only window must discover the saved project's repositories"
         );
@@ -4940,7 +7060,9 @@ mod tests {
         );
         assert!(
             panel.read_with(cx, |panel, _| panel.notice.as_ref().is_some_and(|notice| {
-                notice.text.contains("can browse but cannot change projects")
+                notice
+                    .text
+                    .contains("can browse but cannot change projects")
             })),
             "the contention explanation must be shown"
         );
@@ -4953,10 +7075,17 @@ mod tests {
             "browsing must not create the writer's list"
         );
         drop(writer);
-        assert!(
-            StoreLock::acquire(&data).is_ok(),
-            "releasing the fixture writer frees the lease"
-        );
+        // Thread closure and the panel's background workers interleave under
+        // the test harness; allow the released OS lease to be observed.
+        let mut admitted = false;
+        for _ in 0..200 {
+            if StoreLock::acquire(&data).is_ok() {
+                admitted = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(admitted, "releasing the fixture writer frees the lease");
     }
 
     #[gpui::test]
@@ -5048,7 +7177,9 @@ mod tests {
         );
         assert!(
             panel.read_with(cx, |panel, _| panel.notice.as_ref().is_some_and(|notice| {
-                notice.text.contains("can browse but cannot change projects")
+                notice
+                    .text
+                    .contains("can browse but cannot change projects")
             })),
             "the contention notice must remain visible after reselection"
         );
@@ -5070,13 +7201,16 @@ mod tests {
             "an unregistered CLI folder must be distinctly blocked by contention"
         );
         assert!(
-            panel.read_with(cx, |panel, _| panel
-                .projects
-                .iter()
-                .all(|project| project.display_path != new_folder.display().to_string())),
+            panel
+                .read_with(cx, |panel, _| panel.projects.iter().all(|project| project
+                    .display_path
+                    != new_folder.display().to_string())),
             "the read-only window must not register a new folder"
         );
-        assert!(first.initialize().is_ok(), "the first writer still owns the store");
+        assert!(
+            first.initialize().is_ok(),
+            "the first writer still owns the store"
+        );
     }
 
     #[gpui::test]
@@ -5119,11 +7253,16 @@ mod tests {
         );
         assert!(
             panel.read_with(cx, |panel, _| panel.notice.as_ref().is_some_and(|notice| {
-                notice.text.contains("can browse but cannot change projects")
+                notice
+                    .text
+                    .contains("can browse but cannot change projects")
             })),
             "the contention explanation must stay visible"
         );
-        assert!(first.initialize().is_ok(), "the first writer still owns the store");
+        assert!(
+            first.initialize().is_ok(),
+            "the first writer still owns the store"
+        );
     }
 
     #[gpui::test]
@@ -5201,7 +7340,10 @@ mod tests {
             let finished = jobs.is_finished();
             cx.executor().advance_clock(Duration::from_millis(20));
             cx.run_until_parked();
-            if finished && jobs.is_finished() && cx.debug_bounds("treering-project-tree-add").is_some() {
+            if finished
+                && jobs.is_finished()
+                && cx.debug_bounds("treering-project-tree-add").is_some()
+            {
                 break;
             }
             std::thread::sleep(Duration::from_millis(1));

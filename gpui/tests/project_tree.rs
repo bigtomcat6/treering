@@ -21,5 +21,12 @@ mod view {
     pub use treering::view::*;
 }
 
+// The sidebar's search and alias editors reuse the shared text field. The
+// production mount resolves it as `crate::widgets`; this direct-include
+// harness needs the same module alias.
+mod widgets {
+    pub use treering::widgets::*;
+}
+
 #[path = "../src/features/project_tree/mod.rs"]
 mod project_tree;

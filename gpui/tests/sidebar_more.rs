@@ -1,28 +1,1383 @@
-# T13 — Sidebar organization
+//! Headless T13 coverage for sidebar organization.
+//!
+//! This target includes the feature-owned source directly, like the existing
+//! project-tree harness, and exercises the real panel state machine through a
+//! deterministic in-memory backend plus one real core-backed fresh environment.
 
-Scope: `gpui/src/features/project_tree/**` and the new headless test target
-`gpui/tests/sidebar_more.rs`. AppState, view, graph, actions and core contracts
-are unchanged.
+mod app_state {
+    pub use treering::app_state::*;
+}
 
-## Behavior
+mod data {
+    pub use treering::data::*;
+}
 
-- Search: a sidebar query filters projects and repositories by case-insensitive
-  name and path substring; Escape clears the query and restores the full tree.
-- Project order: drag a project row, or Alt+Up/Alt+Down on the focused project,
-  and the order is persisted through `reorder_projects`.
-- Repository order: each project stores its own Manual / Name / Full path sort;
-  Manual persists a repository order through `reorder_projects` with the
-  project id.
-- Hide and restore: a repository context action hides it, hidden rows collapse
-  into a per-project "Hidden (N)" group, and Restore brings a repository back.
-  Hidden repositories still cannot be opened.
-- Alias: "Rename…" edits the display name only. Emptying the field restores the
-  original folder name; on-disk repositories are untouched.
-- Keyboard: Up/Down move between visible rows, Right/Left expand or collapse a
-  project, Enter opens the selected repository.
+mod jobs {
+    pub use treering::jobs::*;
+}
 
-## Tests
+mod view {
+    pub use treering::view::*;
+}
 
-`gpui/tests/sidebar_more.rs` covers search, both order levels (drag and
-keyboard, surviving a restart), Name/Full path sorting, hide/restore with the
-open guard, alias set/clear, keyboard navigation, and a fresh-HOME environment.
+mod widgets {
+    pub use treering::widgets::*;
+}
+
+#[path = "../src/features/project_tree/mod.rs"]
+mod project_tree;
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use gpui::{
+    AppContext as _, Entity, Modifiers, MouseButton, TestAppContext, VisualTestContext, point, px,
+};
+use treering_core::types::{
+    AddProjectResult, AppError, ErrorCode, ProjectInfo, ProjectSnapshot, ProjectStatus,
+    ProjectTree, RepoKey, RepoName, RepoNamesResult, RepositoryNode, ScanInfo, ScanReason,
+    ScanState,
+};
+
+use crate::app_state::AppState;
+use crate::jobs::Jobs;
+use project_tree::{
+    PickLease, ProjectTreeBackend, ProjectTreePanel, ScanControl, ScanKey, ScanRequest,
+};
+
+static NEXT_DIR: AtomicUsize = AtomicUsize::new(0);
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        let base = std::fs::canonicalize(std::env::temp_dir()).expect("canonical temp root");
+        let path = base.join(format!(
+            "treering-sidebar-more-{}-{}-{label}",
+            std::process::id(),
+            NEXT_DIR.fetch_add(1, Ordering::SeqCst)
+        ));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).unwrap();
+        Self { path }
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+fn repo_key(path: &str) -> RepoKey {
+    use std::os::unix::ffi::OsStrExt;
+    let bytes = std::path::Path::new(path).as_os_str().as_bytes();
+    let hex = bytes
+        .iter()
+        .flat_map(|byte| {
+            let digits = b"0123456789abcdef";
+            [
+                digits[(byte >> 4) as usize] as char,
+                digits[(byte & 0x0f) as usize] as char,
+            ]
+        })
+        .collect::<String>();
+    RepoKey::new(&hex).unwrap()
+}
+
+fn scan(state: ScanState) -> ScanInfo {
+    ScanInfo {
+        generation: 1,
+        state,
+        max_depth: Some(1),
+        cached_count: 1,
+        reason: match state {
+            ScanState::Partial => Some(ScanReason::TimeLimit),
+            ScanState::Cancelled => Some(ScanReason::Cancelled),
+            _ => None,
+        },
+    }
+}
+
+fn project(id: &str, name: &str, path: &str, alias: Option<&str>, expanded: bool) -> ProjectInfo {
+    ProjectInfo {
+        project_id: id.to_string(),
+        display_name: name.to_string(),
+        display_path: path.to_string(),
+        path_encoding: treering_core::types::PathEncoding::Utf8,
+        alias: alias.map(str::to_string),
+        expanded,
+        status: ProjectStatus::Available,
+        tree_revision: 1,
+        scan: scan(ScanState::Complete),
+    }
+}
+
+fn node(id: &str, path: &str, name: &str, relative: &str, hidden: bool) -> RepositoryNode {
+    RepositoryNode {
+        repository_id: id.to_string(),
+        repo_key: repo_key(path),
+        display_name: name.to_string(),
+        display_path: path.to_string(),
+        relative_path: relative.to_string(),
+        path_encoding: treering_core::types::PathEncoding::Utf8,
+        is_project_root: relative == ".",
+        hidden,
+    }
+}
+
+fn list(projects: Vec<ProjectInfo>) -> ProjectSnapshot {
+    ProjectSnapshot {
+        list: treering_core::types::ProjectList {
+            revision: 1,
+            projects,
+            active_repo_id: None,
+            active_repo_key: None,
+            active_project_ids: Vec::new(),
+            last_drop: None,
+            migration: treering_core::types::MigrationReport {
+                source: treering_core::types::MigrationSource::None,
+                entries: Vec::new(),
+            },
+            warnings: Vec::new(),
+        },
+        tree: None,
+    }
+}
+
+struct Store {
+    projects: Vec<ProjectInfo>,
+    trees: HashMap<String, Vec<RepositoryNode>>,
+    sorts: BTreeMap<String, project_tree::RepoSort>,
+    revision: u64,
+}
+
+/// Deterministic backend that stores order/alias/hide/sort state in shared
+/// memory, so a remount models an application restart.
+struct Fake {
+    store: Arc<Mutex<Store>>,
+    read_only: bool,
+    confirmed_names: bool,
+    reorders: AtomicUsize,
+    hides: AtomicUsize,
+    sort_writes: AtomicUsize,
+}
+
+impl Fake {
+    fn store() -> Arc<Mutex<Store>> {
+        let projects = vec![
+            project("project_b", "Beta", "/fixture/beta", None, true),
+            project(
+                "project_a",
+                "Alpha",
+                "/fixture/alpha",
+                Some("Main alias"),
+                true,
+            ),
+        ];
+        let mut trees = HashMap::new();
+        trees.insert(
+            "project_b".to_string(),
+            vec![
+                node("repo_b1", "/fixture/beta/zzz", "zeta", "zeta", false),
+                node("repo_b2", "/fixture/beta/aaa", "alpha", "alpha", false),
+                node("repo_b4", "/fixture/beta/mmm", "middle", "middle", false),
+                node("repo_b3", "/fixture/beta/secret", "secret", "secret", true),
+            ],
+        );
+        trees.insert(
+            "project_a".to_string(),
+            vec![
+                node(
+                    "repo_a1",
+                    "/fixture/alpha/second",
+                    "second",
+                    "second",
+                    false,
+                ),
+                node("repo_a2", "/fixture/alpha/first", "first", "first", false),
+            ],
+        );
+        Arc::new(Mutex::new(Store {
+            projects,
+            trees,
+            sorts: BTreeMap::new(),
+            revision: 1,
+        }))
+    }
+
+    fn backend(store: Arc<Mutex<Store>>) -> Arc<dyn ProjectTreeBackend> {
+        Arc::new(Self {
+            store,
+            read_only: false,
+            confirmed_names: false,
+            reorders: AtomicUsize::new(0),
+            hides: AtomicUsize::new(0),
+            sort_writes: AtomicUsize::new(0),
+        })
+    }
+
+    fn backend_with_confirmed_names(store: Arc<Mutex<Store>>) -> Arc<dyn ProjectTreeBackend> {
+        Arc::new(Self {
+            store,
+            read_only: false,
+            confirmed_names: true,
+            reorders: AtomicUsize::new(0),
+            hides: AtomicUsize::new(0),
+            sort_writes: AtomicUsize::new(0),
+        })
+    }
+
+    fn backend_read_only(store: Arc<Mutex<Store>>) -> Arc<dyn ProjectTreeBackend> {
+        Arc::new(Self {
+            store,
+            read_only: true,
+            confirmed_names: false,
+            reorders: AtomicUsize::new(0),
+            hides: AtomicUsize::new(0),
+            sort_writes: AtomicUsize::new(0),
+        })
+    }
+
+    fn snapshot_with(&self, project_id: Option<&str>) -> Result<ProjectSnapshot, AppError> {
+        let store = self.store.lock().unwrap();
+        let mut snapshot = list(store.projects.clone());
+        snapshot.list.revision = store.revision;
+        if let Some(project_id) = project_id {
+            if let Some(tree) = store.trees.get(project_id) {
+                snapshot.tree = Some(ProjectTree {
+                    project_id: project_id.to_string(),
+                    revision: store.revision,
+                    generation: 1,
+                    repositories: tree.clone(),
+                    warnings: Vec::new(),
+                });
+            }
+        }
+        Ok(snapshot)
+    }
+
+    fn bump(store: &mut Store) {
+        store.revision += 1;
+    }
+}
+
+impl ProjectTreeBackend for Fake {
+    fn initialize(&self) -> Result<ProjectSnapshot, AppError> {
+        // The first project's cached tree is published with the initial
+        // snapshot, mirroring a core bootstrap that already has cached leaves.
+        self.snapshot_with(Some("project_b"))
+    }
+
+    fn snapshot(&self) -> Result<ProjectSnapshot, AppError> {
+        self.snapshot_with(None)
+    }
+
+    fn tree(&self, project_id: &str) -> Result<ProjectSnapshot, AppError> {
+        self.snapshot_with(Some(project_id))
+    }
+
+    fn begin_picker(self: Arc<Self>) -> Result<Box<dyn PickLease>, AppError> {
+        Err(unsupported())
+    }
+
+    fn add_path(&self, _path: PathBuf) -> Result<AddProjectResult, AppError> {
+        Err(unsupported())
+    }
+
+    fn scan(
+        &self,
+        _request: ScanRequest,
+        _control: Arc<ScanControl>,
+        _cancel: treering_core::exec::CancelToken,
+    ) -> Result<ProjectSnapshot, AppError> {
+        self.snapshot_with(None)
+    }
+
+    fn cancel(&self, _key: &ScanKey) -> Result<bool, AppError> {
+        Ok(false)
+    }
+
+    fn names(&self, keys: &[RepoKey]) -> Result<RepoNamesResult, AppError> {
+        let revision = self.store.lock().unwrap().revision;
+        let confirmed =
+            |path: &str, name: &str| (repo_key(path).as_str().to_string(), name.to_string());
+        let confirmed_names: Vec<(String, String)> = if self.confirmed_names {
+            // Deliberately different from both the filesystem names and the
+            // path order so a test can tell which key sorting used.
+            vec![
+                confirmed("/fixture/beta/zzz", "AlphaConfirmed"),
+                confirmed("/fixture/beta/aaa", "Mike"),
+                confirmed("/fixture/beta/mmm", "Zulu"),
+            ]
+        } else {
+            Vec::new()
+        };
+        Ok(RepoNamesResult {
+            project_revision: revision,
+            bindings: Vec::new(),
+            names: keys
+                .iter()
+                .map(|repo_key| RepoName {
+                    repo_key: repo_key.clone(),
+                    name: confirmed_names
+                        .iter()
+                        .find(|(key, _)| key == repo_key.as_str())
+                        .map(|(_, name)| name.clone()),
+                })
+                .collect(),
+            warnings: Vec::new(),
+        })
+    }
+
+    fn drop_paths(&self, _paths: Vec<PathBuf>) -> Result<ProjectSnapshot, AppError> {
+        Err(unsupported())
+    }
+
+    fn update_expanded(
+        &self,
+        project_id: &str,
+        expanded: bool,
+    ) -> Result<ProjectSnapshot, AppError> {
+        let mut store = self.store.lock().unwrap();
+        let project = store
+            .projects
+            .iter_mut()
+            .find(|project| project.project_id == project_id)
+            .ok_or_else(unsupported)?;
+        project.expanded = expanded;
+        Self::bump(&mut store);
+        drop(store);
+        self.snapshot_with(None)
+    }
+
+    fn remove_project(&self, _project_id: &str) -> Result<ProjectSnapshot, AppError> {
+        Err(unsupported())
+    }
+
+    fn scan_depth(&self) -> Result<u8, AppError> {
+        Ok(3)
+    }
+
+    fn set_scan_depth(&self, depth: u8) -> Result<u8, AppError> {
+        Ok(depth)
+    }
+
+    fn read_only(&self) -> bool {
+        self.read_only
+    }
+
+    fn reorder_projects(&self, order: &[String]) -> Result<ProjectSnapshot, AppError> {
+        if self.read_only {
+            return Err(unsupported());
+        }
+        let mut store = self.store.lock().unwrap();
+        if order.len() != store.projects.len()
+            || order.iter().any(|id| {
+                !store
+                    .projects
+                    .iter()
+                    .any(|project| &project.project_id == id)
+            })
+        {
+            return Err(unsupported());
+        }
+        let mut reordered = Vec::with_capacity(store.projects.len());
+        for id in order {
+            reordered.push(
+                store
+                    .projects
+                    .iter()
+                    .find(|project| &project.project_id == id)
+                    .cloned()
+                    .unwrap(),
+            );
+        }
+        store.projects = reordered;
+        Self::bump(&mut store);
+        self.reorders.fetch_add(1, Ordering::SeqCst);
+        drop(store);
+        self.snapshot_with(None)
+    }
+
+    fn reorder_repositories(
+        &self,
+        project_id: &str,
+        order: &[String],
+    ) -> Result<ProjectSnapshot, AppError> {
+        if self.read_only {
+            return Err(unsupported());
+        }
+        let mut store = self.store.lock().unwrap();
+        let repositories = store.trees.get_mut(project_id).ok_or_else(unsupported)?;
+        if order.len() != repositories.len()
+            || order
+                .iter()
+                .any(|id| !repositories.iter().any(|node| &node.repository_id == id))
+        {
+            return Err(unsupported());
+        }
+        let mut reordered = Vec::with_capacity(repositories.len());
+        for id in order {
+            reordered.push(
+                repositories
+                    .iter()
+                    .find(|node| &node.repository_id == id)
+                    .cloned()
+                    .unwrap(),
+            );
+        }
+        *repositories = reordered;
+        Self::bump(&mut store);
+        self.reorders.fetch_add(1, Ordering::SeqCst);
+        drop(store);
+        self.snapshot_with(Some(project_id))
+    }
+
+    fn update_alias(
+        &self,
+        project_id: &str,
+        alias: Option<String>,
+    ) -> Result<ProjectSnapshot, AppError> {
+        if self.read_only {
+            return Err(unsupported());
+        }
+        let mut store = self.store.lock().unwrap();
+        let project = store
+            .projects
+            .iter_mut()
+            .find(|project| project.project_id == project_id)
+            .ok_or_else(unsupported)?;
+        project.alias = alias;
+        Self::bump(&mut store);
+        drop(store);
+        self.snapshot_with(None)
+    }
+
+    fn set_repository_hidden(
+        &self,
+        project_id: &str,
+        repository_id: &str,
+        hidden: bool,
+    ) -> Result<ProjectSnapshot, AppError> {
+        if self.read_only {
+            return Err(unsupported());
+        }
+        let mut store = self.store.lock().unwrap();
+        let repositories = store.trees.get_mut(project_id).ok_or_else(unsupported)?;
+        let repository = repositories
+            .iter_mut()
+            .find(|node| node.repository_id == repository_id)
+            .ok_or_else(unsupported)?;
+        repository.hidden = hidden;
+        Self::bump(&mut store);
+        self.hides.fetch_add(1, Ordering::SeqCst);
+        drop(store);
+        self.snapshot_with(Some(project_id))
+    }
+
+    fn sidebar_sorts(&self) -> Result<BTreeMap<String, project_tree::RepoSort>, AppError> {
+        Ok(self.store.lock().unwrap().sorts.clone())
+    }
+
+    fn set_sidebar_sort(
+        &self,
+        project_path: &str,
+        sort: project_tree::RepoSort,
+    ) -> Result<(), AppError> {
+        if self.read_only {
+            return Err(unsupported());
+        }
+        self.store
+            .lock()
+            .unwrap()
+            .sorts
+            .insert(project_path.to_string(), sort);
+        self.sort_writes.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+fn unsupported() -> AppError {
+    AppError::new("", ErrorCode::InvalidRequest, "fixture unsupported", false)
+}
+
+fn state_for(cx: &mut TestAppContext) -> Entity<AppState> {
+    cx.new(|cx| AppState::new("initial".into(), Jobs::default(), cx))
+}
+
+fn mount_panel<'a>(
+    cx: &'a mut TestAppContext,
+    state: Entity<AppState>,
+    backend: Arc<dyn ProjectTreeBackend>,
+) -> (Entity<ProjectTreePanel>, &'a mut VisualTestContext) {
+    cx.add_window_view(move |_, cx| ProjectTreePanel::new(state, Some(backend), cx))
+}
+
+fn leaked(selector: String) -> &'static str {
+    Box::leak(selector.into_boxed_str())
+}
+
+fn redraw(cx: &mut VisualTestContext) {
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+}
+
+fn click(cx: &mut VisualTestContext, selector: &'static str) {
+    let bounds = cx
+        .debug_bounds(selector)
+        .unwrap_or_else(|| panic!("missing debug selector {selector}"));
+    cx.simulate_click(
+        point(
+            bounds.origin.x + px(4.0),
+            bounds.origin.y + bounds.size.height / 2.0,
+        ),
+        Modifiers::none(),
+    );
+    redraw(cx);
+}
+
+fn right_click(cx: &mut VisualTestContext, selector: &'static str) {
+    let bounds = cx
+        .debug_bounds(selector)
+        .unwrap_or_else(|| panic!("missing debug selector {selector}"));
+    cx.simulate_mouse_down(
+        point(
+            bounds.origin.x + px(4.0),
+            bounds.origin.y + bounds.size.height / 2.0,
+        ),
+        MouseButton::Right,
+        Modifiers::none(),
+    );
+    redraw(cx);
+}
+
+fn body_focused(cx: &mut VisualTestContext, panel: &Entity<ProjectTreePanel>) -> bool {
+    let focus = panel.read_with(cx, |panel, _| panel.body_focus_handle());
+    cx.update(|window, _| focus.is_focused(window))
+}
+
+fn wait_for(
+    cx: &mut VisualTestContext,
+    panel: &Entity<ProjectTreePanel>,
+    mut predicate: impl FnMut(&ProjectTreePanel) -> bool,
+) {
+    for _ in 0..6000 {
+        if panel.read_with(cx, |panel, _| predicate(panel)) {
+            redraw(cx);
+            return;
+        }
+        cx.executor().advance_clock(Duration::from_millis(20));
+        cx.run_until_parked();
+        redraw(cx);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    panic!("panel condition was not reached");
+}
+
+fn load(cx: &mut VisualTestContext, panel: &Entity<ProjectTreePanel>) {
+    wait_for(cx, panel, |panel| panel.is_initialized());
+}
+
+#[gpui::test]
+fn search_filters_projects_and_repositories_case_insensitively(cx: &mut TestAppContext) {
+    let store = Fake::store();
+    let backend = Fake::backend(store);
+    let state = state_for(cx);
+    let (panel, cx) = mount_panel(cx, state, backend);
+    load(cx, &panel);
+
+    click(cx, "treering-sidebar-search");
+    cx.simulate_input("ALPHA");
+    wait_for(cx, &panel, |panel| panel.query() == "ALPHA");
+
+    assert!(
+        cx.debug_bounds("treering-project-tree-project-project_a")
+            .is_some()
+    );
+    assert!(
+        cx.debug_bounds("treering-project-tree-project-project_b")
+            .is_some()
+    );
+    assert!(
+        cx.debug_bounds("treering-project-tree-repo-project_b-repo_b2")
+            .is_some()
+    );
+    assert_eq!(
+        panel.read_with(cx, |panel, _| panel.visible_repository_ids("project_b")),
+        vec!["repo_b2".to_string()],
+        "non-matching repositories must be filtered out"
+    );
+
+    cx.simulate_keystrokes("escape");
+    wait_for(cx, &panel, |panel| panel.query().is_empty());
+    assert!(
+        cx.debug_bounds("treering-project-tree-repo-project_b-repo_b1")
+            .is_some(),
+        "Escape must restore the full tree"
+    );
+    assert!(
+        cx.debug_bounds("treering-sidebar-search").is_some(),
+        "the search field must stay mounted after Escape"
+    );
+}
+
+#[gpui::test]
+fn search_matches_paths_and_keeps_full_identities(cx: &mut TestAppContext) {
+    let store = Fake::store();
+    let backend = Fake::backend(store);
+    let state = state_for(cx);
+    let (panel, cx) = mount_panel(cx, state, backend);
+    load(cx, &panel);
+
+    click(cx, "treering-sidebar-search");
+    cx.simulate_input("beta/aaa");
+    wait_for(cx, &panel, |panel| panel.query() == "beta/aaa");
+    assert!(
+        cx.debug_bounds("treering-project-tree-repo-project_b-repo_b2")
+            .is_some()
+    );
+    assert_eq!(
+        panel.read_with(cx, |panel, _| panel.visible_repository_ids("project_b")),
+        vec!["repo_b2".to_string()]
+    );
+    assert_eq!(
+        panel.read_with(cx, |panel, _| panel.visible_project_ids()),
+        vec!["project_b".to_string()],
+        "a path-only match must not show unrelated projects"
+    );
+}
+
+#[gpui::test]
+fn alt_arrows_reorder_projects_and_survive_restart(cx: &mut TestAppContext) {
+    let store = Fake::store();
+    let backend = Fake::backend(store.clone());
+    let state = state_for(cx);
+    let (panel, cx) = mount_panel(cx, state, backend.clone());
+    load(cx, &panel);
+
+    right_click(cx, "treering-project-tree-project-project_b");
+    wait_for(cx, &panel, |panel| {
+        panel.selected_row_is_project("project_b")
+    });
+    cx.simulate_keystrokes("alt-up");
+    wait_for(cx, &panel, |panel| {
+        panel
+            .project_order()
+            .first()
+            .is_some_and(|id| id == "project_b")
+    });
+    wait_for(cx, &panel, |panel| panel.state_settled());
+
+    cx.update(|window, _| window.remove_window());
+    cx.run_until_parked();
+    drop(panel);
+    drop(backend);
+
+    let backend = Fake::backend(store);
+    let state = state_for(cx);
+    let (panel, cx) = mount_panel(cx, state, backend);
+    load(cx, &panel);
+    assert_eq!(
+        panel.read_with(cx, |panel, _| panel.project_order()),
+        vec!["project_b".to_string(), "project_a".to_string()],
+        "project order must survive a restart"
+    );
+}
+
+#[gpui::test]
+fn dragged_project_orders_between_rows_and_persists(cx: &mut TestAppContext) {
+    let store = Fake::store();
+    let backend = Fake::backend(store.clone());
+    let state = state_for(cx);
+    let (panel, cx) = mount_panel(cx, state, backend);
+    load(cx, &panel);
+
+    let from = cx
+        .debug_bounds("treering-project-tree-project-project_a")
+        .expect("source project");
+    let to = cx
+        .debug_bounds("treering-project-tree-project-project_b")
+        .expect("target project");
+    cx.simulate_mouse_down(
+        point(from.origin.x + px(8.0), from.origin.y + px(8.0)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    cx.simulate_mouse_move(
+        point(from.origin.x + px(8.0), from.origin.y + px(16.0)),
+        Some(MouseButton::Left),
+        Modifiers::none(),
+    );
+    cx.simulate_mouse_move(
+        point(to.origin.x + px(8.0), to.origin.y + px(8.0)),
+        Some(MouseButton::Left),
+        Modifiers::none(),
+    );
+    cx.simulate_mouse_up(
+        point(to.origin.x + px(8.0), to.origin.y + px(8.0)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    wait_for(cx, &panel, |panel| {
+        panel.state_settled()
+            && panel
+                .project_order()
+                .first()
+                .is_some_and(|id| id == "project_a")
+    });
+    assert_eq!(
+        panel.read_with(cx, |panel, _| panel.project_order()),
+        vec!["project_a".to_string(), "project_b".to_string()],
+        "dropping a project onto a row inserts it at that row's position"
+    );
+
+    cx.update(|window, _| window.remove_window());
+    cx.run_until_parked();
+    drop(panel);
+    let backend = Fake::backend(store);
+    let state = state_for(cx);
+    let (panel, cx) = mount_panel(cx, state, backend);
+    load(cx, &panel);
+    assert_eq!(
+        panel.read_with(cx, |panel, _| panel.project_order()),
+        vec!["project_a".to_string(), "project_b".to_string()],
+        "the dragged project order must survive a restart"
+    );
+}
+
+#[gpui::test]
+fn dragged_repository_orders_manual_and_survives_restart(cx: &mut TestAppContext) {
+    let store = Fake::store();
+    let backend = Fake::backend(store.clone());
+    let state = state_for(cx);
+    let (panel, cx) = mount_panel(cx, state, backend);
+    load(cx, &panel);
+
+    let from = cx
+        .debug_bounds("treering-project-tree-repo-project_b-repo_b2")
+        .expect("source repository");
+    let to = cx
+        .debug_bounds("treering-project-tree-repo-project_b-repo_b1")
+        .expect("target repository");
+    cx.simulate_mouse_down(
+        point(from.origin.x + px(8.0), from.origin.y + px(8.0)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    cx.simulate_mouse_move(
+        point(from.origin.x + px(8.0), from.origin.y + px(16.0)),
+        Some(MouseButton::Left),
+        Modifiers::none(),
+    );
+    cx.simulate_mouse_move(
+        point(to.origin.x + px(8.0), to.origin.y + px(8.0)),
+        Some(MouseButton::Left),
+        Modifiers::none(),
+    );
+    cx.simulate_mouse_up(
+        point(to.origin.x + px(8.0), to.origin.y + px(8.0)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    wait_for(cx, &panel, |panel| {
+        panel.state_settled()
+            && panel
+                .visible_repository_ids("project_b")
+                .first()
+                .is_some_and(|id| id == "repo_b2")
+    });
+    assert_eq!(
+        panel.read_with(cx, |panel, _| panel.repository_sort("project_b")),
+        project_tree::RepoSort::Manual,
+        "dragging is a Manual-mode operation"
+    );
+
+    cx.update(|window, _| window.remove_window());
+    cx.run_until_parked();
+    drop(panel);
+
+    let backend = Fake::backend(store);
+    let state = state_for(cx);
+    let (panel, cx) = mount_panel(cx, state, backend);
+    load(cx, &panel);
+    wait_for(cx, &panel, |panel| {
+        !panel.visible_repository_ids("project_b").is_empty()
+    });
+    assert_eq!(
+        panel.read_with(cx, |panel, _| panel.visible_repository_ids("project_b")),
+        vec![
+            "repo_b2".to_string(),
+            "repo_b1".to_string(),
+            "repo_b4".to_string()
+        ],
+        "the manual repository order must survive a restart"
+    );
+}
+
+#[gpui::test]
+fn name_and_full_path_sorting_use_only_confirmed_names(cx: &mut TestAppContext) {
+    let store = Fake::store();
+    let backend = Fake::backend_with_confirmed_names(store);
+    let state = state_for(cx);
+    let (panel, cx) = mount_panel(cx, state, backend);
+    load(cx, &panel);
+    wait_for(cx, &panel, |panel| {
+        panel.names_settled()
+            && panel
+                .visible_repository_names("project_b")
+                .contains(&"Zulu".to_string())
+    });
+
+    // In Name mode the rows change order but keep their full identities.
+    let before = panel.read_with(cx, |panel, _| panel.visible_repository_ids("project_b"));
+    right_click(cx, "treering-project-tree-project-project_b");
+    click(cx, "treering-project-tree-sort-name-project_b");
+    wait_for(cx, &panel, |panel| {
+        panel.repository_sort("project_b") == project_tree::RepoSort::Name
+    });
+    assert_eq!(
+        panel.read_with(cx, |panel, _| panel.visible_repository_ids("project_b")),
+        before,
+        "Name sorting is a view over the same full identities"
+    );
+    assert_eq!(
+        panel.read_with(cx, |panel, _| panel.visible_repository_names("project_b")),
+        vec![
+            "AlphaConfirmed".to_string(),
+            "Mike".to_string(),
+            "Zulu".to_string()
+        ],
+        "Name sorting must use confirmed names, not the filesystem order"
+    );
+    wait_for(cx, &panel, |panel| panel.state_settled());
+
+    right_click(cx, "treering-project-tree-project-project_b");
+    click(cx, "treering-project-tree-sort-full-path-project_b");
+    wait_for(cx, &panel, |panel| {
+        panel.repository_sort("project_b") == project_tree::RepoSort::FullPath
+    });
+    assert_eq!(
+        panel.read_with(cx, |panel, _| panel.visible_repository_names("project_b")),
+        vec![
+            "Mike".to_string(),
+            "Zulu".to_string(),
+            "AlphaConfirmed".to_string()
+        ],
+        "full path sorting orders by the absolute display path (/aaa, /mmm, /zzz)"
+    );
+}
+
+#[gpui::test]
+fn repository_rows_reorder_with_alt_arrows_in_manual_mode(cx: &mut TestAppContext) {
+    let store = Fake::store();
+    let backend = Fake::backend(store.clone());
+    let state = state_for(cx);
+    let (panel, cx) = mount_panel(cx, state.clone(), backend);
+    load(cx, &panel);
+
+    right_click(cx, "treering-project-tree-repo-project_b-repo_b2");
+    wait_for(cx, &panel, |panel| {
+        panel.selected_row_is_repository("project_b", "repo_b2")
+    });
+    cx.simulate_keystrokes("alt-up");
+    wait_for(cx, &panel, |panel| {
+        panel
+            .visible_repository_ids("project_b")
+            .first()
+            .is_some_and(|id| id == "repo_b2")
+    });
+    wait_for(cx, &panel, |panel| panel.state_settled());
+    assert_eq!(
+        panel.read_with(cx, |panel, _| panel.repository_sort("project_b")),
+        project_tree::RepoSort::Manual,
+        "Alt+arrow must stay in Manual mode"
+    );
+
+    cx.update(|window, _| window.remove_window());
+    cx.run_until_parked();
+    drop(panel);
+    let backend = Fake::backend(store);
+    let state = state_for(cx);
+    let (panel, cx) = mount_panel(cx, state, backend);
+    load(cx, &panel);
+    wait_for(cx, &panel, |panel| {
+        !panel.visible_repository_ids("project_b").is_empty()
+    });
+    assert_eq!(
+        panel.read_with(cx, |panel, _| panel.visible_repository_ids("project_b")),
+        vec![
+            "repo_b2".to_string(),
+            "repo_b1".to_string(),
+            "repo_b4".to_string()
+        ],
+        "the keyboard repository order must survive a restart"
+    );
+}
+
+#[gpui::test]
+fn hiding_moves_a_repository_into_the_hidden_group_and_restore_brings_it_back(
+    cx: &mut TestAppContext,
+) {
+    let store = Fake::store();
+    let backend = Fake::backend(store);
+    let state = state_for(cx);
+    let (panel, cx) = mount_panel(cx, state.clone(), backend);
+    load(cx, &panel);
+
+    right_click(cx, "treering-project-tree-repo-project_b-repo_b2");
+    click(cx, "treering-project-tree-hide-repo_b2");
+    wait_for(cx, &panel, |panel| {
+        panel
+            .hidden_repository_ids("project_b")
+            .contains(&"repo_b2".to_string())
+    });
+    wait_for(cx, &panel, |panel| panel.state_settled());
+    assert!(
+        cx.debug_bounds("treering-project-tree-hidden-group-project_b")
+            .is_some(),
+        "a hidden group must appear"
+    );
+    click(cx, "treering-project-tree-hidden-group-project_b");
+    wait_for(cx, &panel, |panel| panel.hidden_group_expanded("project_b"));
+    assert_eq!(
+        panel.read_with(cx, |panel, _| panel.hidden_group_total("project_b")),
+        2,
+        "the group count includes the pre-existing and newly hidden repositories"
+    );
+    assert!(
+        cx.debug_bounds("treering-project-tree-hidden-repo-project_b-repo_b2")
+            .is_some()
+    );
+
+    // A hidden row must not open even if an old action still targets it.
+    panel.update(cx, |panel, cx| {
+        panel.open_repository_for_test("project_b", "repo_b2", cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        state.read_with(cx, |state, _| state.requested_path().to_path_buf()),
+        PathBuf::from("initial"),
+        "a hidden repository must never open"
+    );
+
+    click(cx, "treering-project-tree-restore-project_b-repo_b2");
+    wait_for(cx, &panel, |panel| {
+        !panel
+            .hidden_repository_ids("project_b")
+            .contains(&"repo_b2".to_string())
+    });
+    wait_for(cx, &panel, |panel| panel.state_settled());
+}
+
+#[gpui::test]
+fn rename_sets_an_alias_and_clearing_it_restores_the_folder_name(cx: &mut TestAppContext) {
+    let store = Fake::store();
+    let backend = Fake::backend(store);
+    let state = state_for(cx);
+    let (panel, cx) = mount_panel(cx, state, backend);
+    load(cx, &panel);
+
+    right_click(cx, "treering-project-tree-project-project_b");
+    click(cx, "treering-project-tree-rename-project_b");
+    // The editor starts with the current display name "Beta"; clear it and
+    // type a replacement.
+    cx.simulate_keystrokes("backspace backspace backspace backspace");
+    cx.simulate_input("Preferred");
+    cx.simulate_keystrokes("enter");
+    wait_for(cx, &panel, |panel| {
+        panel
+            .alias("project_b")
+            .is_some_and(|alias| alias == "Preferred")
+    });
+    wait_for(cx, &panel, |panel| panel.state_settled());
+
+    right_click(cx, "treering-project-tree-project-project_b");
+    click(cx, "treering-project-tree-rename-project_b");
+    // "Preferred" is 9 characters; clearing the field commits None.
+    cx.simulate_keystrokes(
+        "backspace backspace backspace backspace backspace backspace backspace backspace backspace enter",
+    );
+    wait_for(cx, &panel, |panel| panel.alias("project_b").is_none());
+    wait_for(cx, &panel, |panel| panel.state_settled());
+    assert!(
+        body_focused(cx, &panel),
+        "saving an alias must return keyboard focus to the row list"
+    );
+    assert!(
+        panel.read_with(cx, |panel, _| !panel.alias_editor_open()),
+        "the alias editor must close after the save settles"
+    );
+}
+
+#[gpui::test]
+fn keyboard_navigation_moves_over_visible_rows_and_opens_repositories(cx: &mut TestAppContext) {
+    let store = Fake::store();
+    let backend = Fake::backend(store);
+    let state = state_for(cx);
+    let (panel, cx) = mount_panel(cx, state.clone(), backend);
+    load(cx, &panel);
+
+    click(cx, "treering-sidebar-search");
+    cx.simulate_keystrokes("escape");
+    assert!(
+        body_focused(cx, &panel),
+        "Escape from an empty search must move focus to the row list"
+    );
+    cx.simulate_keystrokes("down right down");
+    wait_for(cx, &panel, |panel| {
+        panel.selected_row_is_repository("project_b", "repo_b1")
+    });
+    cx.simulate_keystrokes("enter");
+    wait_for(cx, &panel, |panel| panel.state_settled());
+    assert_eq!(
+        state.read_with(cx, |state, _| state.requested_path().to_path_buf()),
+        PathBuf::from("/fixture/beta/zzz"),
+        "Enter must open the exact repository selected by the keyboard"
+    );
+    assert!(body_focused(cx, &panel), "focus must stay in the sidebar");
+}
+
+#[gpui::test]
+fn filtered_navigation_keeps_exact_repository_identity(cx: &mut TestAppContext) {
+    let store = Fake::store();
+    let backend = Fake::backend(store);
+    let state = state_for(cx);
+    let (panel, cx) = mount_panel(cx, state, backend);
+    load(cx, &panel);
+
+    click(cx, "treering-sidebar-search");
+    cx.simulate_input("zeta");
+    wait_for(cx, &panel, |panel| panel.query() == "zeta");
+    click(cx, "treering-project-tree-body");
+    cx.simulate_keystrokes("down down");
+    wait_for(cx, &panel, |panel| {
+        panel.selected_row_is_repository("project_b", "repo_b1")
+    });
+    assert!(
+        panel.read_with(cx, |panel, _| {
+            panel.selected_row_is_repository("project_b", "repo_b1")
+        }),
+        "the filtered view must retain the full repository identity"
+    );
+}
+
+#[gpui::test]
+fn read_only_sidebars_offer_search_but_refuse_organization_writes(cx: &mut TestAppContext) {
+    let store = Fake::store();
+    let backend = Fake::backend_read_only(store);
+    let state = state_for(cx);
+    let (panel, cx) = mount_panel(cx, state, backend);
+    load(cx, &panel);
+
+    assert!(
+        cx.debug_bounds("treering-sidebar-search").is_some(),
+        "read-only browsing must still allow filtering"
+    );
+    // A read-only project menu explains that changes are disabled and never
+    // paints the rename or sort actions.
+    right_click(cx, "treering-project-tree-project-project_b");
+    assert!(
+        cx.debug_bounds("treering-project-tree-rename-project_b")
+            .is_none(),
+        "a read-only window must not offer rename"
+    );
+    assert!(
+        cx.debug_bounds("treering-project-tree-sort-name-project_b")
+            .is_none(),
+        "a read-only window must not offer sort changes"
+    );
+    // A read-only repository menu must not offer hiding.
+    right_click(cx, "treering-project-tree-repo-project_b-repo_b2");
+    assert!(
+        cx.debug_bounds("treering-project-tree-hide-repo_b2")
+            .is_none(),
+        "a read-only window must not hide repositories"
+    );
+    // Keyboard reordering is refused without changing the store.
+    click(cx, "treering-project-tree-project-project_b");
+    cx.simulate_keystrokes("alt-up");
+    cx.run_until_parked();
+    wait_for(cx, &panel, |panel| panel.state_settled());
+    assert_eq!(
+        panel.read_with(cx, |panel, _| panel.project_order()),
+        vec!["project_b".to_string(), "project_a".to_string()],
+        "read-only organization must not change project order"
+    );
+}
+
+const FRESH_HOME_ENV: &str = "TREERING_SIDEBAR_FRESH_HOME";
+const FRESH_TEST: &str = "fresh_environment_shows_search_without_persistence";
+
+#[gpui::test]
+fn fresh_environment_shows_search_without_persistence(cx: &mut TestAppContext) {
+    // A genuinely fresh profile needs a temporary HOME and application data
+    // directory with nothing saved. Re-exec this test with the isolated
+    // environment so the parent process (and parallel tests) never see a
+    // changed HOME. This mirrors the existing mounted-sidebar child harness.
+    if std::env::var_os(FRESH_HOME_ENV).is_none() {
+        let home = TempDir::new("fresh-home");
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", FRESH_TEST])
+            .env(FRESH_HOME_ENV, &home.path)
+            .env("HOME", &home.path)
+            .env("XDG_DATA_HOME", home.path.join("xdg-data"))
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "fresh sidebar child: {stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    let home = PathBuf::from(std::env::var_os(FRESH_HOME_ENV).unwrap());
+    assert_eq!(
+        home.parent(),
+        Some(
+            std::fs::canonicalize(std::env::temp_dir())
+                .unwrap()
+                .as_path()
+        ),
+        "the child HOME must be a canonical temporary directory"
+    );
+    assert_eq!(
+        std::env::var_os("HOME").as_deref(),
+        Some(home.as_os_str()),
+        "the child HOME must be the isolated temporary directory"
+    );
+    let data = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .expect("child XDG_DATA_HOME")
+        .join("io.github.bigtomcat6.treering");
+    assert!(data.starts_with(&home));
+    assert!(
+        !data.exists(),
+        "a fresh environment starts with no application data directory"
+    );
+
+    let backend = Arc::new(project_tree::CoreBackend::new(data.clone()));
+    let state = state_for(cx);
+    let (panel, cx) = mount_panel(cx, state, backend);
+    load(cx, &panel);
+    assert!(
+        cx.debug_bounds("treering-sidebar-search").is_some(),
+        "a fresh environment must still offer search"
+    );
+    assert_eq!(
+        panel.read_with(cx, |panel, _| panel.project_count()),
+        0,
+        "a fresh environment has no projects"
+    );
+    click(cx, "treering-sidebar-search");
+    cx.simulate_input("nothing");
+    cx.simulate_keystrokes("escape");
+    assert!(panel.read_with(cx, |panel, _| panel.query().is_empty()));
+    assert!(
+        !data.join("sidebar-v1").exists(),
+        "searching a fresh environment must not write preference storage"
+    );
+}
+
+fn fixture_git(dir: &std::path::Path, args: &[&str]) -> String {
+    let executable = std::env::var_os("TEST_GIT").unwrap_or_else(|| "git".into());
+    let output = std::process::Command::new(executable)
+        .current_dir(dir)
+        .args(args)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_ATTR_NOSYSTEM", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("HOME", dir)
+        .env("XDG_CONFIG_HOME", dir.join(".config"))
+        .env("GIT_AUTHOR_NAME", "Fixture")
+        .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
+        .env("GIT_COMMITTER_NAME", "Fixture")
+        .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
+        .output()
+        .expect("run fixture git");
+    assert!(
+        output.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
+fn init_fixture_repo(path: &std::path::Path, label: &str) {
+    std::fs::create_dir_all(path).unwrap();
+    fixture_git(path, &["init", "-q", "-b", "main"]);
+    std::fs::write(path.join("tracked.txt"), b"one\n").unwrap();
+    fixture_git(path, &["add", "tracked.txt"]);
+    fixture_git(
+        path,
+        &["-c", "commit.gpgsign=false", "commit", "-q", "-m", label],
+    );
+}
+
+#[gpui::test]
+fn real_core_persists_order_alias_hide_and_sort_across_restart(cx: &mut TestAppContext) {
+    let temp = TempDir::new("core-persist");
+    let data = temp.path.join("data");
+    let beta = temp.path.join("beta");
+    let alpha = temp.path.join("alpha");
+    init_fixture_repo(&beta.join("one"), "one");
+    init_fixture_repo(&beta.join("two"), "two");
+    init_fixture_repo(&alpha, "alpha");
+
+    // Register both folders through one real service; the panel will load the
+    // saved list on mount. Registration is not the subject of this test, so a
+    // worker-backed backend is not needed.
+    {
+        let registration = project_tree::CoreBackend::new(data.clone());
+        registration.add_path(beta.clone()).expect("add beta");
+        registration.add_path(alpha.clone()).expect("add alpha");
+    }
+
+    let backend: Arc<dyn ProjectTreeBackend> =
+        Arc::new(project_tree::CoreBackend::new(data.clone()));
+    let state = state_for(cx);
+    let (panel, cx) = mount_panel(cx, state.clone(), backend.clone());
+    load(cx, &panel);
+    wait_for(cx, &panel, |panel| {
+        panel.state_settled() && panel.project_count() == 2
+    });
+    let beta_id = panel.read_with(cx, |panel, _| {
+        panel.project_id_by_name("beta").expect("beta project id")
+    });
+    wait_for(cx, &panel, |panel| {
+        !panel.visible_repository_ids(&beta_id).is_empty()
+            && !panel
+                .visible_repository_ids(&panel.project_id_by_name("alpha").expect("alpha project"))
+                .is_empty()
+    });
+    let alpha_id = panel.read_with(cx, |panel, _| {
+        panel.project_id_by_name("alpha").expect("alpha project id")
+    });
+    assert_ne!(beta_id, alpha_id);
+
+    // Move beta above alpha with the keyboard and wait for the real store save.
+    right_click(
+        cx,
+        leaked(format!("treering-project-tree-project-{beta_id}")),
+    );
+    wait_for(cx, &panel, |panel| panel.selected_row_is_project(&beta_id));
+    cx.simulate_keystrokes("alt-up");
+    wait_for(cx, &panel, |panel| {
+        panel.state_settled()
+            && panel
+                .project_order()
+                .first()
+                .is_some_and(|id| id == &beta_id)
+    });
+
+    // Rename beta, then hide one of its repositories.
+    right_click(
+        cx,
+        leaked(format!("treering-project-tree-project-{beta_id}")),
+    );
+    click(
+        cx,
+        leaked(format!("treering-project-tree-rename-{beta_id}")),
+    );
+    cx.simulate_keystrokes("backspace backspace backspace backspace");
+    cx.simulate_input("Renamed");
+    cx.simulate_keystrokes("enter");
+    wait_for(cx, &panel, |panel| {
+        panel.alias(&beta_id).as_deref() == Some("Renamed")
+    });
+    wait_for(cx, &panel, |panel| panel.state_settled());
+
+    let repository_id = panel.read_with(cx, |panel, _| {
+        panel
+            .visible_repository_ids(&beta_id)
+            .into_iter()
+            .next()
+            .expect("beta repository")
+    });
+    let repository_key = panel.read_with(cx, |panel, _| {
+        panel
+            .repository_key(&beta_id, &repository_id)
+            .expect("repository key")
+    });
+    right_click(
+        cx,
+        leaked(format!(
+            "treering-project-tree-repo-{beta_id}-{repository_id}"
+        )),
+    );
+    click(
+        cx,
+        leaked(format!("treering-project-tree-hide-{repository_id}")),
+    );
+    wait_for(cx, &panel, |panel| {
+        panel
+            .hidden_repository_ids(&beta_id)
+            .contains(&repository_id)
+    });
+    wait_for(cx, &panel, |panel| panel.state_settled());
+
+    // Persist the Name sort mode in the feature-owned sidebar file.
+    right_click(
+        cx,
+        leaked(format!("treering-project-tree-project-{beta_id}")),
+    );
+    click(
+        cx,
+        leaked(format!("treering-project-tree-sort-name-{beta_id}")),
+    );
+    wait_for(cx, &panel, |panel| {
+        panel.repository_sort(&beta_id) == project_tree::RepoSort::Name
+    });
+    wait_for(cx, &panel, |panel| panel.state_settled());
+
+    // Restart: a new backend over the same data directory must load all four.
+    // Core project ids are per-process, so restart identity is the stored root
+    // (visible here through its display name).
+    cx.update(|window, _| window.remove_window());
+    cx.run_until_parked();
+    drop(panel);
+    drop(backend);
+
+    let backend = Arc::new(project_tree::CoreBackend::new(data));
+    let state = state_for(cx);
+    let (panel, cx) = mount_panel(cx, state, backend);
+    load(cx, &panel);
+    wait_for(cx, &panel, |panel| {
+        panel.state_settled() && panel.project_count() == 2
+    });
+    assert_eq!(
+        panel.read_with(cx, |panel, _| panel
+            .project_display_order()
+            .first()
+            .cloned()),
+        Some("Renamed".to_string()),
+        "the stored project order and alias must survive a real restart"
+    );
+    let beta_id = panel.read_with(cx, |panel, _| {
+        panel.project_id_by_name("beta").expect("reloaded beta")
+    });
+    wait_for(cx, &panel, |panel| {
+        !panel.visible_repository_ids(&beta_id).is_empty()
+    });
+    assert!(
+        panel.read_with(cx, |panel, _| panel
+            .hidden_repository_keys(&beta_id)
+            .contains(&repository_key)),
+        "the hidden flag must survive a real restart"
+    );
+    assert_eq!(
+        panel.read_with(cx, |panel, _| panel.repository_sort(&beta_id)),
+        project_tree::RepoSort::Name,
+        "the per-project repository sort must survive a real restart"
+    );
+}
