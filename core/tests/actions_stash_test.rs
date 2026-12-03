@@ -710,6 +710,112 @@ fn confirmed_file_reset_refuses_a_changed_index_or_worktree() {
 }
 
 #[test]
+fn confirmed_hard_reset_refuses_an_edit_with_the_same_status() {
+    let t = TestRepo::new(ObjectFormat::Sha1);
+    t.write(b"a", b"base\n");
+    t.commit("base");
+    t.write(b"a", b"first edit\n");
+    let f = ActionFixture::open_graph(&t);
+    let workspace = f
+        .service
+        .capture_workspace_identity(&f.repo.repo_id, &f.graph.as_ref().unwrap().query_id, None)
+        .unwrap();
+    // The file is already reported as modified; changing it again leaves the
+    // coarse porcelain status (` M a`) byte-for-byte identical.
+    t.write(b"a", b"second edit\n");
+    assert_eq!(t.git(&["status", "--porcelain"]), " M a");
+    let error = f
+        .service
+        .run_confirmed_action_workspace(
+            confirmed_request(&f, Action::ResetUncommitted { mode: UncommittedResetMode::Hard }),
+            treering_core::exec::CancelToken::new(),
+            Some(workspace),
+        )
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::RepositoryChanged, "{}", error.message);
+    assert_eq!(read(&t, b"a"), b"second edit\n", "the refused hard reset must not touch the worktree");
+}
+
+#[test]
+fn confirmed_clean_refuses_an_untracked_file_edit_with_the_same_status() {
+    let t = TestRepo::new(ObjectFormat::Sha1);
+    t.write(b"a", b"base\n");
+    t.commit("base");
+    t.write(b"u", b"first\n");
+    let f = ActionFixture::open_graph(&t);
+    let workspace = f
+        .service
+        .capture_workspace_identity(&f.repo.repo_id, &f.graph.as_ref().unwrap().query_id, None)
+        .unwrap();
+    // Still the same `?? u` record, but the bytes a clean would delete changed.
+    t.write(b"u", b"second\n");
+    assert_eq!(t.git(&["status", "--porcelain"]), "?? u");
+    let error = f
+        .service
+        .run_confirmed_action_workspace(
+            confirmed_request(&f, Action::CleanUntracked { directories: false }),
+            treering_core::exec::CancelToken::new(),
+            Some(workspace),
+        )
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::RepositoryChanged, "{}", error.message);
+    assert_eq!(read(&t, b"u"), b"second\n", "the refused clean must not delete the file");
+}
+
+#[test]
+fn confirmed_clean_refuses_a_removal_eligible_directory_edit_with_the_same_status() {
+    let t = TestRepo::new(ObjectFormat::Sha1);
+    t.write(b"a", b"base\n");
+    t.commit("base");
+    t.write(b"dir/file", b"first\n");
+    let f = ActionFixture::open_graph(&t);
+    let workspace = f
+        .service
+        .capture_workspace_identity(&f.repo.repo_id, &f.graph.as_ref().unwrap().query_id, None)
+        .unwrap();
+    // The collapsed `?? dir/` record does not change when a file inside it is
+    // edited; `clean -d` would delete the edited bytes.
+    t.write(b"dir/file", b"second\n");
+    assert_eq!(t.git(&["status", "--porcelain"]), "?? dir/");
+    let error = f
+        .service
+        .run_confirmed_action_workspace(
+            confirmed_request(&f, Action::CleanUntracked { directories: true }),
+            treering_core::exec::CancelToken::new(),
+            Some(workspace),
+        )
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::RepositoryChanged, "{}", error.message);
+    assert_eq!(read(&t, b"dir/file"), b"second\n", "the refused clean must not remove the directory");
+}
+
+#[test]
+fn confirmed_clean_refuses_a_new_empty_untracked_directory_with_the_same_status() {
+    let t = TestRepo::new(ObjectFormat::Sha1);
+    t.write(b"a", b"base\n");
+    t.commit("base");
+    let f = ActionFixture::open_graph(&t);
+    let workspace = f
+        .service
+        .capture_workspace_identity(&f.repo.repo_id, &f.graph.as_ref().unwrap().query_id, None)
+        .unwrap();
+    // `git status` never lists an empty untracked directory; `clean -d` still
+    // removes it, so the fingerprint must cover it.
+    std::fs::create_dir_all(t.root.join("empty")).unwrap();
+    assert_eq!(t.git(&["status", "--porcelain"]), "");
+    let error = f
+        .service
+        .run_confirmed_action_workspace(
+            confirmed_request(&f, Action::CleanUntracked { directories: true }),
+            treering_core::exec::CancelToken::new(),
+            Some(workspace),
+        )
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::RepositoryChanged, "{}", error.message);
+    assert!(t.root.join("empty").is_dir(), "the refused clean must not remove the directory");
+}
+
+#[test]
 fn confirmed_stash_selector_shift_is_rejected_before_git_runs() {
     let t = TestRepo::new(ObjectFormat::Sha1);
     t.write(b"a", b"base\n");

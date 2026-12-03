@@ -648,10 +648,16 @@ impl ActionEngine {
 }
 
 fn needs_workspace_identity(target: &ContextTarget, reset_file: bool) -> bool {
+    // A commit row's menu includes Reset Branch, whose Hard mode rewrites the
+    // worktree; capture the bounded affected state before the menu so a later
+    // hard reset can refuse a post-consent edit. Stash/uncommitted rows cover
+    // stash, hard reset and clean. A reset-file request binds one file instead.
     reset_file
         || matches!(
             target.target,
-            crate::app_state::RowTarget::Stash { .. } | crate::app_state::RowTarget::Uncommitted
+            crate::app_state::RowTarget::Commit { .. }
+                | crate::app_state::RowTarget::Stash { .. }
+                | crate::app_state::RowTarget::Uncommitted
         )
 }
 

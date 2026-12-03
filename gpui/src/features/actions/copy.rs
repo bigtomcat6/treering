@@ -153,6 +153,8 @@ pub(crate) const MENU_RESET_UNCOMMITTED: &str = "重置未提交改动…";
 pub(crate) const MENU_CLEAN_UNTRACKED: &str = "清理未跟踪文件…";
 
 pub(crate) const GRAPH_STALE: &str = "图已过期，正在刷新；写操作暂不可用。";
+pub(crate) const READ_ONLY: &str =
+    "另一个实例正在使用应用数据目录；读操作可用，写操作已禁用。";
 pub(crate) const FILTER_CLEARS_HEAD: &str = "当前为 HEAD 筛选；选择后会改为该分支筛选。";
 pub(crate) const FILTER_REPLACES: &str = "选择后会替换当前的分支筛选。";
 

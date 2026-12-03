@@ -86,6 +86,11 @@ fn drop_commit(ctx: &ActionCtx, oid: &str, head: &HeadState) -> Result<ActionRes
     if !checks::is_ancestor_of_head(ctx, oid)? {
         return Err(fail(ErrorCode::InvalidRequest, "只能丢弃 HEAD 的祖先提交"));
     }
+    // A plain rebase replay flattens merges and can lose their merge-only
+    // changes. Refuse rather than silently changing what the range means.
+    if checks::has_merge_after(ctx, oid)? {
+        return Err(fail(ErrorCode::InvalidRequest, "丢弃提交会改写其后的合并提交，无法安全重放"));
+    }
     let onto = format!("{oid}^");
     let mut args = vec![OsString::from("rebase")];
     if let Some(flag) = sign_flag(&ctx.write, StepKind::DropCommit) { args.push(OsString::from(flag)); }

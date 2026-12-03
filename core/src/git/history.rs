@@ -216,7 +216,10 @@ pub fn parse_log(bytes:&[u8],format:ObjectFormat)->Result<Vec<GitCommitNode>,App
         let hash=oid(f[0],format)?;if !seen.insert(hash.clone()){return Err(malformed("Duplicate log commit"));}
         let parent_hashes=if f[1].is_empty(){Vec::new()}else{f[1].split(|v|*v==b' ').map(|p|oid(p,format)).collect::<Result<Vec<_>,_>>()?};
         let date=std::str::from_utf8(f[4]).ok().filter(|s|!s.is_empty()&&s.strip_prefix('-').unwrap_or(s).bytes().all(|c|c.is_ascii_digit())).and_then(|s|s.parse::<i64>().ok()).filter(|v|v.unsigned_abs()<=8_640_000_000_000).ok_or_else(||malformed("Invalid JavaScript date seconds"))?;
-        nodes.push(GitCommitNode{hash,parent_hashes,author:super::display_bytes(f[2]).0,email:super::display_bytes(f[3]).0,date,message:super::display_bytes(f[5]).0,refs:Vec::new()});
+        let raw_subject=f[5];
+        let escaped=super::display_bytes(raw_subject).0;
+        let exact=std::str::from_utf8(raw_subject).ok().map(|s|s.to_string());
+        nodes.push(GitCommitNode{hash,parent_hashes,author:super::display_bytes(f[2]).0,email:super::display_bytes(f[3]).0,message:escaped,subject_utf8:exact,date,refs:Vec::new()});
     }
     Ok(nodes)
 }

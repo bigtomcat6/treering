@@ -1062,6 +1062,141 @@ fn zero_state_has_no_stash_or_uncommitted_menu(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn copy_subject_preserves_backslashes_and_other_escape_like_bytes(cx: &mut TestAppContext) {
+    let fixture = Fixture::new();
+    let subject = r"literal \n is not a newline; C:\path\to\file \\ doubled";
+    fixture.commit_file("a.txt", b"one\n", subject);
+    let head = fixture.oid("HEAD");
+    let harness = Harness::new(fixture, true, cx);
+    harness.open_menu(harness.commit_target(&head, cx), cx);
+    let copy_index = harness
+        .menu_labels(cx)
+        .iter()
+        .position(|label| *label == actions::copy::MENU_COPY_SUBJECT)
+        .expect("copy-subject entry");
+    harness.choose_menu(copy_index, cx);
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|item| item.text()),
+        Some(subject.to_string()),
+        "clipboard must contain the exact UTF-8 subject, not the escaped display form"
+    );
+}
+
+#[gpui::test]
+fn read_only_disables_writes_but_keeps_copy(cx: &mut TestAppContext) {
+    let fixture = Fixture::new();
+    let head = fixture.commit_file("a.txt", b"one\n", "one");
+    let harness = Harness::new(fixture, true, cx);
+    // The session-unavailable state is the same ReadOnly storage mode a second
+    // instance produces, while keeping the already-open read session usable.
+    harness.state.update(cx, |state, cx| {
+        state.mark_session_unavailable("fixture read-only", cx)
+    });
+    assert_eq!(
+        harness.state.read_with(cx, |state, _| state.storage_mode()),
+        treering::app_state::StorageMode::ReadOnly
+    );
+    let target = harness.commit_target(&head, cx);
+    harness.open_menu(target, cx);
+    let labels = harness.menu_labels(cx);
+    assert_eq!(labels.len(), 12);
+    let disabled: Vec<Option<String>> = harness.controller.read_with(cx, |controller, _| {
+        (0..labels.len()).map(|index| controller.menu_disabled_reason(index)).collect()
+    });
+    for index in 0..9 {
+        assert_eq!(
+            disabled[index].as_deref(),
+            Some(actions::copy::READ_ONLY),
+            "write entry {index} must be disabled in read-only mode"
+        );
+    }
+    for index in 9..12 {
+        assert!(disabled[index].is_none(), "copy entry {index} must stay enabled");
+    }
+    // The copy path actually dispatches through the production menu handler.
+    harness.choose_menu(9, cx);
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|item| item.text()),
+        Some(head.clone())
+    );
+    // A write remains refused by final admission, without touching the repo.
+    let target = harness.commit_target(&head, cx);
+    let failed = harness.controller.update(cx, |controller, cx| {
+        controller.start_for_test(target, LocalAction::CheckoutCommit { oid: head.clone() }, cx)
+    });
+    assert!(failed.is_err());
+    assert_eq!(harness.fixture.git(&["symbolic-ref", "HEAD"]), "refs/heads/main");
+}
+
+struct MountedController(Entity<ActionsController>);
+impl gpui::Render for MountedController {
+    fn render(&mut self, _: &mut gpui::Window, _: &mut gpui::Context<Self>) -> impl gpui::IntoElement {
+        self.0.clone()
+    }
+}
+
+fn mounted_click(cx: &mut gpui::VisualTestContext, selector: &'static str) {
+    let bounds = cx
+        .debug_bounds(selector)
+        .unwrap_or_else(|| panic!("missing selector {selector}"));
+    cx.simulate_click(
+        point(
+            bounds.origin.x + bounds.size.width / 2.0,
+            bounds.origin.y + bounds.size.height / 2.0,
+        ),
+        gpui::Modifiers::none(),
+    );
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn mounted_stale_copy_dispatches_through_the_production_menu(cx: &mut TestAppContext) {
+    let fixture = Fixture::new();
+    let head = fixture.commit_file("a.txt", b"one\n", "one");
+    let harness = Harness::new(fixture, true, cx);
+    harness.open_menu(harness.commit_target(&head, cx), cx);
+    let controller = harness.controller.clone();
+    let (_view, cx) = cx.add_window_view(|_, _| MountedController(controller.clone()));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("treering-action-menu").is_some());
+    harness.state.update(cx, |state, cx| {
+        state.set_repo_switch_pending(true, cx);
+        state.deliver_notice_for_test(
+            Notice::RepoChanged { repo_id: harness.repo_id.clone(), revision: 1 },
+            cx,
+        );
+    });
+    assert!(harness.state.read_with(cx, |state, _| state.graph_stale()));
+    mounted_click(cx, "treering-action-item-9");
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|item| item.text()),
+        Some(head.clone()),
+        "copy must still dispatch while the graph is stale"
+    );
+}
+
+#[gpui::test]
+fn mounted_read_only_copy_dispatches_through_the_production_menu(cx: &mut TestAppContext) {
+    let fixture = Fixture::new();
+    let head = fixture.commit_file("a.txt", b"one\n", "one");
+    let harness = Harness::new(fixture, true, cx);
+    harness.open_menu(harness.commit_target(&head, cx), cx);
+    let controller = harness.controller.clone();
+    let (_view, cx) = cx.add_window_view(|_, _| MountedController(controller.clone()));
+    cx.run_until_parked();
+    harness.state.update(cx, |state, cx| {
+        state.mark_session_unavailable("fixture read-only", cx)
+    });
+    mounted_click(cx, "treering-action-item-9");
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|item| item.text()),
+        Some(head.clone()),
+        "copy must still dispatch in read-only mode"
+    );
+}
+
+#[gpui::test]
 fn graph_stale_disables_writes_but_not_copy(cx: &mut TestAppContext) {
     let fixture = Fixture::new();
     let head = fixture.commit_file("a.txt", b"one\n", "one");

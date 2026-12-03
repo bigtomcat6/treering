@@ -14,7 +14,7 @@ mod repo;
 mod stash;
 mod tag;
 
-pub use checks::{check_branch_name,check_tag_name,current_branch,has_staged_changes,head_commit,is_ancestor_of_head,parent_count,validate_new_name,verify_commit,verify_ref};
+pub use checks::{check_branch_name,check_tag_name,current_branch,has_merge_after,has_staged_changes,head_commit,is_ancestor_of_head,parent_count,validate_new_name,verify_commit,verify_ref};
 use crate::session::{ResolvedAction,ResolvedRef};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]

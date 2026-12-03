@@ -196,6 +196,11 @@ const STATUS_CAP:usize=16*1024*1024;
 const STATUS_SECONDS:u64=10;
 const INDEX_RECORD_CAP:usize=1024*1024;
 const FILE_HASH_CAP:u64=64*1024*1024;
+/// Upper bounds for one confirmed workspace fingerprint. The fingerprint is
+/// fail-closed: if the currently affected state cannot be enumerated or hashed
+/// within these bounds, the destructive write is refused instead of guessed.
+const WORKSPACE_ENTRY_LIMIT:usize=10_000;
+const WORKSPACE_BYTES_LIMIT:u64=32*1024*1024;
 
 /// Exact porcelain status bytes for the tracked and untracked worktree state.
 /// This is a bounded identity, not an atomic lock: an external writer can still
@@ -229,13 +234,141 @@ pub(crate) fn read_index_bytes(r:&Runner,g:&GitExec,repo:&Repo,b:&Budget)->Resul
     Ok(output.stdout)
 }
 
-/// One worktree path's identity. Content is hashed up to a bounded size; a
-/// larger file or a missing/unusual state fails instead of guessing.
+fn limit()->AppError {super::process::error(ErrorCode::OutputLimit,"工作区改动过多，无法在写操作前验证")}
+
+fn next_nul<'a>(rest:&mut &'a [u8])->Result<&'a [u8],AppError> {
+    let n=rest.iter().position(|b|*b==0).ok_or_else(||malformed("Missing status NUL"))?;
+    let field=&rest[..n];*rest=&rest[n+1..];Ok(field)
+}
+
+/// The exact paths named by one porcelain v1 `-z` status read. Tracked paths
+/// include both sides of a rename (the old side is rewritten by a hard reset);
+/// `??` records are returned separately. Ignored paths never appear because the
+/// read never asks for them.
+pub(crate) fn parse_status_paths(bytes:&[u8])->Result<(Vec<Vec<u8>>,Vec<Vec<u8>>),AppError> {
+    let mut rest=bytes;
+    let mut tracked=Vec::new();
+    let mut untracked=Vec::new();
+    while !rest.is_empty() {
+        let record=next_nul(&mut rest)?;
+        if record.len()<4||record[2]!=b' ' {return Err(malformed("Invalid status record"));}
+        let status=&record[..2];
+        let path=&record[3..];
+        crate::git::validate_tree_path(path)?;
+        if status==b"??" {
+            untracked.push(path.to_vec());
+            continue;
+        }
+        tracked.push(path.to_vec());
+        if status[0]==b'R'||status[0]==b'C'||status[1]==b'R'||status[1]==b'C' {
+            // Porcelain v1 `-z` puts the destination first, then the source.
+            let original=next_nul(&mut rest)?;
+            if original.is_empty() {return Err(malformed("Empty rename source path"));}
+            crate::git::validate_tree_path(original)?;
+            // A copy leaves its source intact; only a rename removes the old path.
+            if status[0]==b'R'||status[1]==b'R' {tracked.push(original.to_vec());}
+        }
+    }
+    Ok((tracked,untracked))
+}
+
+/// Top-level removal-eligible untracked directories. `--directory` collapses
+/// them exactly as `git clean -d` sees them; unlike status it also names empty
+/// directories, which the recursive fingerprint below then covers.
+fn read_untracked_dirs(r:&Runner,g:&GitExec,repo:&Repo,guard:&WorktreeGuard,b:&Budget)->Result<Vec<Vec<u8>>,AppError> {
+    let tail=vec![OsString::from("ls-files"),OsString::from("--others"),OsString::from("--exclude-standard"),OsString::from("--directory"),OsString::from("-z")];
+    let output=super::strict_run(r,g,repo,&guard.guarded(&tail),&[],UNTRACKED_CAP,STATUS_SECONDS,b)?;
+    if output.status!=0||!output.stderr.is_empty() {return Err(super::history::failed(&output));}
+    let body=if output.stdout.is_empty(){&[][..]}else{output.stdout.strip_suffix(&[0]).ok_or_else(||malformed("Missing untracked path NUL"))?};
+    let mut dirs=Vec::new();
+    for entry in body.split(|b|*b==0) {
+        let Some(path)=entry.strip_suffix(b"/") else {continue};
+        if path.is_empty() {return Err(malformed("Empty untracked directory"));}
+        crate::git::validate_tree_path(path)?;
+        if dirs.len()>=WORKSPACE_ENTRY_LIMIT {return Err(limit());}
+        dirs.push(path.to_vec());
+    }
+    Ok(dirs)
+}
+
+fn collect_untracked_tree(root:&Path,rel:&[u8],untracked_files:&HashSet<Vec<u8>>,entries:&mut std::collections::BTreeMap<Vec<u8>,WorkspaceEntry>,remaining:&mut u64)->Result<(),AppError> {
+    if entries.len()>=WORKSPACE_ENTRY_LIMIT {return Err(limit());}
+    let state=super::worktree::read_worktree_entry_state(root,rel,remaining)?;
+    let directory=matches!(state,WorktreeEntryState::Directory { .. });
+    entries.insert(rel.to_vec(),WorkspaceEntry {path:rel.to_vec(),kind:WorkspaceKind::UntrackedTree,state});
+    if !directory {return Ok(());}
+    let full=super::validate_worktree_path(root,rel)?;
+    let mut children=std::fs::read_dir(&full).map_err(|e|super::process::error(ErrorCode::GitFailed,&format!("无法读取工作区目录：{e}")))?
+        .collect::<Result<Vec<_>,_>>().map_err(|e|super::process::error(ErrorCode::GitFailed,&format!("无法读取工作区目录项：{e}")))?;
+    children.sort_by_key(|entry|entry.file_name());
+    for child in children {
+        let name=child.file_name().into_vec();
+        if name.is_empty()||name.contains(&0)||name==b"."||name==b".." {return Err(malformed("Invalid worktree directory entry"));}
+        // A nested repository is excluded from `git clean -d`; do not descend.
+        if name==b".git" {continue;}
+        let mut path=rel.to_vec();path.push(b'/');path.extend_from_slice(&name);
+        crate::git::validate_tree_path(&path)?;
+        let kind=child.file_type().map_err(|e|super::process::error(ErrorCode::GitFailed,&format!("无法检查工作区目录项：{e}")))?;
+        if kind.is_dir() {
+            collect_untracked_tree(root,&path,untracked_files,entries,remaining)?;
+            continue;
+        }
+        // An ignored regular file is not removal-eligible. Its presence is
+        // already covered by the parent directory's entry count.
+        if !kind.is_symlink()&&!untracked_files.contains(&path) {continue;}
+        if entries.len()>=WORKSPACE_ENTRY_LIMIT {return Err(limit());}
+        let state=super::worktree::read_worktree_entry_state(root,&path,remaining)?;
+        entries.insert(path.clone(),WorkspaceEntry {path,kind:WorkspaceKind::UntrackedTree,state});
+    }
+    Ok(())
+}
+
+fn under_any(path:&[u8],dirs:&[Vec<u8>])->bool {
+    dirs.iter().any(|dir|path.len()>dir.len()&&path.starts_with(dir.as_slice())&&path[dir.len()]==b'/')
+}
+
+/// The bounded content identity of every path a destructive worktree write can
+/// reach. Tracked status paths are hashed for their bytes/type/symlink target;
+/// untracked directories are walked recursively so empty directories and
+/// contents hidden by a collapsed `?? dir/` cannot change without notice.
+/// Exceeding either bound fails closed instead of falling back to the coarse
+/// status record.
+pub(crate) fn read_workspace_affected(r:&Runner,g:&GitExec,repo:&Repo,guard:&WorktreeGuard,status:&[u8],b:&Budget)->Result<Vec<WorkspaceEntry>,AppError> {
+    let (tracked,untracked_files)=parse_status_paths(status)?;
+    let dirs=read_untracked_dirs(r,g,repo,guard,b)?;
+    let mut entries=std::collections::BTreeMap::new();
+    let mut remaining=WORKSPACE_BYTES_LIMIT;
+    for path in tracked {
+        if entries.len()>=WORKSPACE_ENTRY_LIMIT {return Err(limit());}
+        let state=read_worktree_entry_state(&repo.root,&path,&mut remaining)?;
+        entries.insert(path.clone(),WorkspaceEntry {path,kind:WorkspaceKind::Tracked,state});
+    }
+    let files=untracked_files.iter().cloned().collect::<HashSet<_>>();
+    for dir in &dirs {collect_untracked_tree(&repo.root,dir,&files,&mut entries,&mut remaining)?;}
+    for path in untracked_files {
+        if under_any(&path,&dirs) {continue;}
+        if entries.len()>=WORKSPACE_ENTRY_LIMIT {return Err(limit());}
+        let state=read_worktree_entry_state(&repo.root,&path,&mut remaining)?;
+        entries.insert(path.clone(),WorkspaceEntry {path,kind:WorkspaceKind::UntrackedFile,state});
+    }
+    Ok(entries.into_values().collect())
+}
+
+/// One affected path in a confirmed workspace fingerprint. `Tracked` covers every
+/// path named by porcelain status; the two untracked kinds separate files that a
+/// plain `clean` can remove from entries inside a directory that `-d` removes.
+#[derive(Clone,Copy,Debug,PartialEq,Eq,PartialOrd,Ord)]
+pub(crate) enum WorkspaceKind { Tracked, UntrackedFile, UntrackedTree }
+
 #[derive(Clone,Debug,PartialEq,Eq)]
-pub(crate) enum WorktreeFileState {
+pub(crate) struct WorkspaceEntry {pub(crate) path:Vec<u8>,pub(crate) kind:WorkspaceKind,pub(crate) state:WorktreeEntryState}
+
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub(crate) enum WorktreeEntryState {
     Missing,
     File { len:u64, mode:u32, modified:(i64, u32), digest:u64 },
     Symlink { target_len:u64, modified:(i64, u32), digest:u64 },
+    Directory { modified:(i64, u32), entry_count:usize },
 }
 
 fn modified(metadata:&std::fs::Metadata)->Result<(i64,u32),AppError> {
@@ -250,32 +383,57 @@ fn fnv1a(bytes:&[u8],seed:u64)->u64 {
     hash
 }
 
-pub(crate) fn read_worktree_file_state(root:&Path,path:&[u8])->Result<WorktreeFileState,AppError> {
+pub(crate) fn read_worktree_entry_state(root:&Path,path:&[u8],remaining:&mut u64)->Result<WorktreeEntryState,AppError> {
     let full=super::validate_worktree_path(root,path)?;
     let metadata=match std::fs::symlink_metadata(&full) {
         Ok(metadata)=>metadata,
-        Err(e) if e.kind()==std::io::ErrorKind::NotFound=>return Ok(WorktreeFileState::Missing),
+        Err(e) if e.kind()==std::io::ErrorKind::NotFound=>return Ok(WorktreeEntryState::Missing),
         Err(e)=>return Err(super::process::error(ErrorCode::GitFailed,&format!("无法检查工作区文件：{e}"))),
     };
     let modified=modified(&metadata)?;
     if metadata.file_type().is_symlink() {
         let target=std::fs::read_link(&full).map_err(|e|super::process::error(ErrorCode::GitFailed,&format!("无法读取符号链接：{e}")))?.into_os_string().into_vec();
-        return Ok(WorktreeFileState::Symlink {target_len:target.len() as u64,modified,digest:fnv1a(&target,0xcbf29ce484222325)});
+        if target.len() as u64>*remaining {return Err(limit());}
+        *remaining-=target.len() as u64;
+        return Ok(WorktreeEntryState::Symlink {target_len:target.len() as u64,modified,digest:fnv1a(&target,0xcbf29ce484222325)});
+    }
+    if metadata.file_type().is_dir() {
+        // The directory itself plus a bounded count of immediate entries. The
+        // recursive sweep in `read_workspace_affected` records every child,
+        // so a content change below a directory is its own compared entry.
+        let entries=std::fs::read_dir(&full).map_err(|e|super::process::error(ErrorCode::GitFailed,&format!("无法读取工作区目录：{e}")))?;
+        let mut entry_count=0usize;
+        for entry in entries {
+            entry.map_err(|e|super::process::error(ErrorCode::GitFailed,&format!("无法读取工作区目录项：{e}")))?;
+            entry_count+=1;
+            if entry_count>WORKSPACE_ENTRY_LIMIT {break;}
+        }
+        return Ok(WorktreeEntryState::Directory {modified,entry_count});
     }
     if !metadata.file_type().is_file() {
         return Err(super::process::error(ErrorCode::InvalidFile,"工作区路径不是普通文件或符号链接"));
     }
-    if metadata.len()>FILE_HASH_CAP {
-        return Err(super::process::error(ErrorCode::OutputLimit,"工作区文件超过 64 MiB，无法在写操作前验证"));
+    if metadata.len()>FILE_HASH_CAP||metadata.len()>*remaining {
+        return Err(limit());
     }
     use std::io::Read;
-    let mut file=std::fs::OpenOptions::new().read(true).custom_flags(crate::sys::O_NOFOLLOW).open(&full)
+    let max=(*remaining).min(FILE_HASH_CAP);
+    let file=std::fs::OpenOptions::new().read(true).custom_flags(crate::sys::O_NOFOLLOW).open(&full)
         .map_err(|e|super::process::error(ErrorCode::GitFailed,&format!("无法读取工作区文件：{e}")))?;
     let mut bytes=Vec::with_capacity(metadata.len() as usize);
-    file.read_to_end(&mut bytes).map_err(|e|super::process::error(ErrorCode::GitFailed,&format!("无法读取工作区文件：{e}")))?;
+    // Bound the read itself: a file can grow after the metadata check.
+    file.take(max+1).read_to_end(&mut bytes).map_err(|e|super::process::error(ErrorCode::GitFailed,&format!("无法读取工作区文件：{e}")))?;
+    if bytes.len() as u64>max {return Err(limit());}
+    let len=bytes.len() as u64;
+    *remaining-=len;
     // Include the length in the digest so a truncation cannot alias a shorter file.
-    let digest=fnv1a(&bytes,0xcbf29ce484222325 ^ metadata.len());
-    Ok(WorktreeFileState::File {len:metadata.len(),mode:metadata.permissions().mode(),modified,digest})
+    let digest=fnv1a(&bytes,0xcbf29ce484222325 ^ len);
+    Ok(WorktreeEntryState::File {len,mode:metadata.permissions().mode(),modified,digest})
+}
+
+pub(crate) fn read_worktree_file_state(root:&Path,path:&[u8])->Result<WorktreeEntryState,AppError> {
+    let mut remaining=FILE_HASH_CAP;
+    read_worktree_entry_state(root,path,&mut remaining)
 }
 
 #[cfg(test)]

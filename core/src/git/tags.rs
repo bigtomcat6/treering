@@ -63,6 +63,11 @@ fn select_record(bytes: &[u8], tag: &ResolvedRef, format: ObjectFormat) -> Resul
     }
     if fields[3].is_empty() || fields[4] != b"commit" { return Err(error(ErrorCode::InvalidRef, "标签不指向提交")); }
     if oid(fields[3], format)? != tag.oid { return Err(error(ErrorCode::RepositoryChanged, "标签已在快照后移动")); }
+    // The peeled commit alone cannot identify an annotated tag: re-annotating
+    // the same commit produces a different tag object with new metadata or a
+    // signature. The retained unpeeled object OID must still be the live one
+    // before any annotation/message/signature is read or verified.
+    if object != tag.object_oid { return Err(error(ErrorCode::RepositoryChanged, "标签对象已在快照后替换")); }
     Ok(TagRecord { object, annotated: true, tagger: fields[5].to_vec(), email: fields[6].to_vec(), date: tagger_date(fields[7])? })
 }
 

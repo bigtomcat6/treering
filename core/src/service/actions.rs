@@ -5,7 +5,7 @@ use crate::{
     actions::{ActionCtx, ActionExtras, PrContext, WriteSettings},
     askpass::{AskpassBroker, AskpassGrant},
     exec::CancelToken,
-    git::{Budget, NativeRef, Repo, WorktreeFileState, WorktreeGuard, read_index_bytes, read_index_record, read_status_bytes, read_worktree_file_state, read_tag_details_with_sig, tag_signature, verify_env},
+    git::{Budget, NativeRef, Repo, WorktreeEntryState, WorktreeGuard, WorkspaceEntry, WorkspaceKind, read_index_bytes, read_index_record, read_status_bytes, read_worktree_file_state, read_workspace_affected, read_tag_details_with_sig, tag_signature, verify_env},
     session::{ActionLease, ResolvedAction, Session},
     types::*,
     watcher::WatchGate,
@@ -92,7 +92,7 @@ struct FileResetIdentity {
     commit_oid: String,
     path: Vec<u8>,
     index_record: Vec<u8>,
-    worktree: WorktreeFileState,
+    worktree: WorktreeEntryState,
 }
 
 /// Identity of the workspace that a confirmed worktree write was based on.
@@ -106,6 +106,7 @@ pub struct WorkspaceIdentity {
     head: HeadState,
     index: Vec<u8>,
     status: Vec<u8>,
+    affected: Vec<WorkspaceEntry>,
     file: Option<FileResetIdentity>,
 }
 
@@ -124,6 +125,50 @@ fn changed_head() -> AppError {
 
 fn workspace_changed() -> AppError {
     error(ErrorCode::RepositoryChanged, "工作区或暂存区已在确认后变化，已停止操作")
+}
+
+/// Which part of the captured affected-state fingerprint the exact action may
+/// rewrite. `Tracked` covers changed tracked paths; `UntrackedFiles` is what a
+/// plain clean removes (top-level untracked files or files under tracked
+/// directories); `UntrackedAll` also covers collapsed untracked directories.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WorkspaceScope { None, Tracked, UntrackedFiles, UntrackedAll, All }
+
+fn workspace_scope(action: &ResolvedAction) -> WorkspaceScope {
+    match action {
+        // Mixed resets rewrite only the index, which is already compared byte
+        // for byte; hard resets rewrite every tracked changed path and remove
+        // untracked entries that obstruct them.
+        ResolvedAction::ResetUncommitted { mode: UncommittedResetMode::Hard, .. } => WorkspaceScope::All,
+        ResolvedAction::ResetBranch { mode: ResetMode::Hard, .. } => WorkspaceScope::All,
+        ResolvedAction::ResetUncommitted { mode: UncommittedResetMode::Mixed, .. } => WorkspaceScope::None,
+        ResolvedAction::ResetBranch { mode: ResetMode::Soft | ResetMode::Mixed, .. } => WorkspaceScope::None,
+        // `clean -f` removes files but not directories; `-d` removes the
+        // collapsed directories and everything inside them.
+        ResolvedAction::CleanUntracked { directories: false } => WorkspaceScope::UntrackedFiles,
+        ResolvedAction::CleanUntracked { directories: true } => WorkspaceScope::UntrackedAll,
+        // Stash push removes the changes it saves: tracked worktree content,
+        // plus untracked files/directories when explicitly requested.
+        ResolvedAction::StashPush { include_untracked: false, .. } => WorkspaceScope::Tracked,
+        ResolvedAction::StashPush { include_untracked: true, .. } => WorkspaceScope::All,
+        // Apply/pop/branch write the stash's paths back over the worktree and
+        // its index entry; any pre-existing change on those paths must match.
+        ResolvedAction::StashApply { .. } | ResolvedAction::StashPop { .. }
+        | ResolvedAction::StashBranch { .. } => WorkspaceScope::All,
+        // Reset-file is bound by the exact file identity, not this scope.
+        ResolvedAction::ResetFileToRevision { .. } => WorkspaceScope::None,
+        _ => WorkspaceScope::None,
+    }
+}
+
+fn workspace_filter(entries: &[WorkspaceEntry], scope: WorkspaceScope) -> Vec<&WorkspaceEntry> {
+    entries.iter().filter(|entry| match scope {
+        WorkspaceScope::None => false,
+        WorkspaceScope::Tracked => entry.kind == WorkspaceKind::Tracked,
+        WorkspaceScope::UntrackedFiles => entry.kind == WorkspaceKind::UntrackedFile,
+        WorkspaceScope::UntrackedAll => entry.kind != WorkspaceKind::Tracked,
+        WorkspaceScope::All => true,
+    }).collect()
 }
 
 fn confirmed_preview(s: &Session, req: &RunActionRequest) -> Result<ConfirmedPreview, AppError> {
@@ -257,6 +302,16 @@ impl Service {
         let guard = WorktreeGuard::load(&self.action_reads, &git, &repo, &global, &budget)?;
         let status = read_status_bytes(&self.action_reads, &git, &repo, &guard, true, &budget)?;
         let index = read_index_bytes(&self.action_reads, &git, &repo, &budget)?;
+        // For every worktree write, also bind the bounded content identity of
+        // every affected path. A status record alone does not notice a second
+        // edit to an already-modified file or an untracked file/directory whose
+        // contents change under the same `??` record. Capture plus verification
+        // share this one implementation; unverifiable state fails closed.
+        let affected = if file.is_none() {
+            read_workspace_affected(&self.action_reads, &git, &repo, &guard, &status, &budget)?
+        } else {
+            Vec::new()
+        };
         match file {
             Some((details_id, file_id)) => {
                 // Resolve through the retained query and live-read this file's
@@ -273,6 +328,7 @@ impl Service {
                     head,
                     index,
                     status,
+                    affected: Vec::new(),
                     file: Some(FileResetIdentity {
                         details_id: details_id.to_owned(),
                         file_id: file_id.to_owned(),
@@ -289,14 +345,19 @@ impl Service {
                 head,
                 index,
                 status,
+                affected,
                 file: None,
             }),
         }
     }
 
     /// Re-check one confirmed workspace identity. Any difference or a read
-    /// that cannot be verified stops the write; no step runs.
-    fn verify_workspace_identity(&self, expected: &WorkspaceIdentity, git: &crate::git::GitExec, repo: &Repo, ctx: &ActionCtx) -> Result<(), AppError> {
+    /// that cannot be verified stops the write; no step runs. The exact
+    /// selected operation decides which affected paths must match: a mixed
+    /// reset rewrites only the index, a hard reset rewrites every tracked
+    /// changed path, and clean/stash also bind removal-eligible untracked
+    /// directories.
+    fn verify_workspace_identity(&self, expected: &WorkspaceIdentity, git: &crate::git::GitExec, repo: &Repo, ctx: &ActionCtx, action: &ResolvedAction) -> Result<(), AppError> {
         let budget = Budget::with_duration(ctx.deadline.saturating_duration_since(Instant::now()).min(Duration::from_secs(10)));
         if budget.remaining().is_err() { return Err(error(ErrorCode::Timeout, "动作已超时")); }
         // The exact snapshot HEAD must still be current for every workspace
@@ -314,6 +375,15 @@ impl Service {
         if status != expected.status { return Err(workspace_changed()); }
         let index = read_index_bytes(ctx.reads, git, repo, &budget)?;
         if index != expected.index { return Err(workspace_changed()); }
+        // Compare only the state this exact action/options can reach; the
+        // coarse status and index already refuse any path-set or staged change.
+        let required = workspace_scope(action);
+        if required != WorkspaceScope::None {
+            let current = read_workspace_affected(ctx.reads, git, repo, &guard, &status, &budget)?;
+            let current = workspace_filter(&current, required);
+            let before = workspace_filter(&expected.affected, required);
+            if current != before { return Err(workspace_changed()); }
+        }
         if let Some(file) = &expected.file {
             let current = {
                 let s = self.lock()?;
@@ -446,7 +516,7 @@ impl Service {
             preview.verify(&ctx)?;
         }
         if let Some(expected) = workspace {
-            self.verify_workspace_identity(expected, &git, &repo, &ctx)?;
+            self.verify_workspace_identity(expected, &git, &repo, &ctx, action)?;
         }
         crate::actions::execute(&ctx, action)
     }

@@ -490,6 +490,26 @@ fn tag_details_prefix_child_after_exact_delete_is_repository_changed() {
 }
 
 #[test]
+fn tag_details_reannotation_to_the_same_commit_is_repository_changed() {
+    let t = TestRepo::new(ObjectFormat::Sha1);
+    t.write(b"a", b"a\n");
+    let root = t.commit("root");
+    raw_tag(&t, "v1", &root, "Tag Author", "author@example.invalid", b"ORIGINAL\n");
+    let f = ActionFixture::open(&t);
+    let ref_id = f.ref_id("v1", RefType::Tag);
+    let original = t.oid("refs/tags/v1");
+    // Same peeled commit, but a different retained tag object (new message and
+    // tagger). The old authority must not read the replacement's annotation.
+    raw_tag(&t, "v1", &root, "Other Author", "other@example.invalid", b"REPLACEMENT\n");
+    let replaced = t.oid("refs/tags/v1");
+    assert_ne!(original, replaced);
+    assert_eq!(t.oid("refs/tags/v1^{commit}"), root, "the peeled commit is unchanged");
+    let error = details(&f, &ref_id).unwrap_err();
+    assert_eq!(error.code, ErrorCode::RepositoryChanged, "{}", error.message);
+    assert!(!error.message.is_empty());
+}
+
+#[test]
 fn tag_details_supports_graph_query() {
     let t = TestRepo::new(ObjectFormat::Sha1);
     t.write(b"a", b"a\n");

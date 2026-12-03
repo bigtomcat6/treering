@@ -63,6 +63,7 @@ pub(crate) fn build(
     target: &ContextTarget,
     request: &GraphRequest,
     stale: bool,
+    read_only: bool,
 ) -> Vec<MenuItem> {
     let mut items = match (&target.target, &target.raw_ref) {
         (RowTarget::Commit { .. }, Some(raw)) => ref_menu(graph, target, raw, request),
@@ -71,10 +72,17 @@ pub(crate) fn build(
         (RowTarget::Uncommitted, None) => uncommitted_menu(),
         _ => Vec::new(),
     };
-    if stale {
+    let reason = if stale {
+        Some(copy::GRAPH_STALE.to_string())
+    } else if read_only {
+        Some(copy::READ_ONLY.to_string())
+    } else {
+        None
+    };
+    if let Some(reason) = reason {
         for item in &mut items {
             if matches!(item.command, MenuCommand::Write(_)) && item.disabled_reason.is_none() {
-                item.disabled_reason = Some(copy::GRAPH_STALE.to_string());
+                item.disabled_reason = Some(reason.clone());
             }
         }
     }
@@ -194,7 +202,14 @@ fn commit_menu(graph: &GraphResult, target: &ContextTarget) -> Vec<MenuItem> {
     ));
     items.push(copy(
         copy::MENU_COPY_SUBJECT,
-        CopyKind::Subject(commit.message.clone()),
+        // The escaped display string stays untouched; clipboard copy uses the
+        // exact UTF-8 subject when the original bytes are valid UTF-8.
+        CopyKind::Subject(
+            commit
+                .subject_utf8
+                .clone()
+                .unwrap_or_else(|| commit.message.clone()),
+        ),
     ));
     items
 }
@@ -554,6 +569,7 @@ mod tests {
                 email: "fixture@example.invalid".into(),
                 date: 0,
                 message: "fixture".into(),
+                subject_utf8: Some("fixture".into()),
                 labels: Vec::new(),
                 stash: None,
             }],
@@ -585,7 +601,7 @@ mod tests {
 
     #[test]
     fn commit_menu_covers_write_copy_and_drop() {
-        let items = build(&graph(true), &target(None), &all(), false);
+        let items = build(&graph(true), &target(None), &all(), false, false);
         let labels: Vec<_> = items.iter().map(|item| item.label).collect();
         assert_eq!(
             labels,
@@ -613,7 +629,7 @@ mod tests {
 
     #[test]
     fn stale_graph_disables_only_writes() {
-        let items = build(&graph(true), &target(None), &all(), true);
+        let items = build(&graph(true), &target(None), &all(), true, false);
         for item in &items {
             match &item.command {
                 MenuCommand::Write(_) => assert_eq!(
@@ -626,9 +642,23 @@ mod tests {
     }
 
     #[test]
+    fn read_only_disables_only_writes() {
+        let items = build(&graph(true), &target(None), &all(), false, true);
+        for item in &items {
+            match &item.command {
+                MenuCommand::Write(_) => assert_eq!(
+                    item.disabled_reason.as_deref(),
+                    Some(copy::READ_ONLY)
+                ),
+                _ => assert!(item.disabled_reason.is_none(), "{}", item.label),
+            }
+        }
+    }
+
+    #[test]
     fn current_branch_entries_use_authoritative_head_state() {
         let graph = graph(true);
-        let items = build(&graph, &target(Some(b"refs/heads/main".to_vec())), &all(), false);
+        let items = build(&graph, &target(Some(b"refs/heads/main".to_vec())), &all(), false, false);
         assert_eq!(items[0].disabled_reason.as_deref(), Some(copy::CURRENT_BRANCH_CHECKOUT));
         assert_eq!(items[2].disabled_reason.as_deref(), Some(copy::CURRENT_BRANCH_DELETE));
         assert!(items[1].disabled_reason.is_none(), "rename stays available");
@@ -642,7 +672,7 @@ mod tests {
 
     #[test]
     fn duplicate_tip_detached_head_does_not_disable_branch_actions() {
-        let items = build(&graph(false), &target(Some(b"refs/heads/main".to_vec())), &all(), false);
+        let items = build(&graph(false), &target(Some(b"refs/heads/main".to_vec())), &all(), false, false);
         assert!(items.iter().all(|item| item.disabled_reason.is_none()));
     }
 }

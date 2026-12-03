@@ -186,6 +186,16 @@ pub fn parent_count(ctx: &ActionCtx, oid: &str) -> Result<usize, AppError> {
     Ok(text.split_whitespace().count().saturating_sub(1))
 }
 
+/// True when any commit in `oid..HEAD` is a merge. A plain `git rebase` replay
+/// flattens merge commits, which can silently drop the merge-only portion of
+/// their changes, so a drop spanning one is refused instead.
+pub fn has_merge_after(ctx: &ActionCtx, oid: &str) -> Result<bool, AppError> {
+    let range = format!("{oid}..HEAD");
+    let out = query(ctx, &["rev-list", "--merges", "--max-count=1", &range, "--"], &[])?;
+    if out.status != 0 || !out.stderr.is_empty() { return Err(strict_failed(&out)); }
+    Ok(!out.stdout.trim_ascii().is_empty())
+}
+
 pub fn has_staged_changes(ctx: &ActionCtx) -> Result<bool, AppError> {
     // `diff.external` with `diff.trustExitCode` would run a repository helper
     // even with `--quiet`, and textconv filters are likewise user code.

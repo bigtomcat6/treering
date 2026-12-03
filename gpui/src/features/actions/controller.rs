@@ -616,20 +616,9 @@ impl ActionsController {
         if !self.target_is_current(&target, cx) {
             return;
         }
-        if self
-            .state
-            .read_with(cx, |state, _| state.storage_mode())
-            == crate::app_state::StorageMode::ReadOnly
-        {
-            self.state.update(cx, |state, cx| {
-                state.post_status(
-                    "Actions are disabled while another instance owns the application data directory.",
-                    StatusTone::Info,
-                    cx,
-                );
-            });
-            return;
-        }
+        // Read-only and stale state never suppress the menu itself: copy and
+        // tag-details reads must stay available. Only write entries are disabled
+        // by the builder, and final admission refuses before Git runs.
         let (path, options, displayed, session, repo, core_graph, display_path) =
             self.state.read_with(cx, |state, _| {
                 (
@@ -690,10 +679,14 @@ impl ActionsController {
 
     fn install_menu(&mut self, prepared: std::sync::Arc<PreparedAction>, cx: &mut Context<Self>) {
         let target = prepared.target.clone();
-        let (request, stale) = self.state.read_with(cx, |state, _| {
-            (state.graph_request().clone(), state.graph_stale())
+        let (request, stale, read_only) = self.state.read_with(cx, |state, _| {
+            (
+                state.graph_request().clone(),
+                state.graph_stale(),
+                state.storage_mode() == crate::app_state::StorageMode::ReadOnly,
+            )
         });
-        let items = menu::build(&prepared.graph, &target, &request, stale);
+        let items = menu::build(&prepared.graph, &target, &request, stale, read_only);
         if items.is_empty() {
             return;
         }
@@ -770,8 +763,12 @@ impl ActionsController {
             Ok(local) => local,
             Err(error) => { self.preview_error(error.message, cx); return; }
         };
-        let (request, stale) = self.state.read_with(cx, |state, _| {
-            (state.graph_request().clone(), state.graph_stale())
+        let (request, stale, read_only) = self.state.read_with(cx, |state, _| {
+            (
+                state.graph_request().clone(),
+                state.graph_stale(),
+                state.storage_mode() == crate::app_state::StorageMode::ReadOnly,
+            )
         });
         let reset_file_intent = matches!(local, LocalAction::ResetFileToRevision { .. });
         let item = if reset_file_intent {
@@ -786,7 +783,7 @@ impl ActionsController {
                 disabled_reason: None,
             }
         } else {
-            let item = menu::build(&prepared.graph, &prepared.target, &request, stale).into_iter()
+            let item = menu::build(&prepared.graph, &prepared.target, &request, stale, read_only).into_iter()
                 .find(|item| match &item.command {
                     MenuCommand::Write(action) => std::mem::discriminant(action) == std::mem::discriminant(&local),
                     _ => false,
@@ -853,8 +850,25 @@ impl ActionsController {
         let Some(menu) = self.menu.take() else {
             return;
         };
-        if self.state.read(cx).graph_stale() {
+        // Stale/read-only are reflected as `disabled_reason` on write items by
+        // the builder; re-check here as well because the graph can become stale
+        // while the menu is open. Copy, tag details and branch-filter reads
+        // still dispatch normally.
+        let write_blocked = matches!(&item.command, MenuCommand::Write(_)).then(|| {
+            self.state.read_with(cx, |state, _| {
+                if state.graph_stale() {
+                    Some(crate::app_state::STALE_WRITE_GUIDANCE.to_string())
+                } else if state.storage_mode() == crate::app_state::StorageMode::ReadOnly {
+                    Some(copy::READ_ONLY.to_string())
+                } else {
+                    None
+                }
+            })
+        }).flatten();
+        if let Some(reason) = write_blocked {
             self.menu = Some(menu);
+            self.error = Some(reason);
+            self.phase = Phase::Error;
             cx.notify();
             return;
         }
@@ -1042,6 +1056,11 @@ impl ActionsController {
         }
         if self.state.read(cx).graph_stale() {
             self.error = Some(crate::app_state::STALE_WRITE_GUIDANCE.to_string());
+            cx.notify();
+            return Err(());
+        }
+        if self.state.read(cx).storage_mode() == crate::app_state::StorageMode::ReadOnly {
+            self.error = Some(copy::READ_ONLY.to_string());
             cx.notify();
             return Err(());
         }
@@ -1268,6 +1287,10 @@ impl ActionsController {
             self.set_dialog_error(crate::app_state::STALE_WRITE_GUIDANCE, cx);
             return;
         }
+        if self.state.read(cx).storage_mode() == crate::app_state::StorageMode::ReadOnly {
+            self.set_dialog_error(copy::READ_ONLY, cx);
+            return;
+        }
         if !self.prepared_is_current(&dialog.prepared, cx) {
             self.set_dialog_error(copy::STALE, cx);
             return;
@@ -1475,6 +1498,24 @@ impl ActionsController {
             self.menu = Some(menu);
             return;
         };
+        if matches!(&item.command, MenuCommand::Write(_)) {
+            let blocked = self.state.read_with(cx, |state, _| {
+                if state.graph_stale() {
+                    Some(crate::app_state::STALE_WRITE_GUIDANCE.to_string())
+                } else if state.storage_mode() == crate::app_state::StorageMode::ReadOnly {
+                    Some(copy::READ_ONLY.to_string())
+                } else {
+                    None
+                }
+            });
+            if let Some(reason) = blocked {
+                self.error = Some(reason);
+                self.phase = Phase::Error;
+                self.menu = Some(menu);
+                cx.notify();
+                return;
+            }
+        }
         if item.disabled_reason.is_some() {
             self.error = item.disabled_reason;
             self.phase = Phase::Error;
@@ -2096,11 +2137,25 @@ impl ActionsController {
             .rounded_md()
             .occlude();
         let stale = self.state.read(cx).graph_stale();
+        let read_only = self.state.read(cx).storage_mode() == crate::app_state::StorageMode::ReadOnly;
         if stale {
             list = list.child(dialog_note(crate::app_state::STALE_WRITE_GUIDANCE));
         }
         for (index, item) in menu.items.clone().into_iter().enumerate() {
-            let disabled = item.disabled_reason.clone();
+            // A menu can become stale/read-only while it is open. Overlay the
+            // live reason on write entries only; copy and tag details stay
+            // clickable, and admission still rechecks before any Git step.
+            let disabled = if matches!(item.command, MenuCommand::Write(_)) {
+                if stale {
+                    Some(copy::GRAPH_STALE.to_string())
+                } else if read_only {
+                    Some(copy::READ_ONLY.to_string())
+                } else {
+                    item.disabled_reason.clone()
+                }
+            } else {
+                item.disabled_reason.clone()
+            };
             let target = menu.target.clone();
             let label = item.label;
             let mut entry = div()
@@ -2112,9 +2167,10 @@ impl ActionsController {
                 .flex()
                 .flex_col()
                 .gap_1();
-            if stale {
-                entry = entry.opacity(0.55).child(SharedString::from(label));
-            } else if let Some(reason) = &disabled {
+            // Only entries with a reason (writes while stale/read-only, or a
+            // context-specific precondition) are disabled. Copy and tag-details
+            // remain clickable and are dispatched normally below.
+            if let Some(reason) = &disabled {
                 entry = entry.opacity(0.55).child(SharedString::from(label)).child(
                     div()
                         .text_xs()

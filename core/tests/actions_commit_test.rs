@@ -326,6 +326,39 @@ fn reset_rejects_head_that_only_matches_when_reads_are_mixed() {
 }
 
 #[test]
+fn drop_commit_refuses_when_a_later_commit_in_range_is_a_merge() {
+    let t = TestRepo::new(ObjectFormat::Sha1);
+    t.write(b"a", b"a\n");
+    t.commit("root");
+    t.git(&["branch", "side"]);
+    t.git(&["switch", "-q", "side"]);
+    t.write(b"s", b"side\n");
+    let side = t.commit("side");
+    t.git(&["switch", "-q", "master"]);
+    t.write(b"b", b"b\n");
+    let drop_me = t.commit("drop me");
+    t.write(b"c", b"c\n");
+    t.commit("after");
+    // A merge later in the replay range carries merge-only content; a plain
+    // rebase would flatten it and silently drop what only the merge introduced.
+    t.git(&["merge", "--no-ff", "side", "-m", "merge side"]);
+    assert_eq!(parents(&t, "HEAD"), 2);
+    t.write(b"d", b"d\n");
+    t.commit("tip");
+    let f = ActionFixture::open(&t);
+    let before = t.oid("HEAD");
+    let error = f.run(Action::DropCommit { oid: drop_me.clone() }).unwrap_err();
+    assert_eq!(error.code, ErrorCode::InvalidRequest, "{}", error.message);
+    assert!(error.message.contains("合并提交"), "{}", error.message);
+    assert_eq!(t.oid("HEAD"), before, "a refused drop must not rewrite history");
+    // The side commit is also before the merge, so its replay range still
+    // contains that merge and is refused for the same reason.
+    let error = f.run(Action::DropCommit { oid: side }).unwrap_err();
+    assert_eq!(error.code, ErrorCode::InvalidRequest, "{}", error.message);
+    assert!(error.message.contains("合并提交"), "{}", error.message);
+}
+
+#[test]
 fn unborn_head_rejects_reset_and_drop() {
     let t = TestRepo::new(ObjectFormat::Sha1);
     t.write(b"a", b"a\n");
