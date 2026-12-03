@@ -22,6 +22,6 @@ pub(crate) use controller::{MAX_PROMPT_CHARS, PromptController, prompt_display_t
 
 /// Overlay mount entry point. The coordinated ordered-overlay collection owns
 /// the integration line; this function is the single feature-owned mount.
-pub(super) fn mount(state: Entity<AppState>, _window: &mut Window, cx: &mut App) -> AnyView {
-    cx.new(|cx| PromptController::new(state, cx)).into()
+pub(super) fn mount(state: Entity<AppState>, window: &mut Window, cx: &mut App) -> AnyView {
+    cx.new(|cx| PromptController::new(state, window, cx)).into()
 }

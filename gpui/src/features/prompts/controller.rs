@@ -12,8 +12,9 @@ use gpui::{
     AnyElement, App, ClickEvent, Context, Entity, FocusHandle, IntoElement, KeyDownEvent,
     MouseButton, Render, SharedString, Subscription, Window, div, prelude::*, px, rgb, rgba,
 };
+use treering_core::exec::CancelToken;
 use treering_core::types::{
-    AnswerPromptRequest, AppError, GetPromptRequest, PromptState, PromptViewWire, SecretAnswer,
+    AnswerPromptRequest, AppError, GetPromptRequest, PromptState, SecretAnswer,
 };
 
 use crate::app_state::{AppEvent, AppState, StatusTone};
@@ -40,20 +41,10 @@ pub(crate) struct PromptController {
     /// never displace an answer in flight.
     answer_slot: JobSlot,
     dialog: Option<PromptDialog>,
-    /// At least one `PromptPending` notice has not yet produced a dialog.
-    pending_notice: bool,
-    /// Exact prompt id announced by the queued notice. The broker assigns
-    /// `prompt_{generation}`, so teardown never settles a newer prompt.
-    pending_prompt_id: Option<String>,
-    /// Exact session/repository identity captured when the notice arrived. A
-    /// close before the fetch delivers still settles only this generation.
-    pending_stamp: Option<SessionStamp>,
-    /// Identity captured for the fetch currently running, so teardown can
-    /// settle the prompt even when its result never reaches the UI.
-    fetch_stamp: Option<SessionStamp>,
-    fetch_prompt_id: Option<String>,
-    requesting: bool,
-    answering: bool,
+    queued: Option<PromptIdentity>,
+    fetching: Option<PromptIdentity>,
+    settling: Option<PromptIdentity>,
+    closed: bool,
     next_request: u64,
     focus_handle: FocusHandle,
     ok_focus: FocusHandle,
@@ -69,17 +60,41 @@ pub(crate) struct PromptController {
     /// with a notice queued behind answer delivery can be exercised deterministically.
     #[cfg(debug_assertions)]
     fetch_held_for_test: bool,
+    #[cfg(test)]
+    pub(crate) before_fetch: Option<Box<dyn FnOnce() + Send>>,
+    #[cfg(test)]
+    pub(crate) before_answer: Option<Box<dyn FnOnce() + Send>>,
     _event_subscription: Subscription,
     _state_observer: Subscription,
+    _window_closed: Subscription,
 }
 
 struct PromptDialog {
-    prompt_id: String,
-    action_request_id: String,
+    identity: PromptIdentity,
     text: String,
     secret: bool,
     field: PromptField,
+}
+
+#[derive(Clone)]
+struct PromptIdentity {
     stamp: SessionStamp,
+    generation: u64,
+    action_request_id: Option<String>,
+}
+
+impl PromptIdentity {
+    fn prompt_id(&self) -> String { format!("prompt_{}", self.generation) }
+
+    fn request(&self, request_id: String, answer: Option<SecretAnswer>) -> AnswerPromptRequest {
+        AnswerPromptRequest {
+            request_id,
+            prompt_id: self.prompt_id(),
+            answer,
+            repo_id: self.stamp.repo_id.clone(),
+            action_request_id: self.action_request_id.clone(),
+        }
+    }
 }
 
 enum PromptField {
@@ -168,15 +183,24 @@ impl SessionStamp {
 }
 
 impl PromptController {
-    pub(crate) fn new(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
+    pub(crate) fn new(state: Entity<AppState>, window: &Window, cx: &mut Context<Self>) -> Self {
         let jobs = state.read(cx).jobs();
+        let window = window.window_handle();
+        let controller = cx.entity().downgrade();
+        let window_closed = cx.on_window_closed(move |cx| {
+            if !cx.windows().contains(&window) {
+                let _ = controller.update(cx, |this, _| this.close());
+            }
+        });
         let event_subscription = cx.subscribe(&state, |this, _state, event: &AppEvent, cx| {
+            if this.closed { return; }
             if let AppEvent::PromptPending { generation } = event {
-                this.pending_notice = true;
-                this.pending_prompt_id = Some(format!("prompt_{generation}"));
-                this.pending_stamp = this
-                    .state
-                    .read_with(cx, |state, _| SessionStamp::capture(state));
+                let Some(stamp) = this.state.read_with(cx, |state, _| SessionStamp::capture(state)) else { return; };
+                // Production grants always belong to a repository. Don't use
+                // the legacy unscoped read from a window without a binding.
+                if stamp.repo_id.is_none() && !cfg!(test) { return; }
+                if this.queued.as_ref().is_some_and(|queued| queued.generation > *generation) { return; }
+                this.queued = Some(PromptIdentity { stamp, generation: *generation, action_request_id: None });
                 this.maybe_request(cx);
             }
         });
@@ -184,7 +208,7 @@ impl PromptController {
             let stale = this
                 .dialog
                 .as_ref()
-                .is_some_and(|dialog| !dialog.stamp.is_live(&state.read(cx)));
+                .is_some_and(|dialog| !dialog.identity.stamp.is_live(&state.read(cx)));
             if stale {
                 let dialog = this.dialog.take().expect("dialog checked");
                 this.defer_status(
@@ -192,14 +216,12 @@ impl PromptController {
                     StatusTone::Info,
                     cx,
                 );
-                this.cancel_prompt(
-                    dialog.stamp,
-                    dialog.prompt_id,
-                    dialog.action_request_id,
-                    cx,
-                );
+                this.start_answer(dialog.identity, None, cx);
                 this.restore_focus_pending = true;
                 cx.notify();
+            }
+            if this.settling.as_ref().is_some_and(|prompt| !prompt.stamp.is_live(&state.read(cx))) {
+                this.answer_slot.request_cancel();
             }
         });
         Self {
@@ -208,13 +230,10 @@ impl PromptController {
             fetch_slot: JobSlot::default(),
             answer_slot: JobSlot::default(),
             dialog: None,
-            pending_notice: false,
-            pending_prompt_id: None,
-            pending_stamp: None,
-            fetch_stamp: None,
-            fetch_prompt_id: None,
-            requesting: false,
-            answering: false,
+            queued: None,
+            fetching: None,
+            settling: None,
+            closed: false,
             next_request: 0,
             focus_handle: cx.focus_handle(),
             ok_focus: cx.focus_handle(),
@@ -227,8 +246,13 @@ impl PromptController {
             last_secret_zeroed: None,
             #[cfg(debug_assertions)]
             fetch_held_for_test: false,
+            #[cfg(test)]
+            before_fetch: None,
+            #[cfg(test)]
+            before_answer: None,
             _event_subscription: event_subscription,
             _state_observer: state_observer,
+            _window_closed: window_closed,
         }
     }
 
@@ -241,84 +265,53 @@ impl PromptController {
     /// is in flight. The next prompt is fetched only after the previous answer
     /// settled, so two prompts can never overlap.
     fn maybe_request(&mut self, cx: &mut Context<Self>) {
-        if !self.pending_notice || self.dialog.is_some() || self.requesting || self.answering {
+        if self.closed || self.dialog.is_some() || self.fetching.is_some() || self.settling.is_some() {
             return;
         }
         #[cfg(debug_assertions)]
         if self.fetch_held_for_test {
             return;
         }
-        let stamp = self.pending_stamp.take().or_else(|| {
-            self.state
-                .read_with(cx, |state, _| SessionStamp::capture(state))
-        });
-        let Some(stamp) = stamp else {
-            self.pending_notice = false;
-            self.post_status(
-                "Credential prompts are unavailable because no application session is open.",
-                StatusTone::Info,
-                cx,
-            );
-            return;
-        };
-        self.pending_notice = false;
-        self.requesting = true;
-        self.fetch_stamp = Some(stamp.clone());
-        self.fetch_prompt_id = self.pending_prompt_id.take();
-        let expected_prompt_id = self.fetch_prompt_id.clone();
+        let Some(identity) = self.queued.take() else { return; };
+        let worker_session = identity.stamp.session.clone();
+        let repo_id = identity.stamp.repo_id.clone();
+        self.fetching = Some(identity);
         let request_id = self.next_request("prompt-get");
-        let worker_session = stamp.session.clone();
-        let repo_id = stamp.repo_id.clone();
-        let delivery_stamp = stamp.clone();
+        #[cfg(test)]
+        let before_fetch = self.before_fetch.take();
         self.fetch_slot.start(
             &self.jobs,
             cx,
             move |_| {
+                #[cfg(test)]
+                if let Some(wait) = before_fetch { wait(); }
                 worker_session.service().get_prompt(GetPromptRequest {
                     request_id,
                     repo_id,
                 })
             },
-            move |this, result, cx| {
-                this.on_prompt_result(delivery_stamp, expected_prompt_id, result, cx)
-            },
+            Self::on_prompt_result,
         );
     }
 
     fn on_prompt_result(
         &mut self,
-        stamp: SessionStamp,
-        expected_prompt_id: Option<String>,
         result: Result<Result<PromptState, AppError>, JobError>,
         cx: &mut Context<Self>,
     ) {
-        self.requesting = false;
-        self.fetch_stamp = None;
-        self.fetch_prompt_id = None;
-        let live = self.state.read_with(cx, |state, _| stamp.is_live(state));
+        let Some(mut identity) = self.fetching.take() else { return; };
+        let live = self.state.read_with(cx, |state, _| identity.stamp.is_live(state));
         if !live {
-            // A prompt fetched for a replaced session/repository must never be
-            // shown. Cancel only the prompt that belongs to the exact action,
-            // repository and announced generation that this fetch was for.
-            if let Ok(Ok(PromptState {
-                prompt: Some(prompt),
-            })) = result
-            {
-                if expected_prompt_id.as_deref().is_none_or(|expected| expected == prompt.prompt_id) {
-                    self.cancel_prompt(stamp, prompt.prompt_id, prompt.action_request_id, cx);
-                }
-            }
+            cancel_in_background([identity]);
             self.maybe_request(cx);
             return;
         }
         match result {
             Ok(Ok(PromptState { prompt })) => {
                 if let Some(prompt) = prompt {
-                    let expected = expected_prompt_id
-                        .as_deref()
-                        .is_none_or(|expected| expected == prompt.prompt_id);
-                    if expected && self.dialog.is_none() {
-                        self.open_dialog(prompt, stamp, cx);
+                    if prompt.prompt_id == identity.prompt_id() && self.dialog.is_none() {
+                        identity.action_request_id = Some(prompt.action_request_id);
+                        self.open_dialog(identity, &prompt.text, prompt.secret, cx);
                     }
                 }
             }
@@ -343,13 +336,7 @@ impl PromptController {
         self.maybe_request(cx);
         cx.notify();
     }
-    fn open_dialog(&mut self, prompt: PromptViewWire, stamp: SessionStamp, cx: &mut Context<Self>) {
-        let PromptViewWire {
-            prompt_id,
-            action_request_id,
-            text,
-            secret,
-        } = prompt;
+    fn open_dialog(&mut self, identity: PromptIdentity, text: &str, secret: bool, cx: &mut Context<Self>) {
         let field = if secret {
             PromptField::Secret(
                 cx.new(|cx| SecretInput::new("Answer", "treering-prompt-secret-input", cx)),
@@ -360,12 +347,10 @@ impl PromptController {
             }))
         };
         self.dialog = Some(PromptDialog {
-            prompt_id,
-            action_request_id,
-            text: prompt_display_text(&text),
+            identity,
+            text: prompt_display_text(text),
             secret,
             field,
-            stamp,
         });
         self.inline_error = None;
         self.focus_input_pending = true;
@@ -376,18 +361,13 @@ impl PromptController {
         let Some(dialog) = self.dialog.take() else {
             return;
         };
-        if !dialog.stamp.is_live(&self.state.read(cx)) {
+        if !dialog.identity.stamp.is_live(&self.state.read(cx)) {
             self.post_status(
                 "The repository changed; the credential prompt was cancelled.",
                 StatusTone::Info,
                 cx,
             );
-            self.cancel_prompt(
-                dialog.stamp,
-                dialog.prompt_id,
-                dialog.action_request_id,
-                cx,
-            );
+            self.start_answer(dialog.identity, None, cx);
             self.restore_focus(window);
             cx.notify();
             return;
@@ -406,31 +386,9 @@ impl PromptController {
         {
             self.last_secret_zeroed = dialog.field.secret_buffer_zeroed(cx);
         }
-        self.answering = true;
         self.inline_error = None;
         self.restore_focus(window);
-        let request_id = self.next_request("prompt-answer");
-        let stamp = dialog.stamp.clone();
-        let delivery_stamp = stamp.clone();
-        let prompt_id = dialog.prompt_id;
-        let action_request_id = dialog.action_request_id;
-        let repo_id = stamp.repo_id.clone();
-        self.answer_slot.start(
-            &self.jobs,
-            cx,
-            move |_| {
-                let request = AnswerPromptRequest {
-                    request_id,
-                    prompt_id,
-                    answer: Some(answer),
-                    repo_id,
-                    action_request_id: Some(action_request_id),
-                };
-                stamp.session.service().answer_prompt(request)
-            },
-            move |this, result, cx| this.on_answer_result(delivery_stamp, result, cx),
-        );
-        cx.notify();
+        self.start_answer(dialog.identity, Some(answer), cx);
     }
 
     fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -439,12 +397,7 @@ impl PromptController {
         };
         self.inline_error = None;
         self.restore_focus(window);
-        self.cancel_prompt(
-            dialog.stamp,
-            dialog.prompt_id,
-            dialog.action_request_id,
-            cx,
-        );
+        self.start_answer(dialog.identity, None, cx);
         self.post_status(
             "Credential prompt cancelled; the operation that needed it will fail.",
             StatusTone::Info,
@@ -452,46 +405,40 @@ impl PromptController {
         );
     }
 
-    /// Answer a prompt without a user value (Cancel, repository change, or a
-    /// stale fetched prompt). The answer is delivered on the answer worker, so
-    /// no core call runs on the UI thread.
-    fn cancel_prompt(
+    fn start_answer(
         &mut self,
-        stamp: SessionStamp,
-        prompt_id: String,
-        action_request_id: String,
+        identity: PromptIdentity,
+        answer: Option<SecretAnswer>,
         cx: &mut Context<Self>,
     ) {
-        self.answering = true;
-        let request_id = self.next_request("prompt-cancel");
-        let delivery_stamp = stamp.clone();
-        let repo_id = stamp.repo_id.clone();
+        let request = identity.request(self.next_request("prompt-answer"), answer);
+        let session = identity.stamp.session.clone();
+        self.settling = Some(identity);
+        #[cfg(test)]
+        let before_answer = self.before_answer.take();
         self.answer_slot.start(
             &self.jobs,
             cx,
-            move |_| {
-                let request = AnswerPromptRequest {
-                    request_id,
-                    prompt_id,
-                    answer: None,
-                    repo_id,
-                    action_request_id: Some(action_request_id),
-                };
-                stamp.session.service().answer_prompt(request)
+            move |cancel| {
+                #[cfg(test)]
+                if let Some(wait) = before_answer { wait(); }
+                session.service().answer_prompt_cancellable(request, cancel)
             },
-            move |this, result, cx| this.on_answer_result(delivery_stamp, result, cx),
+            Self::on_answer_result,
         );
         cx.notify();
     }
 
     fn on_answer_result(
         &mut self,
-        stamp: SessionStamp,
         result: Result<Result<treering_core::types::AnswerPromptResult, AppError>, JobError>,
         cx: &mut Context<Self>,
     ) {
-        self.answering = false;
-        let live = self.state.read_with(cx, |state, _| stamp.is_live(state));
+        let Some(identity) = self.settling.take() else { return; };
+        let live = self.state.read_with(cx, |state, _| identity.stamp.is_live(state));
+        if !matches!(&result, Ok(Ok(result)) if result.accepted) {
+            cancel_in_background([identity]);
+        }
         match result {
             Ok(Ok(result)) if !result.accepted => {
                 self.post_status(
@@ -715,15 +662,15 @@ impl PromptController {
     /// Test-only, non-secret summary of the visible prompt: identity and the
     /// sanitized display text, never the answer or the field contents.
     #[cfg(debug_assertions)]
-    pub(crate) fn prompt_id(&self) -> Option<&str> {
-        self.dialog.as_ref().map(|dialog| dialog.prompt_id.as_str())
+    pub(crate) fn prompt_id(&self) -> Option<String> {
+        self.dialog.as_ref().map(|dialog| dialog.identity.prompt_id())
     }
 
     #[cfg(debug_assertions)]
     pub(crate) fn action_request_id(&self) -> Option<&str> {
         self.dialog
             .as_ref()
-            .map(|dialog| dialog.action_request_id.as_str())
+            .and_then(|dialog| dialog.identity.action_request_id.as_deref())
     }
 
     #[cfg(debug_assertions)]
@@ -779,93 +726,41 @@ impl Render for PromptController {
     }
 }
 
-impl Drop for PromptController {
-    fn drop(&mut self) {
-        // Closing the window owns an outstanding prompt just like Cancel. The
-        // entity has no Context at release time, so teardown runs on short-lived
-        // workers instead of the window's JobSlots (which may already be
-        // shutting down).
-        let dialog = self.dialog.take();
-        let cleanup = self
-            .fetch_stamp
-            .take()
-            .zip(self.fetch_prompt_id.take())
-            .or_else(|| self.pending_stamp.take().zip(self.pending_prompt_id.take()));
-        self.fetch_slot.invalidate();
+impl PromptController {
+    fn close(&mut self) {
+        self.closed = true;
+        // Veto a submitted secret before starting asynchronous settlement.
         self.answer_slot.invalidate();
-        if let Some(dialog) = dialog {
-            cancel_in_background(
-                dialog.stamp.session.clone(),
-                dialog.stamp.repo_id.clone(),
-                dialog.action_request_id,
-                dialog.prompt_id,
-            );
-        }
-        // A notice may be queued while an answer is being delivered, or a fetch
-        // may still be in flight. Read the one pending prompt for exactly this
-        // captured repository/generation and cancel it; an exact id/action
-        // mismatch leaves another owner's prompt untouched.
-        if let Some((stamp, prompt_id)) = cleanup {
-            cancel_pending_in_background(stamp.session.clone(), stamp.repo_id.clone(), prompt_id);
-        }
+        self.fetch_slot.invalidate();
+        cancel_in_background([
+            self.dialog.take().map(|dialog| dialog.identity),
+            self.settling.take(),
+            self.fetching.take(),
+            self.queued.take(),
+        ].into_iter().flatten());
     }
 }
 
-fn cancel_in_background(
-    session: Arc<CoreSession>,
-    repo_id: Option<String>,
-    action_request_id: String,
-    prompt_id: String,
-) {
-    let _ = std::thread::Builder::new()
-        .name("treering-prompt-cancel".into())
-        .spawn(move || {
-            let _ = session.service().answer_prompt(AnswerPromptRequest {
-                request_id: "prompt-close".into(),
-                prompt_id,
-                answer: None,
-                repo_id,
-                action_request_id: Some(action_request_id),
-            });
-        });
+impl Drop for PromptController {
+    fn drop(&mut self) { self.close(); }
 }
 
-/// Settle a prompt whose fetch never reached the UI. The read is scoped to the
-/// captured repository and announced generation; the follow-up cancel carries
-/// the exact prompt and owning action, so it cannot disturb another owner's
-/// prompt or a newer prompt for the same action.
-fn cancel_pending_in_background(
-    session: Arc<CoreSession>,
-    repo_id: Option<String>,
-    expected_prompt_id: String,
-) {
-    let _ = std::thread::Builder::new()
-        .name("treering-prompt-cancel-fetch".into())
-        .spawn(move || {
-            let service = session.service();
-            let state = service
-                .get_prompt(GetPromptRequest {
-                    request_id: "prompt-close-read".into(),
-                    repo_id: repo_id.clone(),
-                })
-                .unwrap_or(PromptState { prompt: None });
-            let PromptState {
-                prompt: Some(prompt),
-            } = state
-            else {
-                return;
-            };
-            if prompt.prompt_id != expected_prompt_id {
-                return;
-            }
-            let _ = service.answer_prompt(AnswerPromptRequest {
-                request_id: "prompt-close".into(),
-                prompt_id: prompt.prompt_id,
-                answer: None,
-                repo_id,
-                action_request_id: Some(prompt.action_request_id),
+fn cancel_in_background(prompts: impl IntoIterator<Item = PromptIdentity>) {
+    let mut seen = std::collections::HashSet::new();
+    for prompt in prompts {
+        if !seen.insert((prompt.stamp.session_ptr, prompt.stamp.repo_id.clone(), prompt.generation)) {
+            continue;
+        }
+        // The window's JobSlots may already be shut down. Each identity
+        // settles independently without waiting for a different fetch or owner.
+        let _ = std::thread::Builder::new()
+            .name("treering-prompt-cancel".into())
+            .spawn(move || {
+                let _ = prompt.stamp.session.service().answer_prompt_cancellable(
+                    prompt.request("prompt-close".into(), None), CancelToken::new(),
+                );
             });
-        });
+    }
 }
 
 /// Validate a credential answer before it leaves the UI. Digest newlines and

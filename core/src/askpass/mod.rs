@@ -10,12 +10,13 @@ use std::{
         net::{UnixListener, UnixStream},
     },
     path::{Path, PathBuf},
-    sync::{Arc, Condvar, Mutex, MutexGuard},
+    sync::{Arc, Condvar, Mutex, MutexGuard, atomic::{AtomicU64, Ordering}},
     thread::JoinHandle,
     time::{Duration, Instant},
 };
 
 use crate::{
+    exec::CancelToken,
     notice::{Notice, Notifier},
     sys,
     types::{AppError, ErrorCode, MAX_SAFE_INTEGER, SecretAnswer},
@@ -28,6 +29,8 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const ACCEPT_STOP_TIMEOUT: Duration = Duration::from_millis(500);
 const SOCKET_PATH_LIMIT: usize = 100;
 const DIR_PREFIX: &str = "treering-askpass-";
+// Notices and legacy answers carry only a prompt ID, even across broker replacement.
+static NEXT_PROMPT: AtomicU64 = AtomicU64::new(1);
 
 pub struct AskpassBroker { inner: Arc<Inner> }
 pub struct AskpassGrant { inner: Arc<Inner>, token: String, env: Vec<(OsString, OsString)> }
@@ -46,8 +49,18 @@ pub struct PromptView {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PromptOwner {
     pub action_request_id: String,
-    pub repo_id: Option<String>,
+    pub scope: Option<ActionScope>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ActionScope {
+    pub repo_id: String,
     pub epoch: u64,
+    pub slot: u64,
+}
+
+impl PromptOwner {
+    pub(crate) fn repo_id(&self) -> Option<&str> { self.scope.as_ref().map(|scope| scope.repo_id.as_str()) }
 }
 
 /// One authorized action. Only the newest grant can be active; dropping it
@@ -67,7 +80,14 @@ struct State {
     active: Option<Active>,
     pending: Option<Pending>,
     replies: HashMap<String, BrokerReply>,
-    next_prompt: u64,
+}
+
+impl State {
+    fn live_prompt(&self) -> Option<&Pending> {
+        let pending = self.pending.as_ref()?;
+        let active = self.active.as_ref()?;
+        (!self.closed && active.owner == pending.owner && tokens_equal(&active.token, &pending.token)).then_some(pending)
+    }
 }
 
 struct Inner {
@@ -131,8 +151,8 @@ impl Inner {
         if !tokens_equal(&active.token, &request.token) { return None; }
         let token = active.token.clone();
         let owner = active.owner.clone();
-        let number = state.next_prompt.checked_add(1).filter(|n| *n <= MAX_SAFE_INTEGER as u64)?;
-        state.next_prompt = number;
+        let number = NEXT_PROMPT.fetch_update(Ordering::Relaxed, Ordering::Relaxed,
+            |number| (number <= MAX_SAFE_INTEGER as u64).then(|| number + 1)).ok()?;
         let prompt_id = format!("prompt_{number}");
         state.pending = Some(Pending {
             prompt_id: prompt_id.clone(),
@@ -160,11 +180,17 @@ impl Inner {
 
     fn revoke(&self, token: &str) {
         let mut state = self.lock();
-        if state.active.as_ref().is_some_and(|active| tokens_equal(&active.token, token)) { state.active = None; }
-        if let Some(pending) = state.pending.take_if(|pending| tokens_equal(&pending.token, token)) {
+        self.revoke_if(&mut state, |active| tokens_equal(&active.token, token));
+    }
+
+    fn revoke_if(&self, state: &mut State, matches: impl FnOnce(&Active) -> bool) -> bool {
+        let Some(active) = state.active.take_if(|active| matches(active)) else { return false; };
+        if let Some(pending) = state.pending.take_if(|pending| tokens_equal(&pending.token, &active.token)) {
             state.replies.insert(pending.prompt_id, BrokerReply::Cancel);
             self.wake.notify_all();
+            return true;
         }
+        false
     }
 
     fn shutdown(&self) {
@@ -263,7 +289,7 @@ impl AskpassBroker {
             socket,
             helper,
             notifier,
-            state: Mutex::new(State { closed: false, active: None, pending: None, replies: HashMap::new(), next_prompt: 0 }),
+            state: Mutex::new(State { closed: false, active: None, pending: None, replies: HashMap::new() }),
             wake: Condvar::new(),
             accept: Mutex::new(None),
         });
@@ -283,16 +309,16 @@ impl AskpassBroker {
     }
 
     pub fn grant(&self, action_request_id: &str) -> Result<AskpassGrant, AppError> {
-        self.grant_inner(action_request_id, None, 0)
+        self.grant_inner(action_request_id, None)
     }
 
     /// Grant bound to the exact repository and session epoch that owns the
     /// action. The broker keeps this identity and requires it on every answer.
-    pub(crate) fn grant_scoped(&self, action_request_id: &str, repo_id: &str, epoch: u64) -> Result<AskpassGrant, AppError> {
-        self.grant_inner(action_request_id, Some(repo_id.to_owned()), epoch)
+    pub(crate) fn grant_scoped(&self, action_request_id: &str, repo_id: &str, epoch: u64, slot: u64) -> Result<AskpassGrant, AppError> {
+        self.grant_inner(action_request_id, Some(ActionScope { repo_id: repo_id.to_owned(), epoch, slot }))
     }
 
-    fn grant_inner(&self, action_request_id: &str, repo_id: Option<String>, epoch: u64) -> Result<AskpassGrant, AppError> {
+    fn grant_inner(&self, action_request_id: &str, scope: Option<ActionScope>) -> Result<AskpassGrant, AppError> {
         let token = sys::random_hex(32).map_err(|_| unavailable())?;
         {
             let mut state = self.inner.lock();
@@ -300,7 +326,7 @@ impl AskpassBroker {
             if state.active.is_some() { return Err(AppError::new("", ErrorCode::Busy, "已有凭据提示正在进行", false)); }
             state.active = Some(Active {
                 token: token.clone(),
-                owner: PromptOwner { action_request_id: action_request_id.to_owned(), repo_id, epoch },
+                owner: PromptOwner { action_request_id: action_request_id.to_owned(), scope },
             });
         }
         let helper = self.inner.helper.as_os_str().to_owned();
@@ -316,8 +342,12 @@ impl AskpassBroker {
     }
 
     pub fn pending(&self) -> Option<PromptView> {
+        self.pending_if(|_| true)
+    }
+
+    pub(crate) fn pending_if(&self, check: impl FnOnce(&PromptOwner) -> bool) -> Option<PromptView> {
         let state = self.inner.lock();
-        state.pending.as_ref().map(|pending| PromptView {
+        state.live_prompt().filter(|pending| check(&pending.owner)).map(|pending| PromptView {
             prompt_id: pending.prompt_id.clone(),
             action_request_id: pending.owner.action_request_id.clone(),
             text: pending.text.clone(),
@@ -325,32 +355,26 @@ impl AskpassBroker {
         })
     }
 
-    pub(crate) fn pending_owner(&self) -> Option<PromptOwner> {
-        let state = self.inner.lock();
-        state.pending.as_ref().map(|pending| pending.owner.clone())
-    }
-
     /// Answer by prompt id alone, for direct broker callers and tests. Service
     /// callers use [`Self::answer_checked`] with the recorded owner identity.
     pub fn answer(&self, prompt_id: &str, answer: Option<SecretAnswer>) -> Result<bool, AppError> {
-        let (action_request_id, repo_id) = {
-            let state = self.inner.lock();
-            let Some(pending) = state.pending.as_ref().filter(|pending| pending.prompt_id == prompt_id) else { return Ok(false); };
-            (pending.owner.action_request_id.clone(), pending.owner.repo_id.clone())
-        };
-        self.answer_checked(prompt_id, &action_request_id, repo_id.as_deref(), answer)
+        self.answer_if(prompt_id, answer, None, |_| true)
     }
 
     /// Accept only when the prompt id, owning action and repository all match
     /// the pending prompt. A rejected answer is dropped (and zeroized) without
     /// touching the pending prompt.
     pub fn answer_checked(&self, prompt_id: &str, action_request_id: &str, repo_id: Option<&str>, answer: Option<SecretAnswer>) -> Result<bool, AppError> {
+        self.answer_if(prompt_id, answer, None, |owner| owner.action_request_id == action_request_id && owner.repo_id() == repo_id)
+    }
+
+    pub(crate) fn answer_if(&self, prompt_id: &str, answer: Option<SecretAnswer>, cancel: Option<&CancelToken>, check: impl FnOnce(&PromptOwner) -> bool) -> Result<bool, AppError> {
         if let Some(answer) = answer.as_ref() { validate_answer(answer.as_str())?; }
         let mut state = self.inner.lock();
-        if state.closed { return Ok(false); }
-        if !state.pending.as_ref().is_some_and(|pending| pending.prompt_id == prompt_id
-            && pending.owner.action_request_id == action_request_id
-            && pending.owner.repo_id.as_deref() == repo_id) { return Ok(false); }
+        if !state.live_prompt().is_some_and(|pending| pending.prompt_id == prompt_id && check(&pending.owner)) { return Ok(false); }
+        // Acceptance linearizes here under the broker lock. A worker cancellation
+        // ordered before this load vetoes the answer; after it, the answer may be sent.
+        if cancel.is_some_and(CancelToken::is_cancelled) { return Ok(false); }
         let pending = state.pending.take().expect("checked pending");
         let response = match answer { Some(answer) => BrokerReply::Answer(answer), None => BrokerReply::Cancel };
         state.replies.insert(pending.prompt_id, response);
@@ -358,17 +382,8 @@ impl AskpassBroker {
         Ok(true)
     }
 
-    pub fn cancel_for(&self, action_request_id: &str) -> bool {
-        let mut state = self.inner.lock();
-        if state.closed { return false; }
-        // A cancelled action must not accept the prompt a still-running helper
-        // sends after cancellation, so revoke its grant as well as any pending
-        // prompt.
-        if state.active.as_ref().is_some_and(|active| active.owner.action_request_id == action_request_id) { state.active = None; }
-        let Some(pending) = state.pending.take_if(|pending| pending.owner.action_request_id == action_request_id) else { return false; };
-        state.replies.insert(pending.prompt_id, BrokerReply::Cancel);
-        self.inner.wake.notify_all();
-        true
+    pub(crate) fn cancel_for_slot(&self, slot: u64) -> bool {
+        self.inner.revoke_if(&mut self.inner.lock(), |active| active.owner.scope.as_ref().is_some_and(|scope| scope.slot == slot))
     }
 
     pub fn socket_dir(&self) -> &Path { &self.inner.dir }
@@ -473,9 +488,9 @@ mod tests {
         BrokerReply::decode(&line).expect("broker reply")
     }
 
-    fn prompt_notice(rx: &Receiver<Notice>) -> u64 {
+    fn prompt_notice(rx: &Receiver<Notice>) -> String {
         match rx.recv_timeout(WAIT).unwrap() {
-            Notice::PromptPending(n) => n,
+            Notice::PromptPending(n) => format!("prompt_{n}"),
             other => panic!("expected prompt notice, got {other:?}"),
         }
     }
@@ -504,24 +519,25 @@ mod tests {
         let token = token_of(&grant);
         let mut first = connect(&broker);
         send(&mut first, &token, "Password for 'https://x':");
-        assert_eq!(prompt_notice(&rx), 1);
+        let first_id = prompt_notice(&rx);
         let view = broker.pending().expect("pending prompt");
-        assert_eq!(view.prompt_id, "prompt_1");
+        assert_eq!(view.prompt_id, first_id);
         assert_eq!(view.action_request_id, "act");
         assert_eq!(view.text, "Password for 'https://x':");
         assert!(view.secret);
-        assert!(broker.answer("prompt_1", Some(SecretAnswer::new("x".into()))).unwrap());
+        assert!(broker.answer(&first_id, Some(SecretAnswer::new("x".into()))).unwrap());
         assert_eq!(reply(&mut first), BrokerReply::Answer(SecretAnswer::new("x".into())));
         assert!(broker.pending().is_none());
 
         let mut second = connect(&broker);
         send(&mut second, &token, "Username for 'https://x':");
-        assert_eq!(prompt_notice(&rx), 2);
+        let second_id = prompt_notice(&rx);
         let view = broker.pending().expect("second pending prompt");
-        assert_eq!(view.prompt_id, "prompt_2");
+        assert_ne!(first_id, second_id);
+        assert_eq!(view.prompt_id, second_id);
         assert_eq!(view.action_request_id, "act");
         assert!(!view.secret);
-        assert!(broker.answer("prompt_2", Some(SecretAnswer::new("u".into()))).unwrap());
+        assert!(broker.answer(&second_id, Some(SecretAnswer::new("u".into()))).unwrap());
         assert_eq!(reply(&mut second), BrokerReply::Answer(SecretAnswer::new("u".into())));
         assert!(broker.pending().is_none());
         drop(grant);
@@ -536,8 +552,8 @@ mod tests {
         let token = token_of(&grant);
         let mut stream = connect(&broker);
         send(&mut stream, &token, "Password:");
-        assert_eq!(prompt_notice(&rx), 1);
-        assert!(broker.answer("prompt_1", None).unwrap());
+        let id = prompt_notice(&rx);
+        assert!(broker.answer(&id, None).unwrap());
         assert_eq!(reply(&mut stream), BrokerReply::Cancel);
         assert!(broker.pending().is_none());
         drop(grant);
@@ -602,13 +618,13 @@ mod tests {
             let token = token_of(&grant);
             let mut first = connect(&broker);
             send(&mut first, &token, "Password:");
-            assert_eq!(prompt_notice(&rx), 1);
+            let id = prompt_notice(&rx);
             let mut second = connect(&broker);
             send(&mut second, &token, "Password again:");
             assert_eq!(reply(&mut second), BrokerReply::Cancel);
-            assert_eq!(broker.pending().unwrap().prompt_id, "prompt_1");
+            assert_eq!(broker.pending().unwrap().prompt_id, id);
             assert!(rx.try_recv().is_err());
-            assert!(broker.answer("prompt_1", None).unwrap());
+            assert!(broker.answer(&id, None).unwrap());
             assert_eq!(reply(&mut first), BrokerReply::Cancel);
             assert!(broker.pending().is_none());
             drop(grant);
@@ -625,10 +641,10 @@ mod tests {
         let text = "x".repeat(MAX_TEXT);
         let mut stream = connect(&broker);
         send(&mut stream, &token, &text);
-        assert_eq!(prompt_notice(&rx), 1);
+        let id = prompt_notice(&rx);
         let view = broker.pending().expect("maximum-size prompt");
         assert_eq!(view.text.len(), MAX_TEXT);
-        assert!(broker.answer("prompt_1", None).unwrap());
+        assert!(broker.answer(&id, None).unwrap());
         assert_eq!(reply(&mut stream), BrokerReply::Cancel);
         drop(grant);
         broker.shutdown();
@@ -638,24 +654,27 @@ mod tests {
     fn grant_drop_cancels_pending() {
         let t = TestRepo::empty();
         let (broker, rx) = start(&t);
-        let grant = broker.grant("act").unwrap();
+        let grant = broker.grant_scoped("act", "repo_9", 7, 1).unwrap();
         let token = token_of(&grant);
         let mut first = connect(&broker);
         send(&mut first, &token, "Password:");
-        assert_eq!(prompt_notice(&rx), 1);
+        let first_id = prompt_notice(&rx);
         drop(grant);
         assert_eq!(reply(&mut first), BrokerReply::Cancel);
         assert!(broker.pending().is_none());
 
-        let grant = broker.grant("act").unwrap();
+        let grant = broker.grant_scoped("act", "repo_9", 7, 2).unwrap();
         let token = token_of(&grant);
         let mut second = connect(&broker);
         send(&mut second, &token, "Password:");
-        assert_eq!(prompt_notice(&rx), 2);
-        assert!(broker.cancel_for("act"));
+        let second_id = prompt_notice(&rx);
+        assert!(!broker.cancel_for_slot(1), "an old slot cannot revoke a reused action ID");
+        assert!(!broker.answer_checked(&first_id, "act", Some("repo_9"), None).unwrap());
+        assert_eq!(broker.pending().unwrap().prompt_id, second_id);
+        assert!(broker.cancel_for_slot(2));
         assert_eq!(reply(&mut second), BrokerReply::Cancel);
         assert!(broker.pending().is_none());
-        assert!(!broker.cancel_for("act"));
+        assert!(!broker.cancel_for_slot(2));
         // Cancelling the action revokes its grant, so a helper that prompts
         // again after cancellation cannot re-open a prompt.
         let mut third = connect(&broker);
@@ -674,13 +693,13 @@ mod tests {
         let token = token_of(&grant);
         let mut stream = connect(&broker);
         send(&mut stream, &token, "Password:");
-        assert_eq!(prompt_notice(&rx), 1);
+        let id = prompt_notice(&rx);
         assert!(!broker.answer_checked(
-            "prompt_1", "other", None, Some(SecretAnswer::new("stolen".into())),
+            &id, "other", None, Some(SecretAnswer::new("stolen".into())),
         ).unwrap());
         assert!(broker.pending().is_some(), "a foreign answer must not consume the prompt");
         assert!(broker.answer_checked(
-            "prompt_1", "act", None, Some(SecretAnswer::new("ok".into())),
+            &id, "act", None, Some(SecretAnswer::new("ok".into())),
         ).unwrap());
         assert_eq!(reply(&mut stream), BrokerReply::Answer(SecretAnswer::new("ok".into())));
         drop(grant);
@@ -688,22 +707,39 @@ mod tests {
     }
 
     #[test]
+    fn cancellation_during_owner_validation_vetoes_acceptance() {
+        let t = TestRepo::empty();
+        let (broker, rx) = start(&t);
+        let grant = broker.grant("act").unwrap();
+        let mut stream = connect(&broker);
+        send(&mut stream, &token_of(&grant), "Password:");
+        let id = prompt_notice(&rx);
+        let cancel = CancelToken::new();
+        assert!(!broker.answer_if(&id, Some(SecretAnswer::new("fixture".into())), Some(&cancel), |_| {
+            cancel.cancel();
+            true
+        }).unwrap());
+        assert_eq!(broker.pending().unwrap().prompt_id, id);
+        assert!(broker.answer(&id, None).unwrap());
+        assert_eq!(reply(&mut stream), BrokerReply::Cancel);
+    }
+
+    #[test]
     fn scoped_owner_requires_the_exact_repository() {
         let t = TestRepo::empty();
         let (broker, rx) = start(&t);
-        let grant = broker.grant_scoped("act", "repo_9", 7).unwrap();
+        let grant = broker.grant_scoped("act", "repo_9", 7, 1).unwrap();
         let token = token_of(&grant);
         let mut stream = connect(&broker);
         send(&mut stream, &token, "Password:");
-        assert_eq!(prompt_notice(&rx), 1);
-        let owner = broker.pending_owner().expect("pending owner");
-        assert_eq!(owner.repo_id.as_deref(), Some("repo_9"));
+        let id = prompt_notice(&rx);
+        assert!(broker.pending_if(|owner| owner.repo_id() == Some("repo_9")).is_some());
         assert!(!broker.answer_checked(
-            "prompt_1", "act", Some("repo_other"), Some(SecretAnswer::new("stolen".into())),
+            &id, "act", Some("repo_other"), Some(SecretAnswer::new("stolen".into())),
         ).unwrap());
         assert!(broker.pending().is_some(), "a foreign repository must not consume the prompt");
         assert!(broker.answer_checked(
-            "prompt_1", "act", Some("repo_9"), Some(SecretAnswer::new("ok".into())),
+            &id, "act", Some("repo_9"), Some(SecretAnswer::new("ok".into())),
         ).unwrap());
         assert_eq!(reply(&mut stream), BrokerReply::Answer(SecretAnswer::new("ok".into())));
         drop(grant);
@@ -718,16 +754,16 @@ mod tests {
         let token = token_of(&grant);
         let mut stream = connect(&broker);
         send(&mut stream, &token, "Password:");
-        assert_eq!(prompt_notice(&rx), 1);
+        let id = prompt_notice(&rx);
         for bad in ["\0", "\r", "\n", "a\nb"] {
-            assert_eq!(broker.answer("prompt_1", Some(SecretAnswer::new(bad.into()))).unwrap_err().code, ErrorCode::InvalidRequest, "{bad:?}");
+            assert_eq!(broker.answer(&id, Some(SecretAnswer::new(bad.into()))).unwrap_err().code, ErrorCode::InvalidRequest, "{bad:?}");
         }
-        assert_eq!(broker.answer("prompt_1", Some(SecretAnswer::new("x".repeat(MAX_TEXT + 1)))).unwrap_err().code, ErrorCode::InvalidRequest);
+        assert_eq!(broker.answer(&id, Some(SecretAnswer::new("x".repeat(MAX_TEXT + 1)))).unwrap_err().code, ErrorCode::InvalidRequest);
         assert!(broker.pending().is_some());
-        assert!(!broker.answer("prompt_999", Some(SecretAnswer::new("x".into()))).unwrap());
-        assert!(!broker.answer("prompt_999", None).unwrap());
+        assert!(!broker.answer("prompt_stale", Some(SecretAnswer::new("x".into()))).unwrap());
+        assert!(!broker.answer("prompt_stale", None).unwrap());
         assert!(broker.pending().is_some());
-        assert!(broker.answer("prompt_1", Some(SecretAnswer::new("ok".into()))).unwrap());
+        assert!(broker.answer(&id, Some(SecretAnswer::new("ok".into()))).unwrap());
         assert_eq!(reply(&mut stream), BrokerReply::Answer(SecretAnswer::new("ok".into())));
         assert!(broker.pending().is_none());
         drop(grant);
@@ -759,9 +795,9 @@ mod tests {
 
         let mut fresh = connect(&broker);
         send(&mut fresh, &second_token, "Password:");
-        assert_eq!(prompt_notice(&rx), 1);
+        let id = prompt_notice(&rx);
         assert_eq!(broker.pending().unwrap().action_request_id, "second");
-        assert!(broker.answer("prompt_1", None).unwrap());
+        assert!(broker.answer(&id, None).unwrap());
         assert_eq!(reply(&mut fresh), BrokerReply::Cancel);
         drop(second);
         broker.shutdown();
@@ -779,7 +815,7 @@ mod tests {
         let token = token_of(&grant);
         let mut stream = connect(&broker);
         send(&mut stream, &token, "Password:");
-        assert_eq!(prompt_notice(&rx), 1);
+        let _ = prompt_notice(&rx);
         let started = Instant::now();
         broker.shutdown();
         assert!(started.elapsed() < Duration::from_secs(2), "shutdown must not wait for blocked handlers");
@@ -836,9 +872,9 @@ mod tests {
         let token = token_of(&grant);
         let mut stream = connect(&broker);
         send(&mut stream, &token, "Password:");
-        assert_eq!(prompt_notice(&rx), 1);
-        assert!(broker.answer("prompt_1", None).unwrap());
-        assert!(!broker.answer("prompt_1", None).unwrap(), "an answered prompt is stale");
+        let id = prompt_notice(&rx);
+        assert!(broker.answer(&id, None).unwrap());
+        assert!(!broker.answer(&id, None).unwrap(), "an answered prompt is stale");
         assert_eq!(reply(&mut stream), BrokerReply::Cancel);
         drop(grant);
         broker.shutdown();

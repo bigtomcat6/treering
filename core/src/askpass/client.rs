@@ -1,6 +1,6 @@
 use std::{
     ffi::OsString,
-    io::{BufRead, BufReader, Read, Write},
+    io::{ErrorKind, Read, Write},
     os::unix::net::UnixStream,
     path::{Path, PathBuf},
     sync::mpsc,
@@ -31,13 +31,7 @@ fn run_with(args: impl Iterator<Item = OsString>, env: impl Fn(&str) -> Option<O
     // A valid prompt can wait indefinitely for the user's answer; the action's
     // 600 s deadline, a revoked grant and broker shutdown terminate that wait.
     // Only the reply size is bounded here, not the wait itself.
-    let mut line = Vec::new();
-    let mut limited = BufReader::new(&stream).take(MAX_REPLY_LINE as u64);
-    if limited.read_until(b'\n', &mut line).is_err() { return 1; }
-    let decoded = BrokerReply::decode(&line);
-    // The reply line carries the answer once; overwrite it before dropping.
-    zeroize_bytes(&mut line);
-    match decoded {
+    match read_reply(&mut stream) {
         Some(BrokerReply::Answer(answer)) => {
             let wrote = out.write_all(answer.as_str().as_bytes())
                 .and_then(|()| out.write_all(b"\n"))
@@ -46,6 +40,32 @@ fn run_with(args: impl Iterator<Item = OsString>, env: impl Fn(&str) -> Option<O
         }
         _ => 1,
     }
+}
+
+/// Read directly into one fixed-capacity allocation so neither buffered reads
+/// nor growth leave behind a second wire copy. Drop wipes even partial I/O.
+fn read_reply(reader: &mut impl Read) -> Option<BrokerReply> {
+    struct ReplyLine(Vec<u8>);
+    impl Drop for ReplyLine {
+        fn drop(&mut self) { zeroize_bytes(&mut self.0); }
+    }
+    let mut line = ReplyLine(vec![0; MAX_REPLY_LINE]);
+    let mut filled = 0;
+    while filled < line.0.len() {
+        match reader.read(&mut line.0[filled..]) {
+            Ok(0) => break,
+            Ok(n) => {
+                if let Some(end) = line.0[filled..filled + n].iter().position(|&byte| byte == b'\n') {
+                    filled += end + 1;
+                    break;
+                }
+                filled += n;
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
+    BrokerReply::decode(&line.0[..filled])
 }
 
 /// A Unix socket connect can block behind a full listen backlog, so it runs on
@@ -70,6 +90,7 @@ fn connect(path: &Path) -> Option<UnixStream> {
 mod tests {
     use super::*;
     use std::{
+        io::{BufRead, BufReader},
         os::unix::{ffi::OsStringExt, net::UnixListener},
         sync::mpsc,
         time::Duration,
@@ -142,7 +163,11 @@ mod tests {
         assert_eq!(over.len(), MAX_REPLY_BYTES + 2);
         let mut expected = answer.into_bytes();
         expected.push(b'\n');
+        let mut crlf = reply.clone();
+        crlf.pop();
+        crlf.extend_from_slice(b"\r\n");
         let cases: Vec<(Vec<u8>, i32, Vec<u8>)> = vec![
+            (crlf, 0, expected.clone()),
             (reply, 0, expected),
             (over, 1, Vec::new()),
             (b"[\"secret\"]\n".to_vec(), 1, Vec::new()),
@@ -161,6 +186,19 @@ mod tests {
             assert_eq!(out, expected);
             server.join().unwrap();
         }
+    }
+
+    #[test]
+    fn reply_read_discards_partial_data_on_io_error() {
+        struct Broken;
+        impl Read for Broken {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(ErrorKind::ConnectionReset.into())
+            }
+        }
+        let mut input = (&b"{\"answer\":\"fixture\"}"[..]).chain(Broken);
+        assert!(read_reply(&mut input).is_none());
+        assert!(matches!(read_reply(&mut &b"{\"answer\":\"fixture\"}"[..]), Some(BrokerReply::Answer(_))));
     }
 
     #[test]

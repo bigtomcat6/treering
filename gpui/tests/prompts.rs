@@ -413,7 +413,7 @@ fn helper_prompt_shows_and_answer_reaches_helper_stdout(cx: &mut TestAppContext)
 
     let mut child = run_helper(&fixture, &grant, "Username for 'https://example.invalid': ");
     let notice = next_prompt_notice(&notices);
-    assert_eq!(notice, Notice::PromptPending(1));
+    assert!(matches!(notice, Notice::PromptPending(_)));
     feed(&state, cx, notice);
     wait_for(cx, "treering-prompt-dialog");
 
@@ -528,7 +528,7 @@ fn stale_prompt_id_closes_the_dialog_and_reports_expiry(cx: &mut TestAppContext)
     wait_for_prompt_clear(&prompt, cx);
     wait_for_status(&state, cx, "expired");
     assert_eq!(
-        prompt.read_with(cx, |prompt, _| prompt.prompt_id().map(str::to_string)),
+        prompt.read_with(cx, |prompt, _| prompt.prompt_id()),
         None
     );
 
@@ -712,6 +712,74 @@ fn closing_before_the_fetch_delivers_settles_the_exact_prompt(cx: &mut TestAppCo
     assert_eq!(output.stdout, "");
 
     drop(grant);
+    session.shutdown();
+}
+
+fn worker_gate() -> (Box<dyn FnOnce() + Send>, Receiver<()>, mpsc::Sender<()>) {
+    let (entered, waiting) = mpsc::channel();
+    let (release, proceed) = mpsc::channel();
+    (Box::new(move || { entered.send(()).unwrap(); let _ = proceed.recv(); }), waiting, release)
+}
+
+#[gpui::test]
+fn close_settles_newer_notice_even_with_the_first_fetch_blocked(cx: &mut TestAppContext) {
+    let fixture = Fixture::new();
+    let (session, grant, notices) = prompt_session(&fixture);
+    let (host, cx) = open_window(cx, session.clone());
+    let (state, prompt) = host.read_with(cx, |host, _| (host.state.clone(), host.prompt.clone()));
+    let (gate, waiting, release) = worker_gate();
+    prompt.update(cx, |prompt, _| prompt.before_fetch = Some(gate));
+    drop(prompt);
+    let mut first = run_helper(&fixture, &grant, "Password for first:");
+    let notice = next_prompt_notice(&notices);
+    feed(&state, cx, notice);
+    waiting.recv_timeout(WAIT).unwrap();
+
+    let first_prompt = session.service().get_prompt(GetPromptRequest {
+        request_id: "fixture-get".into(), repo_id: None,
+    }).unwrap().prompt.unwrap();
+    assert!(session.service().answer_prompt(AnswerPromptRequest {
+        request_id: "fixture-cancel".into(), prompt_id: first_prompt.prompt_id,
+        action_request_id: Some(first_prompt.action_request_id), repo_id: None, answer: None,
+    }).unwrap().accepted);
+    assert!(!wait_child_queued(&mut first).status.success());
+    let mut second = run_helper(&fixture, &grant, "Password for second:");
+    feed(&state, cx, next_prompt_notice(&notices));
+    drop(host);
+    cx.update(|window, _| window.remove_window());
+    cx.run_until_parked();
+    let output = wait_child_without_window(&mut second, cx);
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    release.send(()).unwrap();
+    session.shutdown();
+}
+
+#[gpui::test]
+fn close_settles_submitted_prompt_while_its_answer_worker_is_blocked(cx: &mut TestAppContext) {
+    let fixture = Fixture::new();
+    let (session, grant, notices) = prompt_session(&fixture);
+    let (host, cx) = open_window(cx, session.clone());
+    let (state, prompt) = host.read_with(cx, |host, _| (host.state.clone(), host.prompt.clone()));
+    let (gate, waiting, release) = worker_gate();
+    prompt.update(cx, |prompt, _| prompt.before_answer = Some(gate));
+    drop(prompt);
+    let mut child = run_helper(&fixture, &grant, "Password for test:");
+    feed(&state, cx, next_prompt_notice(&notices));
+    wait_for(cx, "treering-prompt-dialog");
+    cx.simulate_input(ANSWER_SECRET);
+    click_without_pump(cx, "treering-prompt-ok");
+    waiting.recv_timeout(WAIT).unwrap();
+
+    // Keep the controller alive: closing the window must signal promptly,
+    // not wait for the last entity handle to drop.
+    cx.update(|window, _| window.remove_window());
+    cx.run_until_parked();
+    let output = wait_child_without_window(&mut child, cx);
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    release.send(()).unwrap();
+    drop(host);
     session.shutdown();
 }
 

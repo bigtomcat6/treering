@@ -18,6 +18,15 @@ use std::{
 
 const WAIT: Duration = Duration::from_secs(10);
 
+fn legacy_get(service: &treering_core::service::Service) -> PromptState {
+    service.get_prompt(serde_json::from_str(r#"{"requestId":"get"}"#).unwrap()).unwrap()
+}
+
+fn legacy_answer(service: &treering_core::service::Service, prompt_id: &str, answer: Option<&str>) -> bool {
+    let wire = serde_json::json!({"requestId": "answer", "promptId": prompt_id, "answer": answer});
+    service.answer_prompt(serde_json::from_value(wire).unwrap()).unwrap().accepted
+}
+
 fn discovery_env() -> DiscoveryEnv {
     DiscoveryEnv { path: std::env::var_os("PATH"), excluded: vec![] }
 }
@@ -101,13 +110,16 @@ fn credential_fill_two_prompts() {
     let git = start_fill(env, home.root.clone());
 
     let first = wait_prompt(&broker);
-    assert_eq!(rx.recv_timeout(WAIT).unwrap(), Notice::PromptPending(1));
+    let Notice::PromptPending(first_generation) = rx.recv_timeout(WAIT).unwrap() else { panic!("expected prompt notice"); };
+    assert_eq!(first.prompt_id, format!("prompt_{first_generation}"));
     assert!(!first.secret, "{first:?}");
     assert!(first.text.contains("Username"), "{first:?}");
     assert!(broker.answer(&first.prompt_id, Some(SecretAnswer::new("u".into()))).unwrap());
 
     let second = wait_prompt(&broker);
-    assert_eq!(rx.recv_timeout(WAIT).unwrap(), Notice::PromptPending(2));
+    let Notice::PromptPending(second_generation) = rx.recv_timeout(WAIT).unwrap() else { panic!("expected prompt notice"); };
+    assert_eq!(second.prompt_id, format!("prompt_{second_generation}"));
+    assert!(second_generation > first_generation);
     assert!(second.secret, "{second:?}");
     assert!(second.text.contains("Password"), "{second:?}");
     assert!(broker.answer(&second.prompt_id, Some(SecretAnswer::new("p".into()))).unwrap());
@@ -229,6 +241,32 @@ fn service_prompt_endpoints() {
 }
 
 #[test]
+fn legacy_cancel_cannot_cross_broker_replacement() {
+    let home = TestRepo::empty();
+    let service = TestService::new(Runner::new(), discovery_env());
+    let start = || {
+        let (broker, notices) = start_broker();
+        let grant = broker.grant("reused-action").unwrap();
+        let git = start_fill(user_env(&home).with_askpass(&grant), home.root.clone());
+        assert!(matches!(notices.recv_timeout(WAIT).unwrap(), Notice::PromptPending(_)));
+        (broker, grant, git)
+    };
+    let (broker, _first_grant, first) = start();
+    service.set_askpass(broker);
+    let stale = legacy_get(&service).prompt.unwrap();
+    let (broker, _second_grant, second) = start();
+    service.set_askpass(broker);
+    let live = legacy_get(&service).prompt.unwrap();
+    assert!(!legacy_answer(&service, &stale.prompt_id, Some("obsolete")));
+    assert!(!legacy_answer(&service, &stale.prompt_id, None));
+    assert_eq!(legacy_get(&service).prompt.unwrap().prompt_id, live.prompt_id);
+    assert!(legacy_answer(&service, &live.prompt_id, None));
+    assert_git_failed(join_with_deadline(first, "replaced broker"), "replaced broker");
+    assert_git_failed(join_with_deadline(second, "legacy cancel"), "legacy cancel");
+    service.shutdown();
+}
+
+#[test]
 fn service_rejects_invalid_prompt_ids_with_and_without_broker() {
     let invalid = [String::new(), "prompt_/bad".to_owned(), "x".repeat(129)];
     let service = TestService::new(Runner::new(), discovery_env());
@@ -264,7 +302,7 @@ fn stale_prompt_id_does_not_consume_a_pending_prompt() {
     let service = TestService::new(Runner::new(), discovery_env());
     service.set_askpass(broker);
     let stale = service.answer_prompt(AnswerPromptRequest {
-        request_id: "answer".into(), prompt_id: "prompt_999".into(), answer: Some(SecretAnswer::new("u".into())),
+        request_id: "answer".into(), prompt_id: "prompt_stale".into(), answer: Some(SecretAnswer::new("u".into())),
         repo_id: None, action_request_id: Some("act".into()),
     }).unwrap();
     assert!(!stale.accepted, "a valid but expired prompt ID must not be accepted");
@@ -306,11 +344,11 @@ fn mismatched_owner_does_not_consume_the_pending_prompt() {
     assert_eq!(got.prompt_id, first.prompt_id);
 
     // A stale or foreign owner may not answer, cancel, or consume the prompt.
-    for action_request_id in ["other", ""] {
+    for (repo_id, action_request_id) in [(None, Some("other")), (Some("repo_other"), None)] {
         let rejected = service.answer_prompt(AnswerPromptRequest {
             request_id: "answer".into(), prompt_id: got.prompt_id.clone(),
-            answer: Some(SecretAnswer::new("stolen".into())), repo_id: None,
-            action_request_id: (!action_request_id.is_empty()).then(|| action_request_id.to_owned()),
+            answer: Some(SecretAnswer::new("stolen".into())), repo_id: repo_id.map(str::to_owned),
+            action_request_id: action_request_id.map(str::to_owned),
         }).unwrap();
         assert!(!rejected.accepted, "foreign owner {action_request_id:?} was accepted");
     }
@@ -448,10 +486,8 @@ fn network_action_gets_askpass_env() {
                 assert!(prompt.secret, "{prompt:?}");
                 assert_eq!(prompt.action_request_id, "fetch-act");
                 assert_eq!(prompt.text, "Password for test:");
-                assert!(f.service.answer_prompt(AnswerPromptRequest {
-                    request_id: "answer".into(), prompt_id: prompt.prompt_id, answer: Some(SecretAnswer::new("p".into())),
-                    repo_id: Some(repo_id.clone()), action_request_id: Some("fetch-act".into()),
-                }).unwrap().accepted);
+                assert_eq!(legacy_get(&f.service).prompt.as_ref(), Some(&prompt));
+                assert!(legacy_answer(&f.service, &prompt.prompt_id, Some("p")));
                 answered += 1;
                 assert!(answered <= 4, "the ssh stand-in produced an unexpected prompt loop");
             }

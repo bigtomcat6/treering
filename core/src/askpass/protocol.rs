@@ -61,7 +61,14 @@ impl std::fmt::Debug for BrokerReply {
 struct AnswerWire<'a> { answer: &'a str }
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-struct AnswerIn { answer: String }
+struct AnswerIn {
+    #[serde(deserialize_with = "decode_secret")]
+    answer: SecretAnswer,
+}
+
+fn decode_secret<'de, D: serde::Deserializer<'de>>(d: D) -> Result<SecretAnswer, D::Error> {
+    serde::Deserialize::deserialize(d).map(SecretAnswer::new)
+}
 #[derive(serde::Serialize)]
 struct CancelWire { cancel: bool }
 #[derive(serde::Deserialize)]
@@ -83,8 +90,8 @@ impl BrokerReply {
         let line = line.strip_suffix(b"\r").unwrap_or(line);
         if line.len() > MAX_REPLY_BYTES { return None; }
         if let Ok(ObjectOnly(response)) = serde_json::from_slice::<ObjectOnly<AnswerIn>>(line) {
-            validate_answer(&response.answer).ok()?;
-            return Some(Self::Answer(SecretAnswer::new(response.answer)));
+            validate_answer(response.answer.as_str()).ok()?;
+            return Some(Self::Answer(response.answer));
         }
         match serde_json::from_slice::<ObjectOnly<CancelIn>>(line) {
             Ok(ObjectOnly(CancelIn { cancel: true })) => Some(Self::Cancel),
