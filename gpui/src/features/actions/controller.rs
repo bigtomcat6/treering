@@ -460,6 +460,13 @@ impl ActionsController {
     }
 
     fn on_context(&mut self, target: ContextTarget, cx: &mut Context<Self>) {
+        // T7 emits synthetic row context targets (stash/uncommitted) for T10's
+        // menu. The baseline T5 preview path is commit-only and would open a
+        // stale dialog for those identities. Guard narrowly here so T10 can
+        // still receive the event; do not touch any other action wiring.
+        if !matches!(&target.target, crate::app_state::RowTarget::Commit { .. }) {
+            return;
+        }
         self.prepare_target(target, None, cx);
     }
 
