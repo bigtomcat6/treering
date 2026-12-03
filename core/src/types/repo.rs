@@ -317,6 +317,21 @@ impl ViewStatePatch {
             && self.show_stashes.is_none() && self.only_follow_first_parent.is_none()
             && self.commit_ordering.is_none() && self.hidden_remotes.is_none()
     }
+
+    /// Drop every field that `newer` also sets. A failed save uses this to
+    /// retry only the fields no later edit replaced, so an older value can
+    /// never overwrite a newer one.
+    pub fn remove_fields_set_by(&mut self, newer: &ViewStatePatch) {
+        if newer.branch_filter.is_some() { self.branch_filter = None; }
+        if newer.columns.is_some() { self.columns = None; }
+        if newer.file_view.is_some() { self.file_view = None; }
+        if newer.show_remote_branches.is_some() { self.show_remote_branches = None; }
+        if newer.show_tags.is_some() { self.show_tags = None; }
+        if newer.show_stashes.is_some() { self.show_stashes = None; }
+        if newer.only_follow_first_parent.is_some() { self.only_follow_first_parent = None; }
+        if newer.commit_ordering.is_some() { self.commit_ordering = None; }
+        if newer.hidden_remotes.is_some() { self.hidden_remotes = None; }
+    }
 }
 
 fn override_value(value: Override, base: bool) -> bool {
@@ -388,6 +403,22 @@ pub struct RepoViewSaveHandle {
     pub(crate) root: std::path::PathBuf,
     pub(crate) key: String,
     pub(crate) identity: (u64, u64),
+}
+
+impl RepoViewSaveHandle {
+    /// Opaque identity with inert values, for tests that exercise the view
+    /// controller without a live core service. Production cannot construct a
+    /// usable handle from these fields.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn for_test() -> Self {
+        Self {
+            service: 0,
+            store: std::path::PathBuf::new(),
+            root: std::path::PathBuf::new(),
+            key: String::new(),
+            identity: (0, 0),
+        }
+    }
 }
 
 /// One restore reply: the saved view projection, decode warnings and, in a

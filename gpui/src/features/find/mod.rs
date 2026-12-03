@@ -1355,10 +1355,16 @@ impl FindBar {
             .unwrap_or(&self.branch_filter)
     }
 
-    fn branch_rows(&self) -> Vec<filter::BranchRow> {
+    fn branch_rows(&self, cx: &mut Context<Self>) -> Vec<filter::BranchRow> {
+        // The picker lists exactly the branches the graph shows roots for: the
+        // repository's restored `showRemoteBranches` override wins over the
+        // global default until the toolbar toggles it.
+        let show_remote_branches = self
+            .app
+            .read_with(cx, |state, _| state.effective_graph_options().show_remote_branches);
         branch_rows(
             &self.last_refs,
-            self.confirmed.preferences.rows.show_remote_branches,
+            show_remote_branches,
             &self.last_ref_id_by_raw,
         )
     }
@@ -1369,7 +1375,8 @@ impl FindBar {
 
     fn render_branch_menu(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let search = self.branch_search.read_with(cx, |input, _| input.value());
-        let rows = matching_rows(&self.branch_rows(), &search);
+        let branch_rows = self.branch_rows(cx);
+        let rows = matching_rows(&branch_rows, &search);
         let pages = page_count(rows.len());
         let page = clamp_page(self.branch_page, rows.len());
 
@@ -1512,7 +1519,7 @@ impl FindBar {
                     this.branch_page = (this.branch_page + 1).min(
                         this.branch_page_count(
                             matching_rows(
-                                &this.branch_rows(),
+                                &this.branch_rows(cx),
                                 &this.branch_search.read_with(cx, |input, _| input.value()),
                             )
                             .len(),

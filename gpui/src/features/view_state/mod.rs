@@ -39,13 +39,20 @@ pub(crate) struct ViewSaveJob {
 
 struct RepoViewSlot {
     view: SavedRepoView,
-    /// Fields edited since the last successful save (or the last restore in a
-    /// read-only window). Never cleared on a repository switch.
+    /// Fields edited since the last debounce that produced a job (or the last
+    /// restore in a read-only window). Never cleared on a repository switch.
     dirty: ViewStatePatch,
     revision: u64,
-    /// A patch handed to the save worker but not yet acknowledged. It is
-    /// overlaid on reopen so an in-flight save never reverts the visible value.
-    inflight: Option<(u64, ViewStatePatch)>,
+    /// Jobs handed to the one save worker but not yet acknowledged, in ascending
+    /// revision order: at most one running plus any queued ones. Keeping every
+    /// patch (instead of one "inflight" slot) lets an older failure retry only
+    /// the fields no later job or edit superseded.
+    outstanding: Vec<(u64, ViewStatePatch)>,
+    /// The in-memory view at the moment this binding claimed its store read.
+    /// A save that finishes while the read is in flight is no longer pending,
+    /// but its value is newer than the read's snapshot; the delta from this
+    /// base overlays the restored record so such a save is never reverted.
+    restore_base: Option<SavedRepoView>,
     handle: Option<RepoViewSaveHandle>,
     label: String,
     timer_token: u64,
@@ -60,7 +67,8 @@ impl RepoViewSlot {
             view: SavedRepoView::default(),
             dirty: ViewStatePatch::default(),
             revision: 0,
-            inflight: None,
+            outstanding: Vec::new(),
+            restore_base: None,
             handle: None,
             label,
             timer_token: 0,
@@ -72,11 +80,71 @@ impl RepoViewSlot {
 
     fn overlay_patch(&self) -> ViewStatePatch {
         let mut patch = ViewStatePatch::default();
-        if let Some((_, inflight)) = &self.inflight {
-            patch.merge(inflight.clone());
+        for (_, outstanding) in &self.outstanding {
+            patch.merge(outstanding.clone());
         }
         patch.merge(self.dirty.clone());
         patch
+    }
+
+    /// Fields whose in-memory value changed after `begin_restore` captured
+    /// `base`. Editing sets `dirty`, but a save completing during the restore
+    /// clears that pending state while its value is still newer than the read.
+    fn view_delta(&self) -> ViewStatePatch {
+        let Some(base) = &self.restore_base else {
+            return ViewStatePatch::default();
+        };
+        let current = &self.view;
+        let mut delta = ViewStatePatch::default();
+        if current.branch_filter != base.branch_filter {
+            delta.branch_filter = Some(current.branch_filter.clone());
+        }
+        if current.columns != base.columns {
+            delta.columns = Some(current.columns);
+        }
+        if current.file_view != base.file_view {
+            delta.file_view = Some(current.file_view);
+        }
+        if current.show_remote_branches != base.show_remote_branches {
+            delta.show_remote_branches = Some(current.show_remote_branches);
+        }
+        if current.show_tags != base.show_tags {
+            delta.show_tags = Some(current.show_tags);
+        }
+        if current.show_stashes != base.show_stashes {
+            delta.show_stashes = Some(current.show_stashes);
+        }
+        if current.only_follow_first_parent != base.only_follow_first_parent {
+            delta.only_follow_first_parent = Some(current.only_follow_first_parent);
+        }
+        if current.commit_ordering != base.commit_ordering {
+            delta.commit_ordering = Some(current.commit_ordering);
+        }
+        if current.hidden_remotes != base.hidden_remotes {
+            delta.hidden_remotes = Some(current.hidden_remotes.clone());
+        }
+        delta
+    }
+
+    /// The pending value for a field wins over every older outstanding save.
+    fn apply_effective_filter(&mut self, filter: SavedBranchFilter) {
+        if self.dirty.branch_filter.is_some() {
+            self.dirty.branch_filter = Some(filter.clone());
+        }
+        for (_, patch) in &mut self.outstanding {
+            if patch.branch_filter.is_some() {
+                patch.branch_filter = Some(filter.clone());
+            }
+        }
+        self.view.branch_filter = filter;
+    }
+
+    fn take_outstanding(&mut self, revision: u64) -> Option<(usize, ViewStatePatch)> {
+        let index = self
+            .outstanding
+            .iter()
+            .position(|(outstanding, _)| *outstanding == revision)?;
+        Some((index, self.outstanding.remove(index).1))
     }
 }
 
@@ -105,13 +173,17 @@ impl ViewStateController {
 
     /// Claim the one restore for this binding. A failed read consumes the
     /// attempt too: the binding keeps defaults and no second restore read is
-    /// started for it.
+    /// started for it. Captures the in-memory view as the base for a delta, so
+    /// a save that completes while this read is in flight is not reverted.
     pub(crate) fn begin_restore(&mut self, epoch: u64) -> Option<ViewStatePatch> {
         if epoch != self.active_epoch || self.restored || self.restore_claimed == Some(epoch) {
             return None;
         }
         let path = self.active.clone()?;
         self.restore_claimed = Some(epoch);
+        if let Some(slot) = self.slots.get_mut(&path) {
+            slot.restore_base = Some(slot.view.clone());
+        }
         Some(self.slots.get(&path).map(RepoViewSlot::overlay_patch).unwrap_or_default())
     }
 
@@ -120,6 +192,9 @@ impl ViewStateController {
     pub(crate) fn abandon_restore(&mut self, epoch: u64) {
         if epoch == self.active_epoch {
             self.restored = true;
+            if let Some(slot) = self.active.as_ref().and_then(|path| self.slots.get_mut(path)) {
+                slot.restore_base = None;
+            }
             self.view_epoch = self.view_epoch.wrapping_add(1);
         }
     }
@@ -163,26 +238,22 @@ impl ViewStateController {
             .entry(path.clone())
             .or_insert_with(|| RepoViewSlot::new(label.clone()));
         slot.label = label;
-        let resolved = view.branch_filter.clone();
+        let delta = slot.view_delta();
         slot.view = view;
+        slot.restore_base = None;
         let mut overlay = slot.overlay_patch();
+        overlay.merge(delta);
         let pending_filter = overlay.branch_filter.take();
         slot.view.apply_patch(&overlay);
         // The first read already resolved the pending branch filter against the
         // fresh catalog, so the effective (surviving) filter supersedes the
-        // pending copy in the dirty queue as well. Every other pending field
-        // still overlays.
-        if pending_filter.is_some() {
-            // Keep the effective filter in the queue even when the pending copy
-            // came only from an in-flight save. The old worker may commit the
-            // pre-resolution bytes first; this dirty entry then saves the
-            // effective survivors after it and wins.
-            slot.dirty.branch_filter = Some(resolved.clone());
-            if let Some((_, patch)) = &mut slot.inflight
-                && patch.branch_filter.is_some()
-            {
-                patch.branch_filter = Some(resolved);
-            }
+        // pending copy in the dirty queue as well. Use the newest pending value:
+        // a filter edit that arrived while this restore was in flight is the
+        // latest user intent and must not be replaced by the copy captured by
+        // `begin_restore`.
+        if let Some(filter) = pending_filter {
+            slot.view.branch_filter = filter.clone();
+            slot.apply_effective_filter(filter);
         }
         // A fresh restore is the current authority for this root, including
         // after a replaced directory identity. Keep the old handle only when
@@ -226,7 +297,8 @@ impl ViewStateController {
 
     /// One debounce elapsed. If the single save worker is busy, the queue keeps
     /// the exact ready job. Revisions are allocated per slot, so a later patch
-    /// can never be overtaken by an older one for the same repository.
+    /// can never be overtaken by an older one for the same repository. Every
+    /// handed-off patch stays in `outstanding` until its own result arrives.
     pub(crate) fn mark_timer_fired(&mut self, path: PathBuf, token: u64) -> Option<ViewSaveJob> {
         let slot = self.slots.get_mut(&path)?;
         if slot.timer_token != token || slot.save_failed {
@@ -243,7 +315,7 @@ impl ViewStateController {
         }
         let revision = slot.revision;
         let patch = std::mem::take(&mut slot.dirty);
-        slot.inflight = Some((revision, patch.clone()));
+        slot.outstanding.push((revision, patch.clone()));
         Some(ViewSaveJob {
             path,
             label: slot.label.clone(),
@@ -254,14 +326,13 @@ impl ViewStateController {
     }
 
     /// The one save worker completed successfully. The result is the latest
-    /// merged record; newer pending edits overlay it and remain queued.
+    /// merged record; newer outstanding patches and edits overlay it and remain
+    /// queued. An older success never clears a newer outstanding patch.
     pub(crate) fn save_succeeded(&mut self, job: &ViewSaveJob, saved: SavedRepoView) {
         let Some(slot) = self.slots.get_mut(&job.path) else {
             return;
         };
-        if slot.inflight.as_ref().map(|(revision, _)| *revision) == Some(job.revision) {
-            slot.inflight = None;
-        }
+        slot.take_outstanding(job.revision);
         let pending = slot.overlay_patch();
         slot.view = saved;
         slot.view.apply_patch(&pending);
@@ -269,21 +340,33 @@ impl ViewStateController {
         slot.save_failed = false;
     }
 
-    /// A save failed. The dirty values stay in memory; the failed patch merges
-    /// back under any newer edit and is retried only by the next edit or
-    /// reopen. The status line attributes the failure to this repository's
+    /// A save failed. Only its fields that no newer outstanding job or edit
+    /// supersedes return to the retry queue; a stale failure must never
+    /// overwrite the newer value that already succeeded or is about to be
+    /// saved. The status line attributes the failure to this repository's
     /// label in AppState.
     pub(crate) fn save_failed(&mut self, job: &ViewSaveJob) {
         let Some(slot) = self.slots.get_mut(&job.path) else {
             return;
         };
-        if slot.inflight.as_ref().map(|(revision, _)| *revision) == Some(job.revision) {
-            slot.inflight = None;
+        let failed_at = match slot.take_outstanding(job.revision) {
+            Some((index, _)) => index,
+            None => slot.outstanding.len(),
+        };
+        let newer: Vec<ViewStatePatch> = slot
+            .outstanding
+            .iter()
+            .skip(failed_at)
+            .map(|(_, patch)| patch.clone())
+            .collect();
+        let mut retry = job.patch.clone();
+        for patch in &newer {
+            retry.remove_fields_set_by(patch);
         }
-        let newer = std::mem::take(&mut slot.dirty);
-        let mut merged = job.patch.clone();
-        merged.merge(newer);
-        slot.dirty.merge(merged);
+        retry.remove_fields_set_by(&slot.dirty);
+        let mut merged = retry;
+        merged.merge(std::mem::take(&mut slot.dirty));
+        slot.dirty = merged;
         // A newer edit already reset the failure latch and armed its own
         // debounce; only a failure for the latest revision blocks auto-retry.
         slot.save_failed = slot.revision == job.revision;
@@ -331,16 +414,15 @@ impl ViewStateController {
     /// standalone mutation.
     pub(crate) fn set_effective_filter(&mut self, filter: SavedBranchFilter) {
         if let Some(slot) = self.active.as_ref().and_then(|path| self.slots.get_mut(path)) {
-            if slot.dirty.branch_filter.is_some() {
-                slot.dirty.branch_filter = Some(filter.clone());
-            }
-            if let Some((_, patch)) = &mut slot.inflight
-                && patch.branch_filter.is_some()
-            {
-                patch.branch_filter = Some(filter.clone());
-            }
-            slot.view.branch_filter = filter;
+            slot.apply_effective_filter(filter);
         }
+    }
+
+    /// Whether the one restore for this binding was claimed but has not
+    /// settled. A graph read must not start while this is true: it would read
+    /// the pre-restore request and consume the epoch's only read.
+    pub(crate) fn restore_pending(&self) -> bool {
+        self.restore_claimed.is_some() && !self.restored
     }
 
     pub(crate) fn view(&self) -> SavedRepoView {
@@ -365,6 +447,135 @@ impl ViewStateController {
     pub(crate) fn file_view(&self) -> FileViewType {
         self.view().file_view
     }
+}
 
+#[cfg(test)]
+mod tests {
+    use super::{RepoViewSlot, ViewSaveJob, ViewStateController};
+    use std::path::PathBuf;
+    use treering_core::types::{
+        SavedRepoView, ViewColumnWidths, ViewStatePatch,
+    };
+
+    fn path() -> PathBuf {
+        PathBuf::from("/view-state-slot")
+    }
+
+    fn controller_with_handle() -> ViewStateController {
+        let mut controller = ViewStateController::default();
+        let path = path();
+        controller.begin_repo(path.clone(), 1);
+        let _ = controller.begin_restore(1);
+        controller.adopt_restore(
+            1,
+            path,
+            SavedRepoView::default(),
+            Some(treering_core::types::RepoViewSaveHandle::for_test()),
+            "fixture".into(),
+        );
+        controller
+    }
+
+    fn fire(controller: &mut ViewStateController, patch: ViewStatePatch) -> Option<ViewSaveJob> {
+        let (token, _) = controller.note_edit(
+            1,
+            path(),
+            "fixture".into(),
+            patch,
+        )?;
+        controller.mark_timer_fired(path(), token)
+    }
+
+    fn columns(value: u16) -> ViewColumnWidths {
+        ViewColumnWidths { author: value, date: 100, hash: 60 }
+    }
+
+    #[test]
+    fn older_failure_never_overwrites_a_newer_succeeded_edit() {
+        let mut controller = controller_with_handle();
+        let job1 = fire(
+            &mut controller,
+            ViewStatePatch { columns: Some(columns(200)), ..ViewStatePatch::default() },
+        )
+        .expect("first job");
+        let job2 = fire(
+            &mut controller,
+            ViewStatePatch { columns: Some(columns(250)), ..ViewStatePatch::default() },
+        )
+        .expect("second job");
+        let job3 = fire(
+            &mut controller,
+            ViewStatePatch { columns: Some(columns(300)), ..ViewStatePatch::default() },
+        )
+        .expect("third job");
+
+        // The oldest save failed. Its column value is superseded twice, so it
+        // must not return to the retry queue and later repaint 200 over 300.
+        controller.save_failed(&job1);
+        let mut saved = SavedRepoView::default();
+        saved.columns = columns(250);
+        controller.save_succeeded(&job2, saved);
+        assert_eq!(controller.view().columns, columns(300));
+        let mut saved = SavedRepoView::default();
+        saved.columns = columns(300);
+        controller.save_succeeded(&job3, saved);
+        assert_eq!(
+            controller.view().columns,
+            columns(300),
+            "the newest value stays after every result settles"
+        );
+        assert_ne!(
+            controller.view().columns.author,
+            200,
+            "the stale failed value must not repaint"
+        );
+    }
+
+    #[test]
+    fn failed_save_retries_only_fields_no_newer_job_or_edit_superseded() {
+        let mut controller = controller_with_handle();
+        let failed = fire(
+            &mut controller,
+            ViewStatePatch {
+                columns: Some(columns(200)),
+                file_view: Some(treering_core::types::FileViewType::List),
+                ..ViewStatePatch::default()
+            },
+        )
+        .expect("failed job");
+        let newer = fire(
+            &mut controller,
+            ViewStatePatch { columns: Some(columns(250)), ..ViewStatePatch::default() },
+        )
+        .expect("newer job");
+
+        controller.save_failed(&failed);
+        let slot: &RepoViewSlot = controller.slots.get(&path()).expect("slot");
+        assert_eq!(
+            slot.dirty.columns, None,
+            "the superseded column value is not retried"
+        );
+        assert_eq!(
+            slot.dirty.file_view,
+            Some(treering_core::types::FileViewType::List),
+            "the field no newer job touched stays queued for the next save"
+        );
+        assert!(!slot.save_failed, "a newer job still owns the failure latch");
+        let _ = newer;
+    }
+
+    #[test]
+    fn latest_failure_keeps_the_whole_patch_for_the_next_edit() {
+        let mut controller = controller_with_handle();
+        let failed = fire(
+            &mut controller,
+            ViewStatePatch { columns: Some(columns(200)), ..ViewStatePatch::default() },
+        )
+        .expect("failed job");
+        controller.save_failed(&failed);
+        let slot = controller.slots.get(&path()).expect("slot");
+        assert_eq!(slot.dirty.columns, Some(columns(200)));
+        assert!(slot.save_failed);
+    }
 }
 

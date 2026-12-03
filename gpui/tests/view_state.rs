@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use gpui::{Entity, TestAppContext, VisualTestContext};
+use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext};
 use treering::app_state::{AppState, GraphSelectionRequest};
 
 use treering::jobs::Jobs;
@@ -898,4 +898,508 @@ fn fresh_repository_defaults_do_not_create_a_view_store(cx: &mut TestAppContext)
         assert_eq!(state.view_save_count(), 0);
     });
     assert!(!data.join("repo-states.json").exists(), "a restore must not write defaults");
+}
+
+/// One temporary session-backed fixture used by the restore-race cases. The
+/// helper keeps the lock, temp root and worker guard alive for the test.
+struct RestoreFixture {
+    _lock: std::sync::MutexGuard<'static, ()>,
+    _temp: TempRoot,
+    home: PathBuf,
+    data: PathBuf,
+    root: PathBuf,
+    session: Arc<CoreSession>,
+    jobs: Jobs,
+    _workers: JoinWorkers,
+    repo_id: String,
+    project_id: String,
+    repository_id: String,
+    orphan: String,
+}
+
+impl RestoreFixture {
+    fn new(label: &str, branch: &str) -> Self {
+        let _lock = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let temp = TempRoot::new(label);
+        let home = temp.0.join("home");
+        let data = temp.0.join("data");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&data).unwrap();
+        let root = temp.0.join("repo");
+        init_repo(&root, &home);
+        let orphan = add_orphan_branch(&root, &home, branch);
+        let session = CoreSession::open_in(data.clone()).unwrap();
+        let jobs = Jobs::default();
+        let _workers = JoinWorkers(jobs.clone());
+        let (repo_id, project_id, repository_id) = open_registered(&session, &root);
+        Self {
+            _lock,
+            _temp: temp,
+            home,
+            data,
+            root,
+            session,
+            jobs,
+            _workers,
+            repo_id,
+            project_id,
+            repository_id,
+            orphan,
+        }
+    }
+
+    fn reopen(&self) -> String {
+        reopen(&self.session, &self.project_id, &self.repository_id)
+    }
+}
+
+fn click_selector(cx: &mut VisualTestContext, selector: &'static str) {
+    let bounds = cx
+        .debug_bounds(selector)
+        .unwrap_or_else(|| panic!("missing debug selector {selector}"));
+    cx.simulate_click(bounds.center(), Modifiers::none());
+    cx.run_until_parked();
+}
+
+fn wait_selector(cx: &mut VisualTestContext, selector: &'static str) {
+    wait_until(cx, selector, |cx| cx.debug_bounds(selector).is_some());
+}
+
+#[gpui::test]
+fn restore_keeps_an_option_edit_that_arrives_while_the_store_read_is_running(
+    cx: &mut TestAppContext,
+) {
+    let fixture = RestoreFixture::new("restore-option-edit", "isolated");
+    let (state, graph, cx) = mount(cx, fixture.session.clone(), fixture.jobs.clone());
+    state.update(cx, |state, cx| {
+        state.open_session_repo(fixture.root.clone(), fixture.repo_id.clone(), None, cx)
+    });
+    wait_graph(&state, cx);
+    state.update(cx, |state, cx| {
+        state.note_view_filter(
+            SavedBranchFilter {
+                mode: SavedFilterMode::Branches,
+                refs: vec![b"refs/heads/isolated".to_vec()],
+                globs: Vec::new(),
+            },
+            cx,
+        );
+        state.note_view_options(
+            ViewStatePatch {
+                show_tags: Some(Override::Disabled),
+                ..ViewStatePatch::default()
+            },
+            cx,
+        );
+    });
+    wait_until(cx, "saved filter and option override", |cx| {
+        state.read_with(cx, |state, _| state.view_save_count()) > 0
+            && fixture.data.join("repo-states.json").exists()
+    });
+    let saves_before = state.read_with(cx, |state, _| state.view_save_count());
+
+    // Hold the next restore worker before its store read. The edit below lands
+    // strictly after the read began and strictly before its result is adopted.
+    let gate = state.update(cx, |state, _| state.install_view_restore_gate());
+    state.update(cx, |state, cx| {
+        state.open_session_repo(
+            fixture.root.clone(),
+            fixture.reopen(),
+            None,
+            cx,
+        )
+    });
+    gate.wait_until_reached();
+    state.update(cx, |state, cx| {
+        state.note_view_options(
+            ViewStatePatch {
+                show_tags: Some(Override::Enabled),
+                ..ViewStatePatch::default()
+            },
+            cx,
+        );
+    });
+    gate.open();
+    wait_graph(&state, cx);
+    wait_until(cx, "option edit saved after restore", |cx| {
+        state.read_with(cx, |state, _| state.view_save_count()) > saves_before
+    });
+
+    state.read_with(cx, |state, _| {
+        assert_eq!(state.view_restore_count(), 2);
+        assert_eq!(
+            state.repository_view().branch_filter.refs,
+            vec![b"refs/heads/isolated".to_vec()],
+            "the saved filter survives the concurrent option edit"
+        );
+        assert_eq!(
+            state.repository_view().show_tags,
+            Override::Enabled,
+            "the edit made during restore is the newest value"
+        );
+        assert!(
+            state.graph_request().options.show_tags,
+            "the read request must use the effective option, not the stale pre-restore copy"
+        );
+        assert!(state.effective_graph_options().show_tags);
+        assert_eq!(
+            state.graph().unwrap().commits.iter().map(|commit| commit.hash.as_str()).collect::<Vec<_>>(),
+            vec![fixture.orphan.as_str()],
+            "the first read already uses the saved branch filter"
+        );
+    });
+    let contents = fs::read_to_string(fixture.data.join("repo-states.json")).unwrap();
+    assert!(contents.contains("\"showTags\":\"enabled\""), "{contents}");
+    assert!(contents.contains(&raw_hex(b"refs/heads/isolated")), "{contents}");
+    let columns = graph.read_with(cx, |graph, _| graph.column_widths());
+    assert_eq!(columns.author, 150.0);
+}
+
+#[gpui::test]
+fn restore_keeps_a_filter_edit_that_arrives_while_the_store_read_is_running(
+    cx: &mut TestAppContext,
+) {
+    let fixture = RestoreFixture::new("restore-filter-edit", "isolated");
+    let (state, _graph, cx) = mount(cx, fixture.session.clone(), fixture.jobs.clone());
+    state.update(cx, |state, cx| {
+        state.open_session_repo(fixture.root.clone(), fixture.repo_id.clone(), None, cx)
+    });
+    wait_graph(&state, cx);
+    state.update(cx, |state, cx| {
+        state.note_view_filter(
+            SavedBranchFilter {
+                mode: SavedFilterMode::Branches,
+                refs: vec![b"refs/heads/isolated".to_vec()],
+                globs: Vec::new(),
+            },
+            cx,
+        );
+    });
+    wait_until(cx, "saved isolated filter", |cx| {
+        state.read_with(cx, |state, _| state.view_save_count()) > 0
+            && fixture.data.join("repo-states.json").exists()
+    });
+
+    let gate = state.update(cx, |state, _| state.install_view_restore_gate());
+    state.update(cx, |state, cx| {
+        state.open_session_repo(fixture.root.clone(), fixture.reopen(), None, cx)
+    });
+    gate.wait_until_reached();
+    state.update(cx, |state, cx| {
+        state.note_view_filter(
+            SavedBranchFilter {
+                mode: SavedFilterMode::Branches,
+                refs: vec![b"refs/heads/main".to_vec()],
+                globs: Vec::new(),
+            },
+            cx,
+        );
+    });
+    gate.open();
+    wait_graph(&state, cx);
+
+    state.read_with(cx, |state, _| {
+        assert_eq!(state.view_restore_count(), 2);
+        assert_eq!(
+            state.repository_view().branch_filter.refs,
+            vec![b"refs/heads/main".to_vec()],
+            "the newer filter edit wins over the value captured for the restore"
+        );
+        match &state.graph_request().selection {
+            GraphSelectionRequest::Branches { .. } => {}
+            other => panic!("expected a restored branch selection, got {other:?}"),
+        }
+        assert_eq!(
+            state.requested_raw_refs(),
+            &[b"refs/heads/main".to_vec()],
+            "the read resolves the newest exact identity"
+        );
+        let graph = state.graph().unwrap();
+        let commits = graph.commits.iter().map(|commit| commit.hash.as_str()).collect::<Vec<_>>();
+        assert!(
+            !commits.contains(&fixture.orphan.as_str()),
+            "the page must not be built from the older isolated filter: {commits:?}"
+        );
+    });
+}
+
+#[gpui::test]
+fn toolbar_refresh_during_restore_waits_for_it_and_keeps_the_pending_columns(
+    cx: &mut TestAppContext,
+) {
+    let fixture = RestoreFixture::new("restore-refresh", "isolated");
+    let (state, graph, cx) = mount(cx, fixture.session.clone(), fixture.jobs.clone());
+    state.update(cx, |state, cx| {
+        state.open_session_repo(fixture.root.clone(), fixture.repo_id.clone(), None, cx)
+    });
+    wait_graph(&state, cx);
+    state.update(cx, |state, cx| {
+        state.note_view_filter(
+            SavedBranchFilter {
+                mode: SavedFilterMode::Branches,
+                refs: vec![b"refs/heads/isolated".to_vec()],
+                globs: Vec::new(),
+            },
+            cx,
+        );
+    });
+    wait_until(cx, "saved isolated filter", |cx| {
+        state.read_with(cx, |state, _| state.view_save_count()) > 0
+            && fixture.data.join("repo-states.json").exists()
+    });
+
+    let gate = state.update(cx, |state, _| state.install_view_restore_gate());
+    state.update(cx, |state, cx| {
+        state.open_session_repo(fixture.root.clone(), fixture.reopen(), None, cx)
+    });
+    gate.wait_until_reached();
+    let pending_columns = ViewColumnWidths { author: 220, date: 111, hash: 95 };
+    state.update(cx, |state, cx| {
+        let epoch = state.repo_epoch();
+        assert!(state.note_view_columns(epoch, pending_columns, cx));
+        // The find toolbar's Refresh command: a new revision replaces the
+        // claimed read while the same repository's restore is still running.
+        state.refresh_graph(cx);
+    });
+    gate.open();
+    wait_graph(&state, cx);
+
+    state.read_with(cx, |state, _| {
+        assert_eq!(state.view_restore_count(), 2, "each open restores once");
+        assert_eq!(
+            state.repository_view().columns,
+            pending_columns,
+            "the columns edit made during the restore is preserved"
+        );
+        assert_eq!(
+            state.repository_view().branch_filter.refs,
+            vec![b"refs/heads/isolated".to_vec()],
+            "the saved filter is not discarded by the refresh revision"
+        );
+        let graph = state.graph().unwrap();
+        let commits = graph.commits.iter().map(|commit| commit.hash.as_str()).collect::<Vec<_>>();
+        assert_eq!(
+            commits,
+            vec![fixture.orphan.as_str()],
+            "the post-refresh read is the restored saved-filter page"
+        );
+        assert!(state.graph_read_count() >= 3);
+    });
+    let columns = graph.read_with(cx, |graph, _| graph.column_widths());
+    assert_eq!(columns.author, 220.0);
+    assert_eq!(columns.date, 111.0);
+    assert_eq!(columns.hash, 95.0);
+}
+
+#[gpui::test]
+fn session_backed_file_view_toggle_does_not_change_the_global_default(
+    cx: &mut TestAppContext,
+) {
+    let fixture = RestoreFixture::new("details-file-view", "unused");
+    let (state, _graph, cx) = mount(cx, fixture.session.clone(), fixture.jobs.clone());
+    state.update(cx, |state, cx| {
+        state.open_session_repo(fixture.root.clone(), fixture.repo_id.clone(), None, cx)
+    });
+    wait_graph(&state, cx);
+    let global_before = fixture.session.preferences().details.file_view;
+    assert_eq!(global_before, treering_core::types::FileView::Tree);
+
+    state.update(cx, |state, cx| {
+        let revision = state.graph_revision();
+        assert!(state.select_row(revision, 0, cx));
+    });
+    wait_selector(cx, "detail-view-toggle");
+    click_selector(cx, "detail-view-toggle");
+    wait_until(cx, "repository file view recorded", |cx| {
+        state.read_with(cx, |state, _| {
+            state.repository_view().file_view == treering_core::types::FileViewType::List
+        })
+    });
+    wait_until(cx, "repository file view saved", |cx| {
+        state.read_with(cx, |state, _| state.view_save_count()) > 0
+            && fixture.data.join("repo-states.json").exists()
+    });
+
+    let global_after = fixture.session.preferences().details.file_view;
+    assert_eq!(
+        global_after,
+        treering_core::types::FileView::Tree,
+        "a session-backed repository must not rewrite the global default"
+    );
+    let stored = fixture.session.reload_preferences().expect("reload preferences");
+    assert_eq!(
+        stored.preferences.details.file_view,
+        treering_core::types::FileView::Tree,
+        "the global preference file keeps its default"
+    );
+    assert_eq!(
+        state.read_with(cx, |state, _| state.effective_file_view()),
+        treering_core::types::FileViewType::List,
+        "the repository override is what this repository shows"
+    );
+    let contents = fs::read_to_string(fixture.data.join("repo-states.json")).unwrap();
+    assert!(contents.contains("\"fileView\":\"list\""), "{contents}");
+}
+
+#[gpui::test]
+fn find_branch_picker_uses_the_repository_remote_override(cx: &mut TestAppContext) {
+    let fixture = RestoreFixture::new("find-picker-remotes", "unused");
+    // A remote-tracking ref makes the picker have something to hide.
+    let head = git(&fixture.root, &fixture.home, &["rev-parse", "HEAD"]);
+    git(
+        &fixture.root,
+        &fixture.home,
+        &["update-ref", "refs/remotes/origin/main", &head],
+    );
+    let (state, _graph, cx) = mount(cx, fixture.session.clone(), fixture.jobs.clone());
+    state.update(cx, |state, cx| {
+        state.open_session_repo(fixture.root.clone(), fixture.repo_id.clone(), None, cx)
+    });
+    wait_graph(&state, cx);
+    state.update(cx, |state, cx| {
+        state.note_view_options(
+            ViewStatePatch {
+                show_remote_branches: Some(Override::Disabled),
+                ..ViewStatePatch::default()
+            },
+            cx,
+        );
+    });
+    wait_until(cx, "hidden remote override", |cx| {
+        state.read_with(cx, |state, _| {
+            !state.effective_graph_options().show_remote_branches
+        })
+    });
+    wait_graph(&state, cx);
+
+    click_selector(cx, "find-branch-toggle");
+    assert!(
+        cx.debug_bounds("find-branch-option-refs/heads/main").is_some(),
+        "the local branch stays listed"
+    );
+    assert!(
+        cx.debug_bounds("find-branch-option-refs/remotes/origin/main").is_none(),
+        "the picker must honor the repository's showRemoteBranches override"
+    );
+}
+
+#[gpui::test]
+fn graph_row_planning_uses_the_repository_stash_override(cx: &mut TestAppContext) {
+    use treering::data::{LoadedGraph, repo_graph_from_result};
+    use treering_core::types::LoadGraphRequest;
+
+    let fixture = RestoreFixture::new("rows-stash", "unused");
+    fs::write(fixture.root.join("stash-me.txt"), b"stash me\n").unwrap();
+    git(
+        &fixture.root,
+        &fixture.home,
+        &["stash", "push", "-u", "-m", "wip stash"],
+    );
+    let stash_oid = git(&fixture.root, &fixture.home, &["rev-parse", "refs/stash"]);
+    let (state, graph, cx) = mount(cx, fixture.session.clone(), fixture.jobs.clone());
+    state.update(cx, |state, cx| {
+        state.open_session_repo(fixture.root.clone(), fixture.repo_id.clone(), None, cx)
+    });
+    wait_graph(&state, cx);
+    state.update(cx, |state, cx| {
+        state.note_view_options(
+            ViewStatePatch {
+                show_stashes: Some(Override::Disabled),
+                ..ViewStatePatch::default()
+            },
+            cx,
+        );
+    });
+    wait_until(cx, "hidden stash override", |cx| {
+        state.read_with(cx, |state, _| {
+            !state.effective_graph_options().show_stashes
+        })
+    });
+    wait_graph(&state, cx);
+
+    // A fixture page loaded with the global default still carries the stash
+    // commit. The row planner must honor the repository override and omit it.
+    let request = state.read_with(cx, |state, _| {
+        let mut options = state.graph_request().options.clone();
+        options.show_stashes = true;
+        (state.repo_session().map(|repo| repo.repo_id.clone()), options)
+    });
+    let (Some(repo_id), options) = request else {
+        panic!("session-backed fixture");
+    };
+    let page = fixture
+        .session
+        .load_graph(
+            LoadGraphRequest::Load {
+                request_id: "rows-stash-page".into(),
+                repo_id: repo_id.clone(),
+                selection: treering_core::types::GraphSelection::All,
+                options,
+                count: 50,
+            },
+            Default::default(),
+        )
+        .expect("stash fixture page");
+    assert!(
+        page.commits.iter().any(|commit| commit.stash.is_some()),
+        "the published page does carry the stash commit"
+    );
+    let refs = fixture
+        .session
+        .retained_native_refs(&repo_id, &page.query_id)
+        .expect("fixture refs");
+    let path_label = fixture.root.display().to_string();
+    let view = repo_graph_from_result(&page, &refs, &path_label, false).expect("projection");
+    let revision = state.read_with(cx, |state, _| state.graph_revision());
+    state.update(cx, |state, cx| {
+        assert!(state.publish_session_graph(
+            revision,
+            LoadedGraph {
+                view,
+                result: Arc::new(page),
+                native_refs: refs,
+            },
+            cx,
+        ));
+    });
+    wait_until(cx, "rows planned without stash", |cx| {
+        graph.read_with(cx, |graph, _| {
+            !graph
+                .rows()
+                .iter()
+                .any(|row| matches!(row, treering::graph::rows::DisplayRow::Stash { .. }))
+        })
+    });
+    state.read_with(cx, |state, _| {
+        assert!(
+            !state.effective_graph_options().show_stashes,
+            "the effective option is the disabled repository override"
+        );
+    });
+
+    // Enabling the override is the newest edit; the planner must now include
+    // the stash row from the same page once the ordinary reload republishes.
+    state.update(cx, |state, cx| {
+        state.note_view_options(
+            ViewStatePatch {
+                show_stashes: Some(Override::Enabled),
+                ..ViewStatePatch::default()
+            },
+            cx,
+        );
+    });
+    wait_graph(&state, cx);
+    wait_until(cx, "rows planned with stash", |cx| {
+        graph.read_with(cx, |graph, _| {
+            graph
+                .rows()
+                .iter()
+                .any(|row| matches!(row, treering::graph::rows::DisplayRow::Stash { .. }))
+        })
+    });
+    assert!(
+        state.read_with(cx, |state, _| state.effective_graph_options().show_stashes),
+        "the enabled override is effective"
+    );
+    let _ = stash_oid;
 }

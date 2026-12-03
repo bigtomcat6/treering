@@ -154,9 +154,12 @@ impl Default for RenderReport {
     }
 }
 
-fn row_options(preferences: &treering_core::types::Preferences) -> RowOptions {
+fn row_options(
+    preferences: &treering_core::types::Preferences,
+    options: &GraphOptions,
+) -> RowOptions {
     RowOptions {
-        show_stashes: preferences.graph.show_stashes,
+        show_stashes: options.show_stashes,
         show_uncommitted: preferences.graph.show_uncommitted,
         mute_merge_commits: preferences.rows.mute_merge_commits,
         mute_non_ancestors: preferences.rows.mute_non_ancestors,
@@ -170,15 +173,24 @@ enum LoadState {
     Empty { message: String, is_error: bool },
 }
 
-/// One first-read restoration returned by the claimed session worker. The UI
-/// publishes this with the graph page so the effective request, raw refs and
-/// page all become visible under the same revision.
+/// One first-read restoration returned by the claimed session worker. A toolbar
+/// edit or refresh can move the graph revision while the store read is in
+/// flight, so the view keeps the page that produced its claimed count and
+/// adopts the restore for the live revision rather than discarding it.
 struct RestoredView {
     view: SavedRepoView,
     handle: Option<RepoViewSaveHandle>,
-    options: GraphOptions,
-    filter: SavedBranchFilter,
     warnings: Vec<Warning>,
+}
+
+/// A graph read claimed while the repository view restore was still pending.
+/// The read starts only after that restore settles; the count belongs to the
+/// exact live revision so an intervening edit cannot consume it.
+#[derive(Clone, Copy)]
+struct RestoreWait {
+    revision: u64,
+    repo_epoch: u64,
+    count: usize,
 }
 
 fn effective_filter(result: &GraphResult, refs: &[NativeRef]) -> SavedBranchFilter {
@@ -321,6 +333,10 @@ pub struct GraphView {
     /// externally published page can never overlap the store read. The graph
     /// read still starts only after this restore settles and still exactly once.
     view_restore: JobSlot,
+    /// A claimed read waiting for the in-flight restore. A toolbar edit or a
+    /// refresh bumps the revision, claims a new read, and parks it here until
+    /// the same repository epoch's restore adopts its view.
+    restore_wait: Option<RestoreWait>,
     list_height: f32,
     graph_revision: u64,
     /// The repository binding this local page belongs to. A Ready page must
@@ -376,6 +392,7 @@ impl GraphView {
         let selection_epoch = state.read_with(cx, |state, _| state.selection_epoch());
         let display_epoch = state.read_with(cx, |state, _| state.display_epoch());
         let preferences = state.read_with(cx, |state, _| state.preferences());
+        let effective_options = state.read_with(cx, |state, _| state.effective_graph_options());
         let mut view = Self {
             app: state.clone(),
             state: if has_repo {
@@ -390,7 +407,7 @@ impl GraphView {
             offset: 0.0,
             selected: 0,
             rows: Vec::new(),
-            row_options: row_options(&preferences),
+            row_options: row_options(&preferences, &effective_options),
             auto_load: preferences.paging.auto_load,
             more_error: None,
             more_pending: false,
@@ -408,6 +425,7 @@ impl GraphView {
             trace_frames: perf_trace::enabled(),
             load: JobSlot::default(),
             view_restore: JobSlot::default(),
+            restore_wait: None,
             list_height,
             graph_revision: revision,
             selection_epoch,
@@ -416,7 +434,7 @@ impl GraphView {
             load_generation: 0,
             planned_graph: None,
             planned_core: None,
-            planned_options: row_options(&preferences),
+            planned_options: row_options(&preferences, &effective_options),
             row_plan_epoch: 0,
             loader,
             repo_epoch: state.read_with(cx, |state, _| state.repo_epoch()),
@@ -440,7 +458,7 @@ impl GraphView {
     fn start_load(&mut self, revision: u64, cx: &mut Context<Self>) {
         self.load.invalidate();
         self.load_generation = self.load_generation.wrapping_add(1);
-        let (path, query, label, session, repo, repo_epoch, preferences) =
+        let (path, query, label, session, repo, repo_epoch) =
             self.app.read_with(cx, |state, _| {
                 (
                     state.requested_path().to_path_buf(),
@@ -449,7 +467,6 @@ impl GraphView {
                     state.session(),
                     state.repo_session().cloned(),
                     state.repo_epoch(),
-                    state.preferences(),
                 )
             });
         // Claim the read through the T6 owner. `None` means this revision has
@@ -472,6 +489,8 @@ impl GraphView {
         }
         let state = self.app.clone();
         let jobs = self.app.read_with(cx, |state, _| state.jobs());
+        #[cfg(debug_assertions)]
+        let view_restore_gate = self.app.read_with(cx, |state, _| state.view_restore_gate());
         if let (Some(session), Some(repo)) = (session, repo) {
             // Restore the saved view in the claimed session slot before the
             // first graph read. A clean restore schedules no save; only an
@@ -482,11 +501,14 @@ impl GraphView {
             if let Some(overlay) = restore {
                 let restore_path = path.clone();
                 let repo_id = repo.repo_id.clone();
-                let preferences = preferences.clone();
                 self.view_restore.start(
                     &jobs,
                     cx,
                     move |_| {
+                        #[cfg(debug_assertions)]
+                        if let Some(gate) = view_restore_gate.clone() {
+                            gate.wait();
+                        }
                         session
                             .service()
                             .restore_repo_view(GetRepoStateRequest {
@@ -496,44 +518,54 @@ impl GraphView {
                             .map(|result| {
                                 let mut view = result.view;
                                 view.apply_patch(&overlay);
-                                let options = view.graph_options(&preferences);
-                                let filter = view.branch_filter.clone();
                                 RestoredView {
                                     view,
                                     handle: result.handle,
-                                    options,
-                                    filter,
                                     warnings: result.warnings,
                                 }
                             })
                             .map_err(|error| error.message)
                     },
                     move |view, result, cx| {
-                        let live = state.read_with(cx, |state, _| {
+                        let (live_revision, live_epoch) = state.read_with(cx, |state, _| {
                             (state.graph_revision(), state.repo_epoch())
                         });
-                        match result {
+                        if live_epoch != repo_epoch {
+                            // The page moved; keep only its save capability.
+                            let path = restore_path.clone();
+                            let handle = match result {
+                                Ok(Ok(restored)) => restored.handle,
+                                _ => None,
+                            };
+                            state.update(cx, |state, _| {
+                                state.capture_stale_view_restore(
+                                    repo_epoch,
+                                    path,
+                                    SavedRepoView::default(),
+                                    handle,
+                                );
+                                state.release_graph_load_claim(revision);
+                            });
+                            view.restore_wait = None;
+                            return;
+                        }
+                        // A toolbar edit or refresh may have advanced the
+                        // revision while the store read was running. The same
+                        // repository epoch must still finish its restore before
+                        // any page read, and the read that replaced ours already
+                        // claimed its count in `restore_wait`.
+                        let parked = view
+                            .restore_wait
+                            .filter(|wait| wait.repo_epoch == repo_epoch)
+                            .map(|wait| (wait.revision, wait.count));
+                        view.restore_wait = None;
+                        let settled = match result {
                             Ok(Ok(restored)) => {
-                                if live != (revision, repo_epoch) {
-                                    let path = restore_path.clone();
-                                    state.update(cx, |state, _| {
-                                        state.capture_stale_view_restore(
-                                            repo_epoch,
-                                            path,
-                                            restored.view,
-                                            restored.handle,
-                                        );
-                                        state.release_graph_load_claim(revision);
-                                    });
-                                    return;
-                                }
                                 let adopted = state.update(cx, |state, cx| {
                                     state.adopt_restored_view(
                                         repo_epoch,
                                         restored.view,
                                         restored.handle,
-                                        restored.options,
-                                        restored.filter,
                                         restored.warnings,
                                         cx,
                                     )
@@ -544,22 +576,16 @@ impl GraphView {
                                     });
                                     return;
                                 }
-                                view.start_session_read(revision, count, repo_epoch, true, cx);
+                                true
                             }
                             Ok(Err(message)) => {
-                                if live != (revision, repo_epoch) {
-                                    state.update(cx, |state, _| {
-                                        state.release_graph_load_claim(revision);
-                                    });
-                                    return;
-                                }
                                 state.update(cx, |state, cx| {
                                     state.report_view_restore_failure(repo_epoch, message, cx);
                                     state.abandon_view_restore(repo_epoch);
                                 });
-                                view.start_session_read(revision, count, repo_epoch, false, cx);
+                                false
                             }
-                            Err(JobError::Shutdown) => {}
+                            Err(JobError::Shutdown) => return,
                             Err(error) => {
                                 let message = match error {
                                     JobError::Spawn(message) => message,
@@ -568,21 +594,53 @@ impl GraphView {
                                     }
                                     JobError::Shutdown => unreachable!(),
                                 };
-                                if live != (revision, repo_epoch) {
-                                    state.update(cx, |state, _| {
-                                        state.release_graph_load_claim(revision);
-                                    });
-                                    return;
-                                }
                                 state.update(cx, |state, cx| {
                                     state.report_view_restore_failure(repo_epoch, message, cx);
                                     state.abandon_view_restore(repo_epoch);
                                 });
-                                view.start_session_read(revision, count, repo_epoch, false, cx);
+                                false
                             }
-                        }
+                        };
+                        // Start exactly one read: the live revision's parked
+                        // claim when an edit/refresh replaced ours, otherwise
+                        // the original claim. Both are gated on this restore
+                        // having settled, so no default-request read ran first.
+                        let (target_revision, target_count) = if live_revision == revision {
+                            (revision, count)
+                        } else if let Some(parked) = parked.filter(|(revision, _)| *revision == live_revision) {
+                            parked
+                        } else {
+                            // No claimed read belongs to the live revision; the
+                            // ordinary load policy starts one after this
+                            // restore is visible.
+                            state.update(cx, |state, _| {
+                                state.release_graph_load_claim(revision);
+                            });
+                            view.start_load(live_revision, cx);
+                            return;
+                        };
+                        view.start_session_read(
+                            target_revision,
+                            target_count,
+                            repo_epoch,
+                            settled,
+                            cx,
+                        );
                     },
                 );
+                return;
+            }
+            if self.app.read_with(cx, |state, _| state.view_restore_pending()) {
+                // Another revision (a toolbar edit or refresh) already claimed
+                // this read while the restore is still running. Park the exact
+                // count so the restore can start the read for that revision; a
+                // pre-restore read would consume the epoch's only claim and
+                // publish the wrong filter.
+                self.restore_wait = Some(RestoreWait {
+                    revision,
+                    repo_epoch,
+                    count,
+                });
                 return;
             }
             self.start_session_read(revision, count, repo_epoch, false, cx);
@@ -635,7 +693,7 @@ impl GraphView {
         restored: bool,
         cx: &mut Context<Self>,
     ) {
-        let (path_label, worker_label, session, repo_id, request, raw_refs, already_published) =
+        let (path_label, worker_label, session, repo_id, request, raw_refs, already_published, saved_refs) =
             self.app.read_with(cx, |state, _| {
                 (
                     state.requested_path().display().to_string(),
@@ -645,8 +703,14 @@ impl GraphView {
                     state.graph_request().clone(),
                     state.requested_raw_refs().to_vec(),
                     state.graph().is_some(),
+                    state.requested_saved_refs(),
                 )
             });
+        // A continuation of the same first-read restoration (a toolbar edit or
+        // refresh advanced the revision after adoption but before the page
+        // existed) still needs the saved-identity path: no live catalog exists
+        // to rebind those exact bytes yet.
+        let saved_view_read = restored || (!raw_refs.is_empty() && saved_refs);
         if restored && already_published {
             // A page was published by an explicit fixture while the restore ran.
             // Do not start a second production read over it; release the claim
@@ -684,7 +748,7 @@ impl GraphView {
                     options: request.options,
                     count,
                 };
-                let result = if restored {
+                let result = if saved_view_read {
                     session
                         .service()
                         .load_graph_for_saved_refs(request, &raw_refs, cancel)?
@@ -703,8 +767,8 @@ impl GraphView {
                             false,
                         )
                     })?;
-                let filter = restored.then(|| effective_filter(&result, &refs));
-                let warnings: Vec<Warning> = if restored {
+                let filter = saved_view_read.then(|| effective_filter(&result, &refs));
+                let warnings: Vec<Warning> = if saved_view_read {
                     result
                         .warnings
                         .iter()
@@ -818,6 +882,7 @@ impl GraphView {
             limit_reached,
             session_present,
             saved_views,
+            effective_options,
         ) = state.read_with(cx, |state, _| {
             (
                 state.graph_revision(),
@@ -836,16 +901,22 @@ impl GraphView {
                 state.limit_reached(),
                 state.session().is_some(),
                 state.view_columns(),
+                state.effective_graph_options(),
             )
         });
         let mut changed = false;
+        if revision != self.graph_revision || repo_epoch != self.repo_epoch {
+            // A previous binding's parked read can never authorize a read for
+            // this one; the ordinary load path starts the new claim.
+            self.restore_wait = None;
+        }
         if repo_epoch != self.repo_epoch {
             // A repository switch starts from its own (not the previous
             // repository's) column widths. A restore adopts the saved widths
             // when its first page lands.
             self.columns = columns_from_saved(saved_views);
         }
-        let options = row_options(&preferences);
+        let options = row_options(&preferences, &effective_options);
         if options != self.row_options || preferences.paging.auto_load != self.auto_load {
             self.row_options = options;
             self.auto_load = preferences.paging.auto_load;

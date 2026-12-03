@@ -195,27 +195,11 @@ fn hex_decode(value: &str) -> Option<Vec<u8>> {
 fn read_view(map: &Map<String, Value>) -> (SavedRepoView, Vec<Warning>) {
     let mut view = SavedRepoView::default();
     let mut warnings = Vec::new();
-    let decode_refs = |value: &Value| -> Option<Vec<Vec<u8>>> {
-        let list = value.as_array()?;
-        if list.len() > 64 {
-            return None;
-        }
-        let mut refs = Vec::with_capacity(list.len());
-        let mut bytes = 0usize;
-        for item in list {
-            let text = item.as_str()?;
-            let raw = hex_decode(text)?;
-            if raw.len() > 512
-                || !raw.starts_with(b"refs/")
-                || raw.iter().any(|byte| *byte == 0 || *byte < 0x20)
-            {
-                return None;
-            }
-            bytes += raw.len();
-            refs.push(raw);
-        }
-        (bytes <= VIEW_KEY_MAX).then_some(refs)
-    };
+    // Decode every stored identity independently. One damaged entry (bad hex,
+    // truncated bytes, a non-`refs/` name) must not discard its valid siblings:
+    // they are the only lossless record of the user's exact filter, and the
+    // branch mode must stay usable for unrelated saves.
+    let mut refs_damaged = false;
     if let Some(value) = map.get(K_BRANCH_MODE) {
         match mode_of(value) {
             Some(mode) => view.branch_filter.mode = mode,
@@ -223,9 +207,46 @@ fn read_view(map: &Map<String, Value>) -> (SavedRepoView, Vec<Warning>) {
         }
     }
     if let Some(value) = map.get(K_BRANCH_REFS) {
-        match decode_refs(value) {
-            Some(refs) => view.branch_filter.refs = refs,
-            None => warnings.push(view_warning("invalidViewState", "保存的分支筛选引用不合法，已使用默认值。")),
+        if let Some(list) = value.as_array() {
+            let mut refs = Vec::new();
+            let mut bytes = 0usize;
+            for (index, item) in list.iter().enumerate() {
+                if index >= 64 {
+                    refs_damaged = true;
+                    break;
+                }
+                let decoded = item.as_str().and_then(|text| {
+                    let raw = hex_decode(text)?;
+                    if raw.len() > 512
+                        || !raw.starts_with(b"refs/")
+                        || raw.iter().any(|byte| *byte == 0 || *byte < 0x20)
+                    {
+                        return None;
+                    }
+                    Some(raw)
+                });
+                match decoded {
+                    Some(raw) => {
+                        bytes += raw.len();
+                        refs.push(raw);
+                    }
+                    None => refs_damaged = true,
+                }
+            }
+            if bytes > VIEW_KEY_MAX {
+                refs_damaged = true;
+                refs.clear();
+            }
+            view.branch_filter.refs = refs;
+        }
+        if !value.is_array() {
+            refs_damaged = true;
+        }
+        if refs_damaged {
+            warnings.push(view_warning(
+                "invalidViewState",
+                "部分保存的分支筛选引用不合法，已忽略这些引用。",
+            ));
         }
     }
     if let Some(value) = map.get(K_BRANCH_GLOBS) {
@@ -310,6 +331,20 @@ fn read_view(map: &Map<String, Value>) -> (SavedRepoView, Vec<Warning>) {
             Some(remotes) => view.hidden_remotes = remotes,
             None => warnings.push(view_warning("invalidViewState", "保存的隐藏远程不合法，已使用默认值。")),
         }
+    }
+    if view.branch_filter.mode == SavedFilterMode::Branches
+        && view.branch_filter.refs.is_empty()
+        && view.branch_filter.globs.is_empty()
+    {
+        // A restored branch mode must carry at least one criterion. Keeping it
+        // empty would both make the first request invalid and make every later
+        // save of an unrelated field fail `validate_view`; fall back to all
+        // branches and say so.
+        view.branch_filter.mode = SavedFilterMode::All;
+        warnings.push(view_warning(
+            "invalidViewState",
+            "保存的分支筛选缺少有效条件，已显示全部分支。",
+        ));
     }
     (view, warnings)
 }
@@ -613,8 +648,103 @@ mod tests {
     use super::{normalize, RepoStateStore};
     use crate::review::repo_key;
     use crate::test_common::TestRepo;
-    use crate::types::{Override, RepoState};
+    use crate::types::{Override, RepoState, SavedFilterMode, ViewColumnWidths, ViewStatePatch};
     use std::path::Path;
+
+    fn columns(width: u16) -> ViewColumnWidths {
+        ViewColumnWidths { author: width, date: 120, hash: 80 }
+    }
+
+    #[test]
+    fn damaged_saved_refs_keep_valid_identities_and_unrelated_saves() {
+        // One valid exact identity, one non-hex value, one identity with an
+        // embedded NUL: the valid bytes survive and the bad entries only warn.
+        let valid_ref = "726566732f68656164732f6d61696e";
+        let non_utf8 = "726566732f68656164732f62ff";
+        let bad_ref = "726566732f68656164732f6200";
+        let dir = TestRepo::empty();
+        let store = RepoStateStore::open(&dir.root);
+        let key = repo_key(Path::new("/a")).to_string();
+        let mut state = RepoState::default();
+        state.view.0.insert("branchMode".into(), serde_json::Value::from("branches"));
+        state.view.0.insert(
+            "branchRefs".into(),
+            serde_json::json!([valid_ref, "zz", non_utf8, bad_ref]),
+        );
+        state.view.0.insert("branchGlobs".into(), serde_json::json!([]));
+        store.put(&key, &state).unwrap();
+
+        let (view, warnings) = store.restore_view(&key).unwrap();
+        assert_eq!(
+            view.branch_filter.refs,
+            vec![b"refs/heads/main".to_vec(), b"refs/heads/b\xff".to_vec()],
+            "valid exact identities survive their damaged siblings"
+        );
+        assert!(
+            warnings.iter().any(|warning| warning.code == "invalidViewState"),
+            "the dropped identities are reported: {warnings:?}"
+        );
+
+        // The damaged filter must not make an unrelated column save fail. The
+        // old decoder dropped all refs while keeping `branches`, so validation
+        // rejected every later write to this record.
+        let wanted = columns(210);
+        let saved = store
+            .save_view(
+                &key,
+                &ViewStatePatch {
+                    columns: Some(wanted),
+                    ..ViewStatePatch::default()
+                },
+            )
+            .expect("an unrelated column save must succeed despite the damaged filter");
+        assert_eq!(saved.0.columns, wanted);
+        assert_eq!(saved.0.branch_filter.refs, view.branch_filter.refs);
+        let (reread, _) = store.restore_view(&key).unwrap();
+        assert_eq!(reread.columns, wanted);
+        assert_eq!(reread.branch_filter.refs, view.branch_filter.refs);
+    }
+
+    #[test]
+    fn damaged_filter_with_no_valid_criteria_restores_all_and_saves_unrelated_fields() {
+        let dir = TestRepo::empty();
+        let store = RepoStateStore::open(&dir.root);
+        let key = repo_key(Path::new("/a")).to_string();
+        let mut state = RepoState::default();
+        state.name = Some("Saved".into());
+        state.view.0.insert("branchMode".into(), serde_json::Value::from("branches"));
+        state.view.0.insert("branchRefs".into(), serde_json::json!(["zz", ""]));
+        state.view.0.insert("branchGlobs".into(), serde_json::json!([]));
+        store.put(&key, &state).unwrap();
+
+        let (view, warnings) = store.restore_view(&key).unwrap();
+        assert_eq!(
+            view.branch_filter.mode,
+            SavedFilterMode::All,
+            "a branch mode with no surviving criteria cannot restore as `branches`"
+        );
+        assert!(view.branch_filter.refs.is_empty());
+        assert!(warnings.iter().any(|warning| warning.code == "invalidViewState"));
+
+        // The same write that previously failed `分支筛选缺少条件` now persists
+        // the unrelated column width and keeps the native name.
+        let wanted = columns(170);
+        let saved = store
+            .save_view(
+                &key,
+                &ViewStatePatch {
+                    columns: Some(wanted),
+                    ..ViewStatePatch::default()
+                },
+            )
+            .expect("unrelated fields must save even when the stored filter was damaged");
+        assert_eq!(saved.0.columns, wanted);
+        assert_eq!(saved.0.branch_filter.mode, SavedFilterMode::All);
+        let (reread, _) = store.restore_view(&key).unwrap();
+        assert_eq!(reread.columns, wanted);
+        let (full, _) = store.get(&key).unwrap();
+        assert_eq!(full.name.as_deref(), Some("Saved"));
+    }
 
     fn custom_state() -> RepoState {
         let fixtures: serde_json::Value =

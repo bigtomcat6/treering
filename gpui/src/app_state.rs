@@ -36,6 +36,68 @@ pub const REFRESH_FAILURE_PREFIX: &str = "Repository changed; refresh failed: ";
 pub const STALE_WRITE_GUIDANCE: &str =
     "Writes are disabled until the graph is refreshed. If refresh fails, use Retry in the status line.";
 
+/// Debug-only rendezvous for a first-read view restore worker. It lets a test
+/// perform a concurrent edit while the store read is provably still running.
+/// Every method is bounded, so a forgotten gate can never wedge a worker.
+#[cfg(debug_assertions)]
+#[derive(Default)]
+pub struct ViewRestoreGate {
+    state: std::sync::Mutex<(bool, bool)>,
+    cv: std::sync::Condvar,
+}
+
+#[cfg(debug_assertions)]
+impl ViewRestoreGate {
+    /// Called on the restore worker before its store read.
+    pub(crate) fn wait(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.0 = true;
+        self.cv.notify_all();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !state.1 {
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return;
+            }
+            let left = deadline - now;
+            let (guard, timeout) = self
+                .cv
+                .wait_timeout(state, left)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state = guard;
+            if timeout.timed_out() {
+                return;
+            }
+        }
+    }
+
+    /// Called on the test thread: blocks until the restore worker reached the
+    /// gate, so the subsequent edit happens strictly after the store read
+    /// started and strictly before it is delivered.
+    pub fn wait_until_reached(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !state.0 {
+            let now = std::time::Instant::now();
+            assert!(now < deadline, "the view restore worker never reached the test gate");
+            let left = deadline - now;
+            let (guard, timeout) = self
+                .cv
+                .wait_timeout(state, left)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state = guard;
+            assert!(!timeout.timed_out(), "the view restore worker never reached the test gate");
+        }
+    }
+
+    /// Let the blocked restore worker continue. Later restores pass through.
+    pub fn open(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.1 = true;
+        self.cv.notify_all();
+    }
+}
+
 enum RefreshRead {
     Graph(LoadedGraph),
     Reopen(PreparedProjectOpen),
@@ -205,6 +267,10 @@ pub struct AppState {
     graph_query: GraphQuery,
     graph_request: GraphRequest,
     requested_raw_refs: Vec<Vec<u8>>,
+    /// The current raw refs came from a saved view and have not yet resolved
+    /// against a live catalog in this binding. The next read must use the
+    /// saved-identity path, because no retained query exists to validate them.
+    requested_saved_refs: bool,
     display: GraphDisplay,
     display_epoch: u64,
     jobs: Jobs,
@@ -242,6 +308,11 @@ pub struct AppState {
     view_saves: u64,
     #[cfg(debug_assertions)]
     graph_loads: u64,
+    /// Debug-only seam: holds one restore worker at a known point so a test
+    /// can perform a concurrent edit deterministically. Production builds
+    /// compile both the gate and its check out.
+    #[cfg(debug_assertions)]
+    view_restore_gate: Option<std::sync::Arc<ViewRestoreGate>>,
     status: Option<StatusMessage>,
     status_epoch: u64,
     action_running: bool,
@@ -360,6 +431,7 @@ impl AppState {
             graph_query,
             graph_request,
             requested_raw_refs: Vec::new(),
+            requested_saved_refs: false,
             display,
             display_epoch: 0,
             jobs,
@@ -393,6 +465,8 @@ impl AppState {
             view_saves: 0,
             #[cfg(debug_assertions)]
             graph_loads: 0,
+            #[cfg(debug_assertions)]
+            view_restore_gate: None,
             status: None,
             status_epoch: 0,
             action_running: false,
@@ -467,18 +541,36 @@ impl AppState {
         Some(patch)
     }
 
-    /// Publish one restored repository view and the page it produced only when
-    /// this is still the live repository epoch. The caller publishes the graph
-    /// page in the same `update`, so request, raw refs and page move together.
-    /// `filter` is the effective post-resolution filter: vanished refs have been
-    /// removed and an empty result has fallen back to all branches.
+    /// A restore is claimed for this binding but has not completed. The graph
+    /// view must hold its claimed read instead of reading the pre-restore
+    /// request while the store read is still in flight.
+    pub(crate) fn view_restore_pending(&self) -> bool {
+        self.view_state.restore_pending()
+    }
+
+    /// Debug-only: install a gate that holds the next restore worker until the
+    /// test has performed its concurrent edit. Every later restore passes it.
+    #[cfg(debug_assertions)]
+    pub fn install_view_restore_gate(&mut self) -> std::sync::Arc<ViewRestoreGate> {
+        let gate = std::sync::Arc::new(ViewRestoreGate::default());
+        self.view_restore_gate = Some(gate.clone());
+        gate
+    }
+
+    #[cfg(debug_assertions)]
+    pub(crate) fn view_restore_gate(&self) -> Option<std::sync::Arc<ViewRestoreGate>> {
+        self.view_restore_gate.clone()
+    }
+
+    /// Publish one restored repository view. The caller starts the page read
+    /// from the now-effective request after this returns, so an edit that
+    /// arrived while the restore was in flight is preserved and not replaced
+    /// by the older values captured when the restore began.
     pub(crate) fn adopt_restored_view(
         &mut self,
         epoch: u64,
         view: SavedRepoView,
         handle: Option<RepoViewSaveHandle>,
-        options: GraphOptions,
-        filter: SavedBranchFilter,
         warnings: Vec<Warning>,
         cx: &mut Context<Self>,
     ) -> bool {
@@ -487,11 +579,11 @@ impl AppState {
         }
         let path = self.path.clone();
         let label = self.repository_label();
-        let mut stored = view;
-        stored.branch_filter = filter.clone();
-        let Some(_) = self.view_state.adopt_restore(epoch, path, stored, handle, label) else {
+        let Some(adopted) = self.view_state.adopt_restore(epoch, path, view, handle, label) else {
             return false;
         };
+        let filter = adopted.branch_filter.clone();
+        let options = adopted.graph_options(&self.preferences);
         let selection = match filter.mode {
             SavedFilterMode::All => GraphSelectionRequest::All,
             SavedFilterMode::Head => GraphSelectionRequest::Head,
@@ -506,14 +598,20 @@ impl AppState {
                 globs: filter.globs.clone(),
             },
         };
-        self.requested_raw_refs = if matches!(selection, GraphSelectionRequest::Branches { .. }) {
-            filter.refs.clone()
+        let saved_refs = matches!(selection, GraphSelectionRequest::Branches { .. });
+        if self.graph_query.branches.is_none() {
+            self.requested_raw_refs = if saved_refs { filter.refs.clone() } else { Vec::new() };
+            self.requested_saved_refs = saved_refs && !self.requested_raw_refs.is_empty();
+            self.graph_request = GraphRequest { selection, options: options.clone() };
+            self.graph_query.options = options;
+            self.graph_query.branches = None;
         } else {
-            Vec::new()
-        };
-        self.graph_request = GraphRequest { selection, options: options.clone() };
-        self.graph_query.options = options.clone();
-        self.graph_query.branches = None;
+            // A raw query set explicitly while the restore was in flight is
+            // newer than the saved view. Keep its selection, raw identities and
+            // options; only the repository's in-memory view and save handle are
+            // adopted, so the next read still obeys the user's request.
+            self.requested_saved_refs = false;
+        }
         if !warnings.is_empty() {
             let mut message = String::from("Saved repository view: ");
             let mut first = true;
@@ -864,8 +962,12 @@ impl AppState {
         &self.graph_request
     }
 
-    pub(crate) fn requested_raw_refs(&self) -> &[Vec<u8>] {
+    pub fn requested_raw_refs(&self) -> &[Vec<u8>] {
         &self.requested_raw_refs
+    }
+
+    pub(crate) fn requested_saved_refs(&self) -> bool {
+        self.requested_saved_refs
     }
 
     pub fn selected_oid(&self) -> Option<&str> {
@@ -1058,6 +1160,7 @@ impl AppState {
         };
         self.graph_query.options = self.graph_request.options.clone();
         self.requested_raw_refs.clear();
+        self.requested_saved_refs = false;
         self.graph = None;
         self.core_graph = None;
         self.native_refs.clear();
@@ -1093,6 +1196,7 @@ impl AppState {
         };
         self.graph_query.options = self.graph_request.options.clone();
         self.requested_raw_refs.clear();
+        self.requested_saved_refs = false;
         self.graph = None;
         self.core_graph = None;
         self.native_refs.clear();
@@ -1502,6 +1606,7 @@ impl AppState {
         };
         self.graph_request = GraphRequest { selection, options };
         self.requested_raw_refs = raw;
+        self.requested_saved_refs = false;
         self.invalidate_request(cx);
         true
     }
@@ -1533,6 +1638,7 @@ impl AppState {
             }
         }
         self.requested_raw_refs = raw;
+        self.requested_saved_refs = false;
         self.graph_query = GraphQuery {
             options: request.options.clone(),
             branches: None,
@@ -1729,6 +1835,9 @@ impl AppState {
         self.native_refs = loaded.native_refs;
         self.core_graph = Some(loaded.result);
         self.published_graph_revision = Some(graph_revision);
+        // The published page resolved the request's raw identities from a
+        // fresh catalog; a later retry may rebind them through that query.
+        self.requested_saved_refs = false;
         self.publish_page(graph_revision, Arc::new(loaded.view), live, cx)
     }
 

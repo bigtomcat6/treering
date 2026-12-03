@@ -397,6 +397,9 @@ impl DetailsPanel {
             FileView::Tree => FileView::List,
             FileView::List => FileView::Tree,
         };
+        let session_backed = self.state.read_with(cx, |state, _| {
+            state.repo_session().is_some() && state.has_restored_view()
+        });
         let epoch = self.state.read_with(cx, |state, _| state.repo_epoch());
         let file_view = match self.file_view {
             FileView::Tree => treering_core::types::FileViewType::Tree,
@@ -405,6 +408,16 @@ impl DetailsPanel {
         self.state.update(cx, |state, cx| {
             state.note_view_file_view(epoch, file_view, cx);
         });
+        if session_backed {
+            // A session-backed repository with its restored T16 view owns its
+            // file view. The global preference is only the default for
+            // repositories without an override; writing it here would change
+            // every other repository the moment the user toggles this one.
+            cx.notify();
+            return;
+        }
+        // A path-only fixture has no repository store, so the legacy global
+        // preference is its only persistence.
         self.queue_details_preferences(
             DetailsPatch {
                 file_view: Some(match self.file_view {
