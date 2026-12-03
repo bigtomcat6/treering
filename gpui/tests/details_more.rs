@@ -65,6 +65,10 @@ impl TestRepo {
     }
 
     fn git(&self, args: &[&str], date: Option<i64>) -> String {
+        self.git_with(args, date, &[])
+    }
+
+    fn git_with(&self, args: &[&str], date: Option<i64>, extra_env: &[(&str, &str)]) -> String {
         let mut command =
             Command::new(std::env::var_os("TEST_GIT").unwrap_or_else(|| "git".into()));
         command
@@ -81,6 +85,9 @@ impl TestRepo {
             .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
             .env("GIT_COMMITTER_NAME", "Fixture")
             .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid");
+        for (key, value) in extra_env {
+            command.env(key, value);
+        }
         if let Some(date) = date {
             command
                 .env("GIT_AUTHOR_DATE", format!("{date} +0000"))
@@ -109,7 +116,14 @@ impl TestRepo {
     }
 
     fn status(&self) -> String {
-        self.git(&["status", "--porcelain"], None)
+        // `--porcelain` with GIT_OPTIONAL_LOCKS=0 still reports the real
+        // worktree state without refreshing the index, so the mounted fixture
+        // does not trigger its repository watcher just by asserting.
+        self.git_with(
+            &["status", "--porcelain"],
+            None,
+            &[("GIT_OPTIONAL_LOCKS", "0")],
+        )
     }
 }
 
@@ -814,12 +828,43 @@ fn exercise_mounted_details(cx: &mut TestAppContext, home: &Path, jobs: Jobs) {
         "a pending click must not lose its field"
     );
     // Wait for the file list to repaint after the confirmed preferences.
-    // With compacting on the single-child chain is one merged row, not two.
-    let merged = folder_selector(&body_token, "dir/deep", true);
-    let split = folder_selector(&body_token, "dir", true);
-    wait_for(&mut cx, "confirmed compact folder list", |cx| {
-        cx.debug_bounds(merged).is_some() && cx.debug_bounds(split).is_none()
+    // The compact preference itself is already verified as persisted by the
+    // reload above. `debug_bounds` keeps every selector from earlier frames, so
+    // it can never prove that a previously rendered `dir` row is gone. Probe
+    // the live mounted layout instead: the first tree row is a folder in both
+    // layouts, and the folder that closes when it is clicked identifies which
+    // one is actually painted. The split `dir`/`dir/deep` closed selectors have
+    // never been rendered before this click, so their appearance is not stale.
+    let first_open_selector = folder_selector(&body_token, "dir", true);
+    let first_bounds = cx
+        .debug_bounds(first_open_selector)
+        .expect("the earlier split tree must have captured the first folder row");
+    cx.simulate_click(
+        point(
+            first_bounds.origin.x + px(6.0),
+            first_bounds.origin.y + px(11.0),
+        ),
+        Modifiers::none(),
+    );
+    cx.run_until_parked();
+
+    let merged_closed = folder_selector(&body_token, "dir/deep", false);
+    let split_closed = folder_selector(&body_token, "dir", false);
+    wait_for(&mut cx, "first folder row clicked", |cx| {
+        cx.debug_bounds(merged_closed).is_some() || cx.debug_bounds(split_closed).is_some()
     });
+
+    if cx.debug_bounds(split_closed).is_some() {
+        panic!("still in the split folder layout after compact was persisted");
+    }
+    assert!(
+        cx.debug_bounds(merged_closed).is_some(),
+        "clicking the first folder row must close the merged dir/deep chain"
+    );
+
+    // The external patch below switches to the list view, so the tree folder
+    // stays closed for the remainder of this window without affecting later
+    // list-mode assertions.
 
     // An external sparse patch from another panel reaches this mounted panel
     // through PreferencesChanged.
@@ -849,6 +894,17 @@ fn exercise_mounted_details(cx: &mut TestAppContext, home: &Path, jobs: Jobs) {
         &mut cx,
         label_selector(&body_token, "list", "dir/deep/one.txt"),
     );
+
+    // --- a deletion has no destination revision and must not offer a reset --
+    // This runs before any file menu has rendered for this view token:
+    // `debug_bounds` retains selectors from every prior frame, so an absence
+    // check for a selector that already appeared could never pass.
+    let feature_row = state.read_with(cx, |state, _| state.selected_oid().map(str::to_string));
+    assert_eq!(feature_row.as_deref(), Some(feature.as_str()));
+    let token = view_token(&state, &mut cx);
+    right_click(&mut cx, file_selector(&token, "D", "gone.txt"));
+    absent(&mut cx, menu_selector(&token));
+    absent(&mut cx, "detail-file-menu-item");
 
     // --- right-click reset emits the scoped action request ------------------
     let reset_commit = state.read_with(cx, |state, _| state.selected_oid().map(str::to_string));
@@ -919,14 +975,6 @@ fn exercise_mounted_details(cx: &mut TestAppContext, home: &Path, jobs: Jobs) {
         Some("c.txt")
     );
 
-    // --- a deletion has no destination revision and must not offer a reset --
-    let feature_row = state.read_with(cx, |state, _| state.selected_oid().map(str::to_string));
-    assert_eq!(feature_row.as_deref(), Some(feature.as_str()));
-    let token = view_token(&state, &mut cx);
-    right_click(&mut cx, file_selector(&token, "D", "gone.txt"));
-    absent(&mut cx, menu_selector(&token));
-    absent(&mut cx, "detail-file-menu-item");
-
     // --- a refresh never relabels the previous query under a new revision ----
     // Click a file so a diff is in flight, then invalidate the page. The panel
     // must wait instead of reading the previous query, and the late reply must
@@ -951,41 +999,11 @@ fn exercise_mounted_details(cx: &mut TestAppContext, home: &Path, jobs: Jobs) {
         selector(format!("detail-commit-{waiting}-{feature}")),
     );
     wait_for_workers_without_pumping(&jobs);
-
-    let replacement = session
-        .load_graph(
-            LoadGraphRequest::Load {
-                request_id: "details-more-refresh".into(),
-                repo_id: repo_id.clone(),
-                selection: GraphSelection::All,
-                options: options.clone(),
-                count: 10,
-            },
-            Default::default(),
-        )
-        .expect("replacement page");
-    let replacement_refs = session
-        .retained_native_refs(&repo_id, &replacement.query_id)
-        .expect("replacement refs");
-    let replacement_view = repo_graph_from_result(
-        &replacement,
-        &replacement_refs,
-        &repo.root.display().to_string(),
-        false,
-    )
-    .expect("replacement projection");
-    state.update(cx, |state, cx| {
-        let revision = state.graph_revision();
-        assert!(state.publish_session_graph(
-            revision,
-            LoadedGraph {
-                view: replacement_view,
-                result: Arc::new(replacement),
-                native_refs: replacement_refs,
-            },
-            cx
-        ));
-    });
+    // The production graph panel starts its own retained-page read after the
+    // refresh. Its delivery is still queued when the worker finishes, so the
+    // panel above stays in `Waiting` until this page publishes. Wait for that
+    // real replacement page rather than publishing a second, older-query page
+    // by hand; a hand-published page would race the queued production result.
     let republished = view_token(&state, &mut cx);
     wait_selector(
         &mut cx,
