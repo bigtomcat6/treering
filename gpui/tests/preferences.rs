@@ -137,10 +137,32 @@ fn settle(panel: &Entity<PreferencesPanel>, cx: &mut VisualTestContext) {
         cx.run_until_parked();
         std::thread::sleep(Duration::from_millis(1));
     }
-    // Widget reconciliation is deferred out of control callbacks; force one
+    // Widget reconciliation is deferred out of control callbacks; paint a
     // frame so the assertions below read the settled control state.
-    let _ = cx.debug_bounds("preferences-panel");
+    force_frame(cx);
+}
+
+/// Draw one frame so `debug_bounds` reads the state the last save settled, not
+/// the frame that predates it. `debug_bounds` returns the last rendered frame,
+/// so a lone read after a notify still sees the previous paint.
+fn force_frame(cx: &mut VisualTestContext) {
+    cx.refresh().ok();
+    cx.update(|_, _| {});
     cx.run_until_parked();
+}
+
+/// Wait, with frames, until a selector is gone. Rendering follows state by one
+/// frame, so a single read can still show the banner the panel already cleared.
+fn wait_until_absent(cx: &mut VisualTestContext, selector: &'static str) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        force_frame(cx);
+        if cx.debug_bounds(selector).is_none() {
+            return;
+        }
+        assert!(Instant::now() < deadline, "{selector} never disappeared");
+        std::thread::sleep(Duration::from_millis(1));
+    }
 }
 
 /// Wait for the About job to deliver before reading its rows. The initial
@@ -154,8 +176,7 @@ fn settle_about(panel: &Entity<PreferencesPanel>, cx: &mut VisualTestContext) {
         cx.run_until_parked();
         std::thread::sleep(Duration::from_millis(1));
     }
-    let _ = cx.debug_bounds("preferences-panel");
-    cx.run_until_parked();
+    force_frame(cx);
 }
 
 fn preferences_file(temp: &TempDir) -> PathBuf {
@@ -722,10 +743,10 @@ fn unrelated_success_keeps_the_previous_field_error_until_that_field_saves(
     settle(&panel, cx);
     assert_eq!(session.preferences().discovery.scan_depth, 8);
     assert!(
-        cx.debug_bounds("preferences-field-error-discovery.scanDepth")
-            .is_none(),
-        "saving the failed field clears its error"
+        panel.read_with(cx, |panel, _| panel.errors.is_empty()),
+        "the panel drops the error once the failed field saves"
     );
+    wait_until_absent(cx, "preferences-field-error-discovery.scanDepth");
 }
 
 #[gpui::test]
