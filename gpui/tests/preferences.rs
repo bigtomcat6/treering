@@ -143,6 +143,21 @@ fn settle(panel: &Entity<PreferencesPanel>, cx: &mut VisualTestContext) {
     cx.run_until_parked();
 }
 
+/// Wait for the About job to deliver before reading its rows. The initial
+/// state already renders `Unknown`, so only the present-value case can tell
+/// the difference; a hosted runner is slow enough to lose that race.
+fn settle_about(panel: &Entity<PreferencesPanel>, cx: &mut VisualTestContext) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while panel.read_with(cx, |panel, _| panel.about.loading) {
+        assert!(Instant::now() < deadline, "About worker did not settle");
+        cx.executor().advance_clock(Duration::from_millis(20));
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let _ = cx.debug_bounds("preferences-panel");
+    cx.run_until_parked();
+}
+
 fn preferences_file(temp: &TempDir) -> PathBuf {
     temp.0.join("data").join("preferences-v1.json")
 }
@@ -375,6 +390,7 @@ fn read_only_instance_explains_and_submits_nothing(cx: &mut TestAppContext) {
 fn about_shows_unknown_for_missing_git_and_real_values_when_present(cx: &mut TestAppContext) {
     let (_temp, _session, _state, panel, cx) = harness(cx, "about-missing", unknown_about());
     open(&panel, Section::About, cx);
+    settle_about(&panel, cx);
     assert!(
         cx.debug_bounds("preferences-about-version-Unknown")
             .is_some(),
@@ -398,6 +414,7 @@ fn about_shows_unknown_for_missing_git_and_real_values_when_present(cx: &mut Tes
 
     let (_temp, _session, _state, panel, cx) = harness(cx, "about-present", settled_about());
     open(&panel, Section::About, cx);
+    settle_about(&panel, cx);
     assert!(cx.debug_bounds("preferences-about-version-0.1.0").is_some());
     assert!(
         cx.debug_bounds("preferences-about-platform-macOS arm64")
