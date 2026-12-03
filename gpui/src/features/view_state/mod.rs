@@ -19,7 +19,7 @@ use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 
 use treering_core::types::{
-    FileViewType, RepoViewSaveHandle, SavedBranchFilter, SavedFilterMode, SavedRepoView,
+    FileViewType, RepoViewSaveHandle, SavedBranchFilter, SavedRepoView,
     ViewColumnWidths, ViewStatePatch,
 };
 
@@ -135,16 +135,6 @@ impl ViewStateController {
         }
     }
 
-    /// The current slot's unsaved fields, used when publishing an already
-    /// applied restore and when the save worker needs the latest patch.
-    pub(crate) fn pending_patch(&self) -> ViewStatePatch {
-        self.active
-            .as_ref()
-            .and_then(|path| self.slots.get(path))
-            .map(RepoViewSlot::overlay_patch)
-            .unwrap_or_default()
-    }
-
     /// Apply a restore result for the current binding. Stored fields are
     /// overlaid with every unsaved patch currently known for this exact slot,
     /// including one whose save is still in flight, so A->B->A cannot revert
@@ -173,8 +163,25 @@ impl ViewStateController {
             .entry(path.clone())
             .or_insert_with(|| RepoViewSlot::new(label.clone()));
         slot.label = label;
+        let resolved = view.branch_filter.clone();
         slot.view = view;
-        slot.view.apply_patch(&slot.overlay_patch());
+        let mut overlay = slot.overlay_patch();
+        let pending_filter = overlay.branch_filter.take();
+        slot.view.apply_patch(&overlay);
+        // The first read already resolved the pending branch filter against the
+        // fresh catalog, so the effective (surviving) filter supersedes the
+        // pending copy in the dirty queue as well. Every other pending field
+        // still overlays.
+        if pending_filter.is_some() {
+            if slot.dirty.branch_filter.is_some() {
+                slot.dirty.branch_filter = Some(resolved.clone());
+            }
+            if let Some((_, patch)) = &mut slot.inflight
+                && patch.branch_filter.is_some()
+            {
+                patch.branch_filter = Some(resolved);
+            }
+        }
         if slot.handle.is_none() {
             slot.handle = handle;
         }
@@ -287,32 +294,12 @@ impl ViewStateController {
         self.queue.pop_front()
     }
 
-    pub(crate) fn has_queued(&self) -> bool {
-        !self.queue.is_empty()
-    }
-
     pub(crate) fn token_matches(&self, path: &std::path::Path, token: u64) -> bool {
         self.slots.get(path).is_some_and(|slot| slot.timer_token == token)
     }
 
     pub(crate) fn is_restored(&self) -> bool {
         self.restored
-    }
-
-    pub(crate) fn dirty(&self, path: &PathBuf) -> bool {
-        self.slots
-            .get(path)
-            .is_some_and(|slot| !slot.dirty.is_empty() && slot.handle.is_some())
-    }
-
-    pub(crate) fn timer_fired(&self, path: &PathBuf) -> bool {
-        self.slots.get(path).is_some_and(|slot| slot.timer_fired)
-    }
-
-    pub(crate) fn mark_debounce_landed(&mut self, path: &PathBuf) {
-        if let Some(slot) = self.slots.get_mut(path) {
-            slot.timer_fired = false;
-        }
     }
 
     /// Arm a debounce for the active slot after a restore overlaid an unsaved
@@ -334,12 +321,21 @@ impl ViewStateController {
         }
     }
 
-    pub(crate) fn active_path(&self) -> Option<&PathBuf> {
-        self.active.as_ref()
-    }
-
-    pub(crate) fn label(&self, path: &PathBuf) -> String {
-        self.slots.get(path).map(|slot| slot.label.clone()).unwrap_or_default()
+    /// Publish the effective post-resolution filter into the active slot without
+    /// scheduling a save. This is part of the same first-read restoration, not a
+    /// standalone mutation.
+    pub(crate) fn set_effective_filter(&mut self, filter: SavedBranchFilter) {
+        if let Some(slot) = self.active.as_ref().and_then(|path| self.slots.get_mut(path)) {
+            if slot.dirty.branch_filter.is_some() {
+                slot.dirty.branch_filter = Some(filter.clone());
+            }
+            if let Some((_, patch)) = &mut slot.inflight
+                && patch.branch_filter.is_some()
+            {
+                patch.branch_filter = Some(filter.clone());
+            }
+            slot.view.branch_filter = filter;
+        }
     }
 
     pub(crate) fn view(&self) -> SavedRepoView {
@@ -365,30 +361,5 @@ impl ViewStateController {
         self.view().file_view
     }
 
-    pub(crate) fn handle_for_active(&self) -> Option<RepoViewSaveHandle> {
-        self.active
-            .as_ref()
-            .and_then(|path| self.slots.get(path))
-            .and_then(|slot| slot.handle.clone())
-    }
-
-    pub(crate) fn is_read_only_slot(&self) -> bool {
-        self.active
-            .as_ref()
-            .and_then(|path| self.slots.get(path))
-            .is_some_and(|slot| slot.handle.is_none())
-    }
 }
 
-/// Convert a branch filter to the exact raw shape stored in `RepoState.view`.
-pub(crate) fn saved_filter(
-    mode: SavedFilterMode,
-    raw: &[Vec<u8>],
-    globs: &[String],
-) -> SavedBranchFilter {
-    SavedBranchFilter {
-        mode,
-        refs: raw.to_vec(),
-        globs: globs.to_vec(),
-    }
-}

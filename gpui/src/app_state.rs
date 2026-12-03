@@ -15,7 +15,7 @@ use treering_core::git::NativeRef;
 use treering_core::notice::Notice;
 use treering_core::service::PreparedProjectOpen;
 use treering_core::types::{
-    GetRepoStateRequest, GraphOptions, GraphResult, GraphSelection, LoadGraphRequest, Preferences,
+    GraphOptions, GraphResult, GraphSelection, LoadGraphRequest, Preferences,
     PreferencesPatch, RepoViewResult, RepoViewSaveHandle, SavedBranchFilter, SavedFilterMode,
     SavedRepoView, UpdateRepoViewRequest, ViewColumnWidths, ViewStatePatch, Warning,
 };
@@ -243,6 +243,8 @@ pub struct AppState {
     view_restores: u64,
     #[cfg(debug_assertions)]
     view_saves: u64,
+    #[cfg(debug_assertions)]
+    graph_loads: u64,
     status: Option<StatusMessage>,
     status_epoch: u64,
     action_running: bool,
@@ -393,6 +395,8 @@ impl AppState {
             view_restores: 0,
             #[cfg(debug_assertions)]
             view_saves: 0,
+            #[cfg(debug_assertions)]
+            graph_loads: 0,
             status: None,
             status_epoch: 0,
             action_running: false,
@@ -531,6 +535,53 @@ impl AppState {
         true
     }
 
+    /// After the restored first read resolved the saved filter, replace the
+    /// request with the effective surviving criteria in the same revision/epoch
+    /// that publishes the page. The page stays gated by the caller.
+    pub(crate) fn apply_restored_filter(
+        &mut self,
+        epoch: u64,
+        revision: u64,
+        filter: SavedBranchFilter,
+        warnings: Vec<Warning>,
+        cx: &mut Context<Self>,
+    ) {
+        if epoch != self.repo_epoch || revision != self.graph_revision {
+            return;
+        }
+        let selection = match filter.mode {
+            SavedFilterMode::All => GraphSelectionRequest::All,
+            SavedFilterMode::Head => GraphSelectionRequest::Head,
+            SavedFilterMode::Branches => GraphSelectionRequest::Branches {
+                ref_ids: Vec::new(),
+                names: Vec::new(),
+                globs: filter.globs.clone(),
+            },
+        };
+        if matches!(selection, GraphSelectionRequest::Branches { .. }) {
+            self.requested_raw_refs = filter.refs.clone();
+        } else {
+            self.requested_raw_refs.clear();
+        }
+        self.view_state.set_effective_filter(filter);
+        self.graph_request.selection = selection;
+        if !warnings.is_empty() {
+            let mut message = String::from("Saved repository filter: ");
+            for warning in warnings {
+                message.push_str(&warning.message);
+                message.push(' ');
+            }
+            self.post_status(message.trim_end().to_string(), StatusTone::Info, cx);
+        }
+    }
+
+    /// Release a read claim when a restore or read must not start its page.
+    pub(crate) fn release_graph_load_claim(&mut self, graph_revision: u64) {
+        if graph_revision == self.graph_revision {
+            self.graph_load_claim = None;
+        }
+    }
+
     /// The first restore failed before any view was adopted. The one attempt is
     /// still consumed for this binding, and the warning is attributed to it.
     pub(crate) fn report_view_restore_failure(&mut self, epoch: u64, message: String, cx: &mut Context<Self>) {
@@ -599,7 +650,7 @@ impl AppState {
 
     /// Record one user column adjustment. `epoch` is captured by the graph
     /// frame so a stale drag callback is refused before it can enqueue.
-    pub(crate) fn note_view_columns(&mut self, epoch: u64, columns: ViewColumnWidths, cx: &mut Context<Self>) -> bool {
+    pub fn note_view_columns(&mut self, epoch: u64, columns: ViewColumnWidths, cx: &mut Context<Self>) -> bool {
         if epoch != self.repo_epoch {
             return false;
         }
@@ -609,7 +660,7 @@ impl AppState {
 
     /// Record one user file-view change. Details keeps writing the legacy
     /// global preference; the repository override is what a restart restores.
-    pub(crate) fn note_view_file_view(&mut self, epoch: u64, file_view: treering_core::types::FileViewType, cx: &mut Context<Self>) -> bool {
+    pub fn note_view_file_view(&mut self, epoch: u64, file_view: treering_core::types::FileViewType, cx: &mut Context<Self>) -> bool {
         if epoch != self.repo_epoch {
             return false;
         }
@@ -618,6 +669,9 @@ impl AppState {
     }
 
     fn note_view_patch(&mut self, patch: ViewStatePatch, cx: &mut Context<Self>) {
+        if patch.is_empty() {
+            return;
+        }
         self.record_view_patch(patch, cx);
     }
 
@@ -915,6 +969,24 @@ impl AppState {
         self.refresh_reads
     }
 
+    /// Test witness: claimed graph page reads for this window.
+    #[cfg(debug_assertions)]
+    pub fn graph_read_count(&self) -> u64 {
+        self.graph_loads
+    }
+
+    /// Test witness: first-read repository view restores.
+    #[cfg(debug_assertions)]
+    pub fn view_restore_count(&self) -> u64 {
+        self.view_restores
+    }
+
+    /// Test witness: debounced view saves started.
+    #[cfg(debug_assertions)]
+    pub fn view_save_count(&self) -> u64 {
+        self.view_saves
+    }
+
     pub fn status(&self) -> Option<&StatusMessage> {
         self.status.as_ref()
     }
@@ -931,6 +1003,10 @@ impl AppState {
             return None;
         }
         self.graph_load_claim = Some(graph_revision);
+        #[cfg(debug_assertions)]
+        {
+            self.graph_loads = self.graph_loads.wrapping_add(1);
+        }
         Some(self.load_count())
     }
 

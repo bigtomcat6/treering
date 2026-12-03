@@ -343,6 +343,23 @@ impl SavedRepoView {
         options
     }
 
+    /// Apply the repository's stored overrides onto already-resolved base
+    /// options. This is the same precedence `settings::graph_options` uses: an
+    /// explicit repository override wins over the global preference.
+    pub fn apply_to_options(&self, options: &mut GraphOptions) {
+        options.order = match self.commit_ordering {
+            RepoCommitOrdering::Default => options.order,
+            RepoCommitOrdering::Date => GraphOrder::Date,
+            RepoCommitOrdering::AuthorDate => GraphOrder::AuthorDate,
+            RepoCommitOrdering::Topo => GraphOrder::Topo,
+        };
+        options.first_parent = override_value(self.only_follow_first_parent, options.first_parent);
+        options.show_remote_branches = override_value(self.show_remote_branches, options.show_remote_branches);
+        options.show_tags = override_value(self.show_tags, options.show_tags);
+        options.show_stashes = override_value(self.show_stashes, options.show_stashes);
+        options.hidden_remotes.clone_from(&self.hidden_remotes);
+    }
+
     /// Apply a pending edit over a restored view. Every absent patch field
     /// keeps the restored value, so a reopen never reverts another field.
     pub fn apply_patch(&mut self, patch: &ViewStatePatch) {

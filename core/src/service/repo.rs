@@ -484,7 +484,13 @@ impl Service {
             // preserving read-only parser for both writable and browse-only
             // windows. A writable window still gets the save handle below.
             let (view, warnings) = {
-                let guard = self.repo_state_store()?;
+                // A browse-only binding keeps no writable store. Lock the same
+                // slot without requiring an initialized store, and parse the
+                // existing file through `JsonStore::load_read_only`.
+                let guard = self
+                    .repo_states
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
                 match guard.as_ref() {
                     Some(store) => store.restore_view_read_only(&key)?,
                     None => {

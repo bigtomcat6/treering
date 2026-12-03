@@ -205,6 +205,12 @@ fn read_view(map: &Map<String, Value>) -> (SavedRepoView, Vec<Warning>) {
         for item in list {
             let text = item.as_str()?;
             let raw = hex_decode(text)?;
+            if raw.len() > 512
+                || !raw.starts_with(b"refs/")
+                || raw.iter().any(|byte| *byte == 0 || *byte < 0x20)
+            {
+                return None;
+            }
             bytes += raw.len();
             refs.push(raw);
         }
