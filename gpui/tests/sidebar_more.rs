@@ -164,13 +164,14 @@ struct Fake {
     store: Arc<Mutex<Store>>,
     read_only: bool,
     confirmed_names: bool,
-    initial_tree: bool,
-    scan_returns_tree: bool,
+    initial_tree: AtomicBool,
+    scan_returns_tree: AtomicBool,
     fail_reorder: AtomicBool,
     reorders: AtomicUsize,
     hides: AtomicUsize,
     sort_writes: AtomicUsize,
     scans: AtomicUsize,
+    tree_loads: AtomicUsize,
     opens: AtomicUsize,
     alias_gate: Mutex<Option<(Sender<()>, Receiver<()>)>>,
     hide_gate: Mutex<Option<(Sender<()>, Receiver<()>)>>,
@@ -259,13 +260,14 @@ impl Fake {
             store,
             read_only: false,
             confirmed_names: false,
-            initial_tree: true,
-            scan_returns_tree: false,
+            initial_tree: AtomicBool::new(true),
+            scan_returns_tree: AtomicBool::new(false),
             fail_reorder: AtomicBool::new(false),
             reorders: AtomicUsize::new(0),
             hides: AtomicUsize::new(0),
             sort_writes: AtomicUsize::new(0),
             scans: AtomicUsize::new(0),
+            tree_loads: AtomicUsize::new(0),
             opens: AtomicUsize::new(0),
             alias_gate: Mutex::new(None),
             hide_gate: Mutex::new(None),
@@ -280,9 +282,19 @@ impl Fake {
         snapshot.list.revision = store.revision;
         if let Some(project_id) = project_id {
             if let Some(tree) = store.trees.get(project_id) {
+                // Core publishes a tree at the project's own tree revision; a
+                // fixture must not advance unrelated projects or adoption would
+                // evict the subtrees an earlier load installed.
+                let revision = snapshot
+                    .list
+                    .projects
+                    .iter()
+                    .find(|project| project.project_id == project_id)
+                    .map(|project| project.tree_revision)
+                    .unwrap_or(store.revision);
                 snapshot.tree = Some(ProjectTree {
                     project_id: project_id.to_string(),
-                    revision: store.revision,
+                    revision,
                     generation: 1,
                     repositories: tree.clone(),
                     warnings: Vec::new(),
@@ -295,13 +307,25 @@ impl Fake {
     fn bump(store: &mut Store) {
         store.revision += 1;
     }
+
+    /// Advance only the project whose tree content changed, matching core.
+    fn bump_tree(store: &mut Store, project_id: &str) {
+        Self::bump(store);
+        if let Some(project) = store
+            .projects
+            .iter_mut()
+            .find(|project| project.project_id == project_id)
+        {
+            project.tree_revision = store.revision;
+        }
+    }
 }
 
 impl ProjectTreeBackend for Fake {
     fn initialize(&self) -> Result<ProjectSnapshot, AppError> {
         // The first project's cached tree is published with the initial
         // snapshot, mirroring a core bootstrap that already has cached leaves.
-        if self.initial_tree {
+        if self.initial_tree.load(Ordering::SeqCst) {
             self.snapshot_with(Some("project_b"))
         } else {
             self.snapshot_with(None)
@@ -313,6 +337,7 @@ impl ProjectTreeBackend for Fake {
     }
 
     fn tree(&self, project_id: &str) -> Result<ProjectSnapshot, AppError> {
+        self.tree_loads.fetch_add(1, Ordering::SeqCst);
         self.snapshot_with(Some(project_id))
     }
 
@@ -348,7 +373,7 @@ impl ProjectTreeBackend for Fake {
         _cancel: treering_core::exec::CancelToken,
     ) -> Result<ProjectSnapshot, AppError> {
         self.scans.fetch_add(1, Ordering::SeqCst);
-        if self.scan_returns_tree {
+        if self.scan_returns_tree.load(Ordering::SeqCst) {
             self.snapshot_with(Some(request.project_id()))
         } else {
             self.snapshot_with(None)
@@ -498,7 +523,7 @@ impl ProjectTreeBackend for Fake {
             );
         }
         *repositories = reordered;
-        Self::bump(&mut store);
+        Self::bump_tree(&mut store, project_id);
         self.reorders.fetch_add(1, Ordering::SeqCst);
         drop(store);
         self.snapshot_with(Some(project_id))
@@ -542,7 +567,7 @@ impl ProjectTreeBackend for Fake {
             .find(|node| node.repository_id == repository_id)
             .ok_or_else(unsupported)?;
         repository.hidden = hidden;
-        Self::bump(&mut store);
+        Self::bump_tree(&mut store, project_id);
         self.hides.fetch_add(1, Ordering::SeqCst);
         drop(store);
         self.snapshot_with(Some(project_id))
@@ -1860,5 +1885,161 @@ fn real_core_rechecks_hidden_state_before_the_open_binding(cx: &mut TestAppConte
         panel.read_with(cx, |panel, _| panel.pending_open_repository_for_test()),
         None,
         "the canceled pending open is cleared"
+    );
+}
+
+#[gpui::test]
+fn search_requests_collapsed_cached_inventories_without_changing_expansion(
+    cx: &mut TestAppContext,
+) {
+    let store = Fake::store();
+    // Collapse both projects so their cached trees are not part of the
+    // initial snapshot, modelling a restart where only expanded projects
+    // were loaded.
+    {
+        let mut state = store.lock().unwrap();
+        for project in state.projects.iter_mut() {
+            project.expanded = false;
+        }
+        Fake::bump(&mut state);
+    }
+    let backend = Fake::instance(store);
+    let fake = backend.clone();
+    fake.initial_tree.store(false, Ordering::SeqCst);
+    fake.scan_returns_tree.store(true, Ordering::SeqCst);
+    let state = state_for(cx);
+    let (panel, cx) = mount_panel(cx, state, backend.clone());
+    load(cx, &panel);
+    wait_for(cx, &panel, |panel| {
+        panel.state_settled() && panel.is_initialized()
+    });
+    assert!(
+        panel.read_with(cx, |panel, _| panel
+            .visible_repository_ids("project_b"))
+            .is_empty(),
+        "a collapsed project starts without loaded leaf rows"
+    );
+
+    // Typing a query that should match a collapsed project's repositories
+    // requests that project's missing inventory without expanding it.
+    click(cx, "treering-sidebar-search");
+    cx.simulate_input("second");
+    for _ in 0..6000 {
+        let state = panel.read_with(cx, |panel, _| {
+            (
+                panel.query().to_string(),
+                panel.visible_repository_ids("project_a"),
+                panel.inventory_state_for_test(),
+                panel.notice_text_for_test(),
+            )
+        });
+        if state.0 == "second" && state.1.contains(&"repo_a1".to_string()) {
+            break;
+        }
+        cx.executor().advance_clock(Duration::from_millis(20));
+        cx.run_until_parked();
+        redraw(cx);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let probe = panel.read_with(cx, |panel, _| {
+        (
+            panel.query().to_string(),
+            panel.visible_repository_ids("project_a"),
+            panel.inventory_state_for_test(),
+            panel.notice_text_for_test(),
+        )
+    });
+    assert!(
+        probe.0 == "second" && probe.1.contains(&"repo_a1".to_string()),
+        "search did not discover the collapsed inventory: {probe:?}"
+    );
+    assert!(
+        panel.read_with(cx, |panel, _| panel
+            .visible_repository_names("project_a"))
+            .contains(&"second".to_string()),
+        "the matching collapsed project's inventory is requested off the UI thread"
+    );
+    assert!(
+        fake.tree_loads.load(Ordering::SeqCst) >= 1,
+        "the panel must request the missing cached inventory through the job path"
+    );
+    assert!(
+        !panel.read_with(cx, |panel, _| panel
+            .is_expanded_for_test("project_a")),
+        "search discovery must not persist or change expansion"
+    );
+
+    cx.simulate_keystrokes("escape");
+    wait_for(cx, &panel, |panel| panel.query().is_empty());
+    assert!(
+        !panel.read_with(cx, |panel, _| panel
+            .is_expanded_for_test("project_a")),
+        "clearing the query must not leave the project expanded"
+    );
+    assert!(
+        !panel.read_with(cx, |panel, _| panel
+            .visible_row_keys())
+            .iter()
+            .any(|row| row.starts_with("repo:project_a:")),
+        "the collapsed row hides its loaded inventory again after the query clears"
+    );
+}
+
+#[gpui::test]
+fn search_discovers_hidden_rows_in_matching_collapsed_projects(cx: &mut TestAppContext) {
+    let store = Fake::store();
+    {
+        let mut state = store.lock().unwrap();
+        for project in state.projects.iter_mut() {
+            project.expanded = false;
+        }
+        Fake::bump(&mut state);
+    }
+    let backend = Fake::instance(store);
+    let fake = backend.clone();
+    fake.initial_tree.store(false, Ordering::SeqCst);
+    fake.scan_returns_tree.store(true, Ordering::SeqCst);
+    let state = state_for(cx);
+    let (panel, cx) = mount_panel(cx, state, backend.clone());
+    load(cx, &panel);
+    wait_for(cx, &panel, |panel| panel.state_settled());
+
+    click(cx, "treering-sidebar-search");
+    cx.simulate_input("secret");
+    // The inventory arrives asynchronously; inspect actual panel state instead
+    // of assuming it already landed when the query observer runs.
+    for _ in 0..6000 {
+        if panel.read_with(cx, |panel, _| {
+            panel.query() == "secret"
+                && panel
+                    .hidden_repository_ids("project_b")
+                    .contains(&"repo_b3".to_string())
+        }) {
+            break;
+        }
+        cx.executor().advance_clock(Duration::from_millis(20));
+        cx.run_until_parked();
+        redraw(cx);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let probe = panel.read_with(cx, |panel, _| {
+        (
+            panel.query().to_string(),
+            panel.inventory_state_for_test(),
+            panel.hidden_repository_ids("project_b"),
+            panel.visible_row_keys(),
+            panel.notice_text_for_test(),
+        )
+    });
+    assert!(
+        probe.0 == "secret" && probe.2.contains(&"repo_b3".to_string()),
+        "the hidden inventory did not load for the active query: {probe:?}"
+    );
+    assert!(
+        panel.read_with(cx, |panel, _| panel
+            .visible_row_keys())
+            .iter()
+            .any(|row| row == "hidden-repo:project_b:repo_b3"),
+        "a matching hidden repository inside a collapsed project is discovered"
     );
 }

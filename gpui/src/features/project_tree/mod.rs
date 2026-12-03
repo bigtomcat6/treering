@@ -1192,6 +1192,10 @@ pub(super) struct ProjectTreePanel {
     notice: Option<StatusMessage>,
     scan_queue: VecDeque<String>,
     active_scan: Option<ActiveScan>,
+    /// Projects whose cached inventory is being read in the background for
+    /// the active search. At most one read runs; the rest wait here.
+    inventory_queue: VecDeque<String>,
+    inventory_inflight: Option<String>,
     expanded: HashMap<String, bool>,
     last_scan: HashMap<String, Instant>,
     state_inflight: bool,
@@ -1231,6 +1235,7 @@ pub(super) struct ProjectTreePanel {
     watch_slot: JobSlot,
     refresh_slot: JobSlot,
     tree_slot: JobSlot,
+    inventory_slot: JobSlot,
     action_slot: JobSlot,
     state_slot: JobSlot,
     sort_slot: JobSlot,
@@ -1317,6 +1322,8 @@ impl ProjectTreePanel {
             notice: None,
             scan_queue: VecDeque::new(),
             active_scan: None,
+            inventory_queue: VecDeque::new(),
+            inventory_inflight: None,
             expanded: HashMap::new(),
             last_scan: HashMap::new(),
             state_inflight: false,
@@ -1351,6 +1358,7 @@ impl ProjectTreePanel {
             watch_slot: JobSlot::default(),
             refresh_slot: JobSlot::default(),
             tree_slot: JobSlot::default(),
+            inventory_slot: JobSlot::default(),
             action_slot: JobSlot::default(),
             state_slot: JobSlot::default(),
             sort_slot: JobSlot::default(),
@@ -1362,6 +1370,12 @@ impl ProjectTreePanel {
                 let query = input.read(cx).value();
                 if panel.query != query {
                     panel.query = query;
+                    // A non-empty query reveals matching rows in collapsed
+                    // projects, including hidden ones. Their cached inventories
+                    // may not have been loaded since the last restart, so ask
+                    // for them off the UI thread. This never changes the
+                    // persisted expansion state.
+                    panel.request_search_inventories(cx);
                     panel.start_next_names(cx);
                     cx.notify();
                 }
@@ -2039,6 +2053,93 @@ impl ProjectTreePanel {
                     panel.adopt_snapshot(snapshot, cx);
                     panel.start_next_names(cx);
                 }
+            },
+        );
+    }
+
+    /// Request cached inventories missing from this window for the current
+    /// non-empty search. A project with no cached rows and an unscanned state
+    /// still needs a scan, but only expanded projects are scanned at startup.
+    /// Searching reads cached inventories, so a collapsed project with
+    /// `cached_count > 0` (including hidden rows) is loaded here without
+    /// touching its stored expansion.
+    fn request_search_inventories(&mut self, cx: &mut Context<Self>) {
+        if self.query.is_empty() {
+            return;
+        }
+        let mut requested = Vec::new();
+        for project in &self.projects {
+            if project.status != ProjectStatus::Available {
+                continue;
+            }
+            if project.scan.state == ScanState::Unscanned {
+                continue;
+            }
+            if self.trees.contains_key(&project.project_id) {
+                continue;
+            }
+            if project.scan.cached_count == 0 {
+                // A complete scan with no rows has nothing to read; a partial
+                // scan without cached rows would need a rescan, which search
+                // must not start silently.
+                continue;
+            }
+            requested.push(project.project_id.clone());
+        }
+
+        for project_id in requested {
+            if self.inventory_inflight.as_deref() == Some(project_id.as_str())
+                || self.inventory_queue.contains(&project_id)
+            {
+                continue;
+            }
+            self.inventory_queue.push_back(project_id);
+        }
+        self.start_next_inventory(cx);
+    }
+
+    fn start_next_inventory(&mut self, cx: &mut Context<Self>) {
+        if self.inventory_inflight.is_some() {
+            return;
+        }
+        let Some(project_id) = self.inventory_queue.pop_front() else {
+            return;
+        };
+        // A settled query clears its queued reads; only load while filter
+        // results can actually use them.
+        if self.query.is_empty() {
+            self.inventory_queue.clear();
+            return;
+        }
+        // The project may have disappeared or been loaded by another path.
+        if !self
+            .projects
+            .iter()
+            .any(|project| project.project_id == project_id)
+            || self.trees.contains_key(&project_id)
+        {
+            self.start_next_inventory(cx);
+            return;
+        }
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        self.inventory_inflight = Some(project_id.clone());
+        let callback_id = project_id.clone();
+        let jobs = self.app.read_with(cx, |state, _| state.jobs());
+        self.inventory_slot.start(
+            &jobs,
+            cx,
+            move |_| backend.tree(&project_id),
+            move |panel, result, cx| {
+                if panel.inventory_inflight.as_deref() == Some(callback_id.as_str()) {
+                    panel.inventory_inflight = None;
+                }
+                if let Ok(Ok(snapshot)) = result {
+                    panel.adopt_snapshot(snapshot, cx);
+                    panel.start_next_names(cx);
+                }
+                panel.start_next_inventory(cx);
             },
         );
     }
@@ -4145,6 +4246,36 @@ impl ProjectTreePanel {
 
     pub(super) fn query_for_test(&self) -> &str {
         &self.query
+    }
+
+    pub(super) fn inventory_state_for_test(
+        &self,
+    ) -> (Option<String>, usize, Vec<String>, Vec<String>) {
+        (
+            self.inventory_inflight.clone(),
+            self.inventory_queue.len(),
+            self.trees.keys().cloned().collect(),
+            self
+                .projects
+                .iter()
+                .map(|project| {
+                    format!(
+                        "{:?}/expanded={}/cached={}/state={:?}",
+                        project.project_id,
+                        project.expanded,
+                        project.scan.cached_count,
+                        project.scan.state
+                    )
+                })
+                .collect(),
+        )
+    }
+
+    pub(super) fn is_expanded_for_test(&self, project_id: &str) -> bool {
+        self.projects
+            .iter()
+            .find(|project| project.project_id == project_id)
+            .is_some_and(|project| self.is_expanded(project))
     }
 
     pub(super) fn scan_queue_len_for_test(&self) -> usize {
