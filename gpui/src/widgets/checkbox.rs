@@ -32,7 +32,7 @@ impl Checkbox {
             label: label.into(),
             checked: false,
             disabled: false,
-            focus_handle: cx.focus_handle(),
+            focus_handle: cx.focus_handle().tab_stop(true),
             on_change: None,
         }
     }
