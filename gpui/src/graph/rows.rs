@@ -425,6 +425,7 @@ mod tests {
             email: "fixture@example.invalid".into(),
             date: 1_700_000_000,
             message: subject.into(),
+            subject_utf8: Some(subject.into()),
             labels: Vec::<GraphLabel>::new(),
             stash,
         }

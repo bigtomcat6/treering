@@ -121,7 +121,7 @@ pub(super) fn verify_replacement(ctx: &ActionCtx, raw: &str, expected: Option<&R
 
 /// Compare one Git ref record so a checkout cannot mix another branch's OID
 /// with this branch's name. This preflight does not lock HEAD for the reset.
-pub(super) fn verify_head(ctx: &ActionCtx, head: &HeadState) -> Result<(), AppError> {
+pub(crate) fn verify_head(ctx: &ActionCtx, head: &HeadState) -> Result<(), AppError> {
     let out = query(ctx, &[
         "for-each-ref", "--include-root-refs", "--format=%(refname)%00%(objectname)%00%(symref)", "HEAD",
     ], &[])?;
@@ -184,6 +184,21 @@ pub fn parent_count(ctx: &ActionCtx, oid: &str) -> Result<usize, AppError> {
     if out.status != 0 { return Err(strict_failed(&out)); }
     let text = String::from_utf8_lossy(&out.stdout);
     Ok(text.split_whitespace().count().saturating_sub(1))
+}
+
+/// True when any commit in `oid..HEAD` is a merge. A plain `git rebase` replay
+/// flattens merge commits, which can silently drop the merge-only portion of
+/// their changes, so a drop spanning one is refused instead.
+pub fn has_merge_after(ctx: &ActionCtx, oid: &str) -> Result<bool, AppError> {
+    let range = format!("{oid}..HEAD");
+    let out = query(ctx, &["rev-list", "--merges", "--max-count=1", &range, "--"], &[])?;
+    if out.status != 0 || !out.stderr.is_empty() { return Err(strict_failed(&out)); }
+    Ok(!out.stdout.trim_ascii().is_empty())
+}
+
+pub(super) fn verify_hard_reset_destination(ctx: &ActionCtx, oid: &str) -> Result<(), AppError> {
+    let budget = Budget::with_duration(ctx.deadline.saturating_duration_since(Instant::now()).min(std::time::Duration::from_secs(CHECK_SECONDS)));
+    crate::git::verify_hard_reset_destination(ctx.reads, ctx.git, ctx.repo, oid, &budget)
 }
 
 pub fn has_staged_changes(ctx: &ActionCtx) -> Result<bool, AppError> {

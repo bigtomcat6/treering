@@ -200,6 +200,7 @@ pub struct AppState {
     core_graph: Option<Arc<GraphResult>>,
     native_refs: Vec<NativeRef>,
     graph_revision: u64,
+    published_graph_revision: Option<u64>,
     graph_query: GraphQuery,
     graph_request: GraphRequest,
     requested_raw_refs: Vec<Vec<u8>>,
@@ -341,6 +342,7 @@ impl AppState {
             core_graph: None,
             native_refs: Vec::new(),
             graph_revision: 1,
+            published_graph_revision: None,
             graph_query,
             graph_request,
             requested_raw_refs: Vec::new(),
@@ -489,6 +491,21 @@ impl AppState {
     /// carries the query identity and the exact ref ids actions use.
     pub fn core_graph(&self) -> Option<Arc<GraphResult>> {
         self.core_graph.clone()
+    }
+
+    /// Query authority for new details reads. A visible retained page is not
+    /// necessarily the page for the live graph revision.
+    #[cfg_attr(test, allow(dead_code))] // unit tests substitute the production details mount
+    pub(crate) fn current_details_page(&self) -> Option<(u64, &str, &str)> {
+        let revision = self.published_graph_revision?;
+        if revision != self.graph_revision || self.graph_stale {
+            return None;
+        }
+        self.graph.as_ref()?;
+        let page = self.core_graph.as_ref()?;
+        let repo = self.repo_session.as_ref()?;
+        (repo.query_id.as_deref() == Some(page.query_id.as_str()))
+            .then_some((revision, repo.repo_id.as_str(), page.query_id.as_str()))
     }
 
     /// Exact native ref identities captured with the displayed graph.
@@ -1276,6 +1293,7 @@ impl AppState {
         self.loading_more = false;
         self.native_refs = loaded.native_refs;
         self.core_graph = Some(loaded.result);
+        self.published_graph_revision = Some(graph_revision);
         self.publish_page(graph_revision, Arc::new(loaded.view), live, cx)
     }
 
@@ -1947,6 +1965,7 @@ mod tests {
                 email: "fixture@example.invalid".into(),
                 date: 1_700_000_000 + index as i64,
                 message: format!("row {index}"),
+                subject_utf8: Some(format!("row {index}")),
                 labels: Vec::new(),
                 stash: None,
             })

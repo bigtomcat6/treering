@@ -68,6 +68,16 @@ impl Select {
         self.open
     }
 
+    /// Close the list without changing the selected value. The owning surface
+    /// uses this when it stops rendering the row (for example after switching
+    /// preference sections), so a hidden dropdown cannot keep swallowing keys.
+    pub fn close(&mut self, cx: &mut Context<Self>) {
+        if self.open {
+            self.open = false;
+            cx.notify();
+        }
+    }
+
     pub fn set_options(&mut self, options: Vec<SelectOption>, cx: &mut Context<Self>) {
         self.options = options;
         if self

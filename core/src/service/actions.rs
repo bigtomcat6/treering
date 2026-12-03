@@ -5,7 +5,7 @@ use crate::{
     actions::{ActionCtx, ActionExtras, PrContext, WriteSettings},
     askpass::{AskpassBroker, AskpassGrant, PromptOwner},
     exec::CancelToken,
-    git::{Budget, NativeRef, Repo, read_tag_details_with_sig, tag_signature, verify_env},
+    git::{Budget, NativeRef, Repo, WorktreeEntryState, WorktreeGuard, WorkspaceEntry, WorkspaceKind, read_index_bytes, read_index_record, read_status_bytes, read_worktree_file_state, read_workspace_affected, read_tag_details_with_sig, tag_signature, verify_env},
     session::{ActionLease, ResolvedAction, Session},
     types::*,
     watcher::WatchGate,
@@ -98,8 +98,90 @@ struct ConfirmedPreview {
     head: Option<(String, Vec<u8>)>,
 }
 
+#[derive(Clone, Debug)]
+struct FileResetIdentity {
+    details_id: String,
+    file_id: String,
+    commit_oid: String,
+    path: Vec<u8>,
+    index_record: Vec<u8>,
+    worktree: WorktreeEntryState,
+}
+
+/// Identity of the workspace that a confirmed worktree write was based on.
+/// Constructed only by [`Service::capture_workspace_identity`] before consent
+/// and checked again immediately before Git runs. It is not atomic with an
+/// external writer; any change or unverifiable read stops the action first.
+#[derive(Clone, Debug)]
+pub struct WorkspaceIdentity {
+    repo_id: String,
+    query_id: String,
+    head: HeadState,
+    index: Vec<u8>,
+    status: Vec<u8>,
+    affected: Vec<WorkspaceEntry>,
+    file: Option<FileResetIdentity>,
+}
+
+/// The target and raw-path binding shown for a reset-file confirmation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResetFilePreview {
+    pub details_id: String,
+    pub file_id: String,
+    pub commit_oid: String,
+    pub path: Vec<u8>,
+}
+
 fn changed_head() -> AppError {
     error(ErrorCode::RepositoryChanged, "HEAD 已在快照后移动或无法验证")
+}
+
+fn workspace_changed() -> AppError {
+    error(ErrorCode::RepositoryChanged, "工作区或暂存区已在确认后变化，已停止操作")
+}
+
+/// Which part of the captured affected-state fingerprint the exact action may
+/// rewrite. `Tracked` covers changed tracked paths; `UntrackedFiles` is what a
+/// plain clean removes (top-level untracked files or files under tracked
+/// directories); `UntrackedAll` also covers collapsed untracked directories.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WorkspaceScope { None, Tracked, UntrackedFiles, UntrackedAll, All }
+
+fn workspace_scope(action: &ResolvedAction) -> WorkspaceScope {
+    match action {
+        // Mixed resets rewrite only the index, which is already compared byte
+        // for byte; hard resets rewrite every tracked changed path and remove
+        // untracked entries that obstruct them.
+        ResolvedAction::ResetUncommitted { mode: UncommittedResetMode::Hard, .. } => WorkspaceScope::All,
+        ResolvedAction::ResetBranch { mode: ResetMode::Hard, .. } => WorkspaceScope::All,
+        ResolvedAction::ResetUncommitted { mode: UncommittedResetMode::Mixed, .. } => WorkspaceScope::None,
+        ResolvedAction::ResetBranch { mode: ResetMode::Soft | ResetMode::Mixed, .. } => WorkspaceScope::None,
+        // `clean -f` removes files but not directories; `-d` removes the
+        // collapsed directories and everything inside them.
+        ResolvedAction::CleanUntracked { directories: false } => WorkspaceScope::UntrackedFiles,
+        ResolvedAction::CleanUntracked { directories: true } => WorkspaceScope::UntrackedAll,
+        // Stash push removes the changes it saves: tracked worktree content,
+        // plus untracked files/directories when explicitly requested.
+        ResolvedAction::StashPush { include_untracked: false, .. } => WorkspaceScope::Tracked,
+        ResolvedAction::StashPush { include_untracked: true, .. } => WorkspaceScope::All,
+        // Apply/pop/branch write the stash's paths back over the worktree and
+        // its index entry; any pre-existing change on those paths must match.
+        ResolvedAction::StashApply { .. } | ResolvedAction::StashPop { .. }
+        | ResolvedAction::StashBranch { .. } => WorkspaceScope::All,
+        // Reset-file is bound by the exact file identity, not this scope.
+        ResolvedAction::ResetFileToRevision { .. } => WorkspaceScope::None,
+        _ => WorkspaceScope::None,
+    }
+}
+
+fn workspace_filter(entries: &[WorkspaceEntry], scope: WorkspaceScope) -> Vec<&WorkspaceEntry> {
+    entries.iter().filter(|entry| match scope {
+        WorkspaceScope::None => false,
+        WorkspaceScope::Tracked => entry.kind == WorkspaceKind::Tracked,
+        WorkspaceScope::UntrackedFiles => entry.kind == WorkspaceKind::UntrackedFile,
+        WorkspaceScope::UntrackedAll => entry.kind != WorkspaceKind::Tracked,
+        WorkspaceScope::All => true,
+    }).collect()
 }
 
 fn confirmed_preview(s: &Session, req: &RunActionRequest) -> Result<ConfirmedPreview, AppError> {
@@ -116,7 +198,15 @@ fn confirmed_preview(s: &Session, req: &RunActionRequest) -> Result<ConfirmedPre
             match target { ActionTarget::Ref { ref_id } => Some(ref_id), ActionTarget::Commit { .. } => None }, true,
         ),
         Action::CheckoutCommit { .. } | Action::CherryPick { .. } | Action::Revert { .. }
-        | Action::ResetBranch { .. } => (None, true),
+        | Action::DropCommit { .. } | Action::ResetBranch { .. } | Action::ResetUncommitted { .. }
+        | Action::StashPush { .. } => (None, true),
+        // Stash entries carry their own retained index/selector/OID binding,
+        // checked live by the stash executor. Drop/branch rewrites no HEAD.
+        Action::StashApply { .. } | Action::StashPop { .. } | Action::StashDrop { .. }
+        | Action::StashBranch { .. } | Action::CleanUntracked { .. } => (None, false),
+        // File reset is bound by details/file identity in its resolver and the
+        // retained query binding here; the executor restores only the worktree.
+        Action::ResetFileToRevision { .. } => (None, false),
         Action::CreateBranch { checkout, force, .. } => (None, *checkout || *force),
         Action::AddTag { push_to_remote: None, .. } => (None, false),
         Action::DeleteTag { ref_id, delete_on_remote: None } => (Some(ref_id), false),
@@ -188,10 +278,142 @@ impl ConfirmedPreview {
 
 impl Service {
     pub fn run_action(&self, req: RunActionRequest) -> Result<ActionResult, AppError> {
-        self.run_action_with_cancel(req, None, false)
+        self.run_action_with_cancel(req, None, false, None)
     }
 
-    /// Match a displayed native badge against this Service's retained graph.
+    /// The target and raw-path binding for one reset-file confirmation. This is
+    /// the same resolver the executor will use; the returned values must be
+    /// re-resolved before the write.
+    pub fn preview_file_reset(&self, repo_id: &str, query_id: &str, details_id: &str, file_id: &str) -> Result<ResetFilePreview, AppError> {
+        let s = self.lock()?;
+        let (_, commit_oid, path) = crate::session::preview_file_reset(&s, repo_id, query_id, details_id, file_id)?;
+        Ok(ResetFilePreview { details_id: details_id.to_owned(), file_id: file_id.to_owned(), commit_oid, path })
+    }
+
+    /// Capture the workspace identity that a confirmed worktree write must
+    /// still match when it executes: exact HEAD, full staged index bytes, and
+    /// the bounded porcelain status. A file reset additionally binds the
+    /// details/file identity, the target commit, the raw path, that path's
+    /// staged index record and its worktree bytes. Run this before the dialog
+    /// is shown; the executor re-reads and compares immediately before Git.
+    pub fn capture_workspace_identity(
+        &self,
+        repo_id: &str,
+        query_id: &str,
+        file: Option<(&str, &str)>,
+    ) -> Result<WorkspaceIdentity, AppError> {
+        let (repo, head) = {
+            let s = self.lock()?;
+            let repo = s.repo_binding(repo_id)?;
+            let q = s.graph.query.as_ref().filter(|q| q.result.query_id == query_id)
+                .ok_or_else(|| error(ErrorCode::StaleRequest, "动作属于旧图快照"))?;
+            (repo, q.refs.snapshot.head.clone())
+        };
+        let git = { let s = self.lock()?; Self::git(&s)? };
+        let budget = Budget::with_duration(Duration::from_secs(10));
+        let global = self.current_user_env().map(|env| env.global_config_files()).unwrap_or_default();
+        let guard = WorktreeGuard::load(&self.action_reads, &git, &repo, &global, &budget)?;
+        let status = read_status_bytes(&self.action_reads, &git, &repo, &guard, true, &budget)?;
+        let index = read_index_bytes(&self.action_reads, &git, &repo, &budget)?;
+        // For every worktree write, also bind the bounded content identity of
+        // every affected path. A status record alone does not notice a second
+        // edit to an already-modified file or an untracked file/directory whose
+        // contents change under the same `??` record. Capture plus verification
+        // share this one implementation; unverifiable state fails closed.
+        let affected = if file.is_none() {
+            read_workspace_affected(&self.action_reads, &git, &repo, &guard, &status, &budget)?
+        } else {
+            Vec::new()
+        };
+        match file {
+            Some((details_id, file_id)) => {
+                // Resolve through the retained query and live-read this file's
+                // exact staged record and worktree state; no path is guessed.
+                let (_, commit_oid, path) = {
+                    let s = self.lock()?;
+                    crate::session::preview_file_reset(&s, repo_id, query_id, details_id, file_id)?
+                };
+                let record = read_index_record(&self.action_reads, &git, &repo, &path, &budget)?;
+                let worktree = read_worktree_file_state(&repo.root, &path)?;
+                Ok(WorkspaceIdentity {
+                    repo_id: repo_id.to_owned(),
+                    query_id: query_id.to_owned(),
+                    head,
+                    index,
+                    status,
+                    affected: Vec::new(),
+                    file: Some(FileResetIdentity {
+                        details_id: details_id.to_owned(),
+                        file_id: file_id.to_owned(),
+                        commit_oid,
+                        path,
+                        index_record: record,
+                        worktree,
+                    }),
+                })
+            }
+            None => Ok(WorkspaceIdentity {
+                repo_id: repo_id.to_owned(),
+                query_id: query_id.to_owned(),
+                head,
+                index,
+                status,
+                affected,
+                file: None,
+            }),
+        }
+    }
+
+    /// Re-check one confirmed workspace identity. Any difference or a read
+    /// that cannot be verified stops the write; no step runs. The exact
+    /// selected operation decides which affected paths must match: a mixed
+    /// reset rewrites only the index, a hard reset rewrites every tracked
+    /// changed path, and clean/stash also bind removal-eligible untracked
+    /// directories.
+    fn verify_workspace_identity(&self, expected: &WorkspaceIdentity, git: &crate::git::GitExec, repo: &Repo, ctx: &ActionCtx, action: &ResolvedAction) -> Result<(), AppError> {
+        let budget = Budget::with_duration(ctx.deadline.saturating_duration_since(Instant::now()).min(Duration::from_secs(10)));
+        if budget.remaining().is_err() { return Err(error(ErrorCode::Timeout, "动作已超时")); }
+        // The exact snapshot HEAD must still be current for every workspace
+        // write; the operation itself also re-verifies its own destination.
+        {
+            let s = self.lock()?;
+            s.repo_binding(&expected.repo_id)?;
+            s.graph.query.as_ref().filter(|q| q.result.query_id == expected.query_id)
+                .ok_or_else(|| error(ErrorCode::StaleRequest, "动作属于旧图快照"))?;
+        }
+        crate::actions::checks::verify_head(&ctx, &expected.head)?;
+        let global = self.current_user_env().map(|env| env.global_config_files()).unwrap_or_default();
+        let guard = WorktreeGuard::load(ctx.reads, git, repo, &global, &budget)?;
+        let status = read_status_bytes(ctx.reads, git, repo, &guard, true, &budget)?;
+        if status != expected.status { return Err(workspace_changed()); }
+        let index = read_index_bytes(ctx.reads, git, repo, &budget)?;
+        if index != expected.index { return Err(workspace_changed()); }
+        // Compare the visible affected state this action can reach. Porcelain
+        // omits ignored paths: hard reset separately verifies its destination
+        // tree and refuses obstructions rather than treating this as consent.
+        let required = workspace_scope(action);
+        if required != WorkspaceScope::None {
+            let current = read_workspace_affected(ctx.reads, git, repo, &guard, &status, &budget)?;
+            let current = workspace_filter(&current, required);
+            let before = workspace_filter(&expected.affected, required);
+            if current != before { return Err(workspace_changed()); }
+        }
+        if let Some(file) = &expected.file {
+            let current = {
+                let s = self.lock()?;
+                crate::session::preview_file_reset(&s, &expected.repo_id, &expected.query_id, &file.details_id, &file.file_id)?
+            };
+            if current.1 != file.commit_oid || current.2 != file.path { return Err(workspace_changed()); }
+            let current_record = read_index_record(ctx.reads, git, repo, &file.path, &budget)?;
+            if current_record != file.index_record { return Err(workspace_changed()); }
+            let current_worktree = read_worktree_file_state(&repo.root, &file.path)?;
+            if current_worktree != file.worktree { return Err(workspace_changed()); }
+        }
+        // This is a bounded preflight, not an OS-level lock; an external writer
+        // can still change the workspace between this read and Git's write.
+        Ok(())
+    }
+
     /// Display names and peeled OIDs alone cannot bind the selected ref.
     pub fn action_preview_ref_id(&self, repo_id: &str, query_id: &str, displayed: &NativeRef) -> Result<String, AppError> {
         let s = self.lock()?;
@@ -210,7 +432,18 @@ impl Service {
         req: RunActionRequest,
         cancel: CancelToken,
     ) -> Result<ActionResult, AppError> {
-        self.run_action_with_cancel(req, Some(cancel), true)
+        self.run_action_with_cancel(req, Some(cancel), true, None)
+    }
+
+    /// In-process GPUI variant for worktree-affecting writes. The workspace
+    /// identity captured before consent is checked again before any step.
+    pub fn run_confirmed_action_workspace(
+        &self,
+        req: RunActionRequest,
+        cancel: CancelToken,
+        workspace: Option<WorkspaceIdentity>,
+    ) -> Result<ActionResult, AppError> {
+        self.run_action_with_cancel(req, Some(cancel), true, workspace)
     }
 
     fn run_action_with_cancel(
@@ -218,7 +451,11 @@ impl Service {
         req: RunActionRequest,
         caller_cancel: Option<CancelToken>,
         confirmed: bool,
+        workspace: Option<WorkspaceIdentity>,
     ) -> Result<ActionResult, AppError> {
+        if !confirmed && workspace.is_some() {
+            return Err(error(ErrorCode::InvalidRequest, "工作区身份只能用于已确认的写操作"));
+        }
         let request_id = req.request_id.clone();
         let result = (|| {
             let write = WriteSettings::default();
@@ -250,7 +487,7 @@ impl Service {
             // a missing configuration aborts here and the guard still frees the
             // action slot without running any step.
             let extras = self.action_extras(&action, &repo)?;
-            let completed = self.action_work(&env, network_env.as_ref().unwrap_or(&env), repo, &cancel, epoch, deadline, &action, write, &extras, preview.as_ref());
+            let completed = self.action_work(&env, network_env.as_ref().unwrap_or(&env), repo, &cancel, epoch, deadline, &action, write, &extras, preview.as_ref(), workspace.as_ref());
             guard.finish();
             completed
         })();
@@ -287,7 +524,7 @@ impl Service {
         Ok(ActionExtras { opener, pull_request: Some(PrContext { config, custom: Vec::new() }) })
     }
 
-    fn action_work(&self, env: &crate::exec::UserEnv, network_env: &crate::exec::UserEnv, repo: Repo, cancel: &crate::exec::CancelToken, epoch: u64, deadline: Instant, action: &ResolvedAction, write: WriteSettings, extras: &ActionExtras, preview: Option<&ConfirmedPreview>) -> Result<ActionResult, AppError> {
+    fn action_work(&self, env: &crate::exec::UserEnv, network_env: &crate::exec::UserEnv, repo: Repo, cancel: &crate::exec::CancelToken, epoch: u64, deadline: Instant, action: &ResolvedAction, write: WriteSettings, extras: &ActionExtras, preview: Option<&ConfirmedPreview>, workspace: Option<&WorkspaceIdentity>) -> Result<ActionResult, AppError> {
         let git = { let s = self.lock()?; Self::git(&s)? };
         self.revalidate_action(&git, &repo, epoch)?;
         let ctx = ActionCtx {
@@ -296,6 +533,9 @@ impl Service {
         };
         if let Some(preview) = preview {
             preview.verify(&ctx)?;
+        }
+        if let Some(expected) = workspace {
+            self.verify_workspace_identity(expected, &git, &repo, &ctx, action)?;
         }
         crate::actions::execute(&ctx, action)
     }
@@ -503,10 +743,19 @@ impl Service {
                 .and_then(|()| {
                     let (mut details, kind)=read_tag_details_with_sig(&self.runner, &git, &repo, &tag, &budget)?;
                     if let Some(kind)=kind {
-                        let user=self.current_user_env()?;
-                        let env=verify_env(&self.runner, &git, &repo, &user, &budget)?;
-                        let tag_oid=details.tag_oid.clone();
-                        details.signature=Some(tag_signature(&self.runner, &git, &repo, &env, &tag_oid, kind, &budget)?);
+                        // A missing verifier, unreadable config or other
+                        // signature failure keeps the tag details visible and
+                        // records the concrete reason instead of failing the read.
+                        let verified = self.current_user_env()
+                            .and_then(|user| verify_env(&self.runner, &git, &repo, &user, &budget))
+                            .and_then(|env| tag_signature(&self.runner, &git, &repo, &env, &details.tag_oid, kind, &budget));
+                        match verified {
+                            Ok(signature) => details.signature = Some(signature),
+                            Err(error) => details.warnings.push(Warning {
+                                code: "signatureUnavailable".into(),
+                                message: error.message,
+                            }),
+                        }
                     }
                     Ok(details)
                 });

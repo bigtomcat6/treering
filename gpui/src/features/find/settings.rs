@@ -167,7 +167,15 @@ pub fn is_reserved_find_letter(letter: char) -> bool {
 }
 
 struct DataLock {
-    _file: File,
+    file: File,
+}
+
+impl Drop for DataLock {
+    fn drop(&mut self) {
+        // Closing alone can leave the lock held by a forked child until exec.
+        // SAFETY: This guard owns the live File and is only constructed after locking it.
+        unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
+    }
 }
 
 /// Test-only isolated core preferences fixture. Production never constructs it.
@@ -260,7 +268,7 @@ fn acquire_lock(dir: &Path) -> Result<DataLock, String> {
         .map_err(|_| "find settings lock cannot be opened".to_string())?;
     let locked = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
     if locked == 0 {
-        return Ok(DataLock { _file: file });
+        return Ok(DataLock { file });
     }
     let error = io::Error::last_os_error();
     let code = error.raw_os_error();
@@ -421,6 +429,18 @@ mod tests {
             "the confirmed preferences file lives in the injected directory"
         );
         assert!(!dir.0.join("settings.json").exists(), "the legacy settings file is never created");
+    }
+
+    #[test]
+    fn dropping_settings_releases_the_lock_even_with_a_duplicate_descriptor() {
+        let dir = TempDir::new();
+        let owner = CoreSettings::open(dir.0.clone()).expect("open owner");
+        // A forked child can hold the same open file description until exec.
+        let duplicate = owner._lock.file.try_clone().expect("duplicate lock descriptor");
+
+        drop(owner);
+        let _reopened = CoreSettings::open(dir.0.clone()).expect("lock released despite duplicate");
+        drop(duplicate);
     }
 
     #[test]

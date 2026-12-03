@@ -328,16 +328,20 @@ fn tag_details_strips_signature_block_and_trailing_blank_lines() {
 }
 
 #[test]
-fn tag_details_lightweight_rejected() {
-    let t = TestRepo::new(ObjectFormat::Sha1);
+fn tag_details_lightweight_has_target_and_no_message() {    let t = TestRepo::new(ObjectFormat::Sha1);
     t.write(b"a", b"a\n");
     let root = t.commit("root");
     t.git(&["tag", "light", &root]);
     let f = ActionFixture::open(&t);
     let ref_id = f.ref_id("light", RefType::Tag);
-    let err = details(&f, &ref_id).unwrap_err();
-    assert_eq!(err.code, ErrorCode::InvalidRef);
-    assert!(err.message.contains("轻量标签没有详情"), "{}", err.message);
+    let d = details(&f, &ref_id).unwrap();
+    assert_eq!(d.name, "light");
+    assert_eq!(d.commit_oid, root);
+    assert_eq!(d.tag_oid, root, "a lightweight tag stores the commit object itself");
+    assert!(!d.signed);
+    assert!(d.signature.is_none());
+    assert!(d.message.is_empty());
+    assert_eq!(d.tagger, "");
 }
 
 #[test]
@@ -486,7 +490,27 @@ fn tag_details_prefix_child_after_exact_delete_is_repository_changed() {
 }
 
 #[test]
-fn tag_details_rejects_graph_query() {
+fn tag_details_reannotation_to_the_same_commit_is_repository_changed() {
+    let t = TestRepo::new(ObjectFormat::Sha1);
+    t.write(b"a", b"a\n");
+    let root = t.commit("root");
+    raw_tag(&t, "v1", &root, "Tag Author", "author@example.invalid", b"ORIGINAL\n");
+    let f = ActionFixture::open(&t);
+    let ref_id = f.ref_id("v1", RefType::Tag);
+    let original = t.oid("refs/tags/v1");
+    // Same peeled commit, but a different retained tag object (new message and
+    // tagger). The old authority must not read the replacement's annotation.
+    raw_tag(&t, "v1", &root, "Other Author", "other@example.invalid", b"REPLACEMENT\n");
+    let replaced = t.oid("refs/tags/v1");
+    assert_ne!(original, replaced);
+    assert_eq!(t.oid("refs/tags/v1^{commit}"), root, "the peeled commit is unchanged");
+    let error = details(&f, &ref_id).unwrap_err();
+    assert_eq!(error.code, ErrorCode::RepositoryChanged, "{}", error.message);
+    assert!(!error.message.is_empty());
+}
+
+#[test]
+fn tag_details_supports_graph_query() {
     let t = TestRepo::new(ObjectFormat::Sha1);
     t.write(b"a", b"a\n");
     let root = t.commit("root");
@@ -495,16 +519,16 @@ fn tag_details_rejects_graph_query() {
     let graph = f.graph.as_ref().expect("graph query");
     let tag = graph.refs.iter().find(|r| r.r#type == RefType::Tag)
         .expect("graph must expose tag references").ref_id.clone();
-    let err = f.service.get_tag_details(TagDetailsRequest {
+    let d = f.service.get_tag_details(TagDetailsRequest {
         request_id: "tag-details".into(),
         repo_id: f.repo.repo_id.clone(),
         query_id: graph.query_id.clone(),
         ref_id: tag,
-    }).unwrap_err();
-    // Tag details stay a history-snapshot read: accepting a graph catalog here
-    // would let a graph refresh publish while the read is in flight without
-    // any generation check, returning details for the replaced snapshot.
-    assert_eq!(err.code, ErrorCode::StaleSession, "{}", err.message);
+    }).unwrap();
+    assert_eq!(d.name, "v1");
+    assert_eq!(d.commit_oid, root);
+    assert_eq!(d.tagger, "Tag Author");
+    assert_eq!(d.message, "tag");
 }
 
 #[test]

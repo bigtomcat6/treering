@@ -10,8 +10,8 @@
 //! The macro gives every statement an independent `#[path] mod feature` scope,
 //! so a module only needs its own directory and that one registration line.
 //! There is no second `mod`/export, registry edit, dynamic loader, or empty
-//! placeholder panel. An unoccupied slot is `None` and contributes no size,
-//! focus or hit target.
+//! placeholder panel. An unoccupied single slot is `None`; an empty overlay
+//! collection paints nothing. Neither contributes size, focus or hit target.
 
 use gpui::{AnyView, App, Entity, Window};
 
@@ -21,11 +21,12 @@ pub(crate) struct Mounts {
     pub sidebar: Option<AnyView>,
     pub detail: Option<AnyView>,
     pub toolbar: Option<AnyView>,
-    pub overlay: Option<AnyView>,
+    /// Registered bottom-to-top; the view paints entries in this order.
+    pub overlays: Vec<AnyView>,
 }
 
-// The macro and the state/window arguments intentionally have no production
-// caller until later approved features register their one-line mounts.
+// Both macros expand to a locally scoped module plus one mount call, so each
+// registration line does not need a shared `mod` or export anywhere else.
 #[allow(unused_macros)]
 macro_rules! mount {
     ($slot:ident, $file:literal, $state:expr, $window:expr, $cx:expr) => {{
@@ -35,13 +36,24 @@ macro_rules! mount {
     }};
 }
 
+/// Append one independently owned overlay. Registration order is paint order:
+/// later entries paint above earlier ones, so keyboard-owning modals such as
+/// the actions dialog register last and stay on top.
+macro_rules! mount_overlay {
+    ($overlays:ident, $file:literal, $state:expr, $window:expr, $cx:expr) => {{
+        #[path = $file]
+        mod feature;
+        $overlays.push(feature::mount($state.clone(), $window, $cx));
+    }};
+}
+
 impl Mounts {
     #[allow(unused_variables, unused_mut, unused_assignments)]
     pub(crate) fn build(state: Entity<AppState>, window: &mut Window, cx: &mut App) -> Self {
         let mut sidebar: Option<AnyView> = None;
         let mut detail: Option<AnyView> = None;
         let mut toolbar: Option<AnyView> = None;
-        let mut overlay: Option<AnyView> = None;
+        let mut overlays: Vec<AnyView> = Vec::new();
 
         // Sidebar mount point (left), one line per feature:
         mount!(sidebar, "features/project_tree/mod.rs", state, window, cx);
@@ -55,15 +67,17 @@ impl Mounts {
         // Toolbar mount point (top), one line per feature:
         mount!(toolbar, "features/find/mod.rs", state, window, cx);
         //
-        // Overlay mount point (deferred last), one line per feature:
-        //   mount!(overlay, "features/actions/mod.rs", state, window, cx);
-        mount!(overlay, "features/actions/mod.rs", state, window, cx);
+        // Overlay mount point (deferred last), one line per feature. Lines are
+        // ordered bottom-to-top: the preferences modal is below the actions
+        // modal so an Action dialog that owns the keyboard stays on top.
+        mount_overlay!(overlays, "features/preferences/mod.rs", state, window, cx);
+        mount_overlay!(overlays, "features/actions/mod.rs", state, window, cx);
 
         Self {
             sidebar,
             detail,
             toolbar,
-            overlay,
+            overlays,
         }
     }
 }

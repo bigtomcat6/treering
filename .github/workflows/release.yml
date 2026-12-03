@@ -1,0 +1,463 @@
+name: Release artifacts
+
+# Artifact publishing is tag-only. Pull requests never reach this workflow.
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions: {}
+
+concurrency:
+  group: release-artifacts-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  validate:
+    name: validate-release
+    # Only a newly created tag in the canonical repository can start a release.
+    # Tag updates and deletions are not release events.
+    if: >-
+      github.repository == 'bigtomcat6/treering' &&
+      github.event.created == true &&
+      github.event.forced != true &&
+      github.event.deleted != true
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # Read-only profile: contents for the exact event commit and history;
+    # pull-requests for the commit-to-merged-release-PR proof.
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      version: ${{ steps.trigger.outputs.version }}
+      bundle_version: ${{ steps.trigger.outputs.bundle_version }}
+      prerelease: ${{ steps.trigger.outputs.prerelease }}
+      commit: ${{ steps.trigger.outputs.commit }}
+    steps:
+      - name: Check out the event commit
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Validate the tag, trusted commit, and main ancestry
+        id: trigger
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+          EVENT_SHA: ${{ github.sha }}
+          REF_TYPE: ${{ github.ref_type }}
+          EVENT_CREATED: ${{ github.event.created }}
+          EVENT_FORCED: ${{ github.event.forced }}
+          EVENT_DELETED: ${{ github.event.deleted }}
+          PROVIDED_REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          expected_repository='bigtomcat6/treering'
+          [ "$PROVIDED_REPOSITORY" = "$expected_repository" ] || {
+            echo "release workflow is restricted to $expected_repository" >&2
+            exit 1
+          }
+          [ "$REF_TYPE" = 'tag' ] || { echo 'release trigger is not a tag' >&2; exit 1; }
+          [ "$EVENT_CREATED" = 'true' ] || { echo 'tag push is not a creation' >&2; exit 1; }
+          [ "$EVENT_FORCED" != 'true' ] || { echo 'force-updated tags are not release events' >&2; exit 1; }
+          [ "$EVENT_DELETED" != 'true' ] || { echo 'deleted tags are not release events' >&2; exit 1; }
+
+          version="$(.github/scripts/check-release-tag.sh "$TAG" version)"
+          bundle_version="$(.github/scripts/check-release-tag.sh "$TAG" bundle-version)"
+          prerelease="$(.github/scripts/check-release-tag.sh "$TAG" prerelease)"
+
+          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+          git fetch --no-tags origin "refs/tags/${TAG}:refs/tags/${TAG}"
+
+          # GitHub exposes the pushed tip as GITHUB_SHA. Peel both the event
+          # object and the fetched tag ref, so lightweight and annotated tags
+          # are compared by commit and never by tag-object identity.
+          head_commit="$(git rev-parse HEAD)"
+          event_commit="$(git rev-parse --verify "${EVENT_SHA}^{commit}")"
+          tag_commit="$(git rev-parse --verify "refs/tags/${TAG}^{commit}")"
+          [ "$head_commit" = "$event_commit" ] || {
+            echo 'checked-out commit is not the immutable event commit' >&2
+            exit 1
+          }
+          [ "$tag_commit" = "$head_commit" ] || {
+            echo 'tag does not point at the immutable event commit' >&2
+            exit 1
+          }
+          git merge-base --is-ancestor "$head_commit" refs/remotes/origin/main || {
+            echo 'tagged commit is not an ancestor of main' >&2
+            exit 1
+          }
+          [ "$(git show -s --format='%P' "$head_commit" | wc -w | tr -d ' ')" -eq 1 ] || {
+            echo 'tagged commit is not a single-parent squash merge' >&2
+            exit 1
+          }
+          [ "$(git show -s --format='%s' "$head_commit")" = "chore(release): prepare $TAG" ] || {
+            echo 'tagged commit subject is not the release pull-request title' >&2
+            exit 1
+          }
+
+          {
+            echo "version=$version"
+            echo "bundle_version=$bundle_version"
+            echo "prerelease=$prerelease"
+            echo "commit=$head_commit"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Select stable Rust
+        shell: bash
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+
+      - name: Check the tagged workspace versions
+        shell: bash
+        env:
+          VERSION: ${{ steps.trigger.outputs.version }}
+        run: |
+          set -euo pipefail
+          metadata="$RUNNER_TEMP/cargo-metadata.json"
+          cargo metadata --locked --no-deps --format-version 1 > "$metadata"
+          if ! jq -e --arg version "$VERSION" '
+              ([.packages[] | select(.name == "treering" or .name == "treering-core" or .name == "treering-graph")] | length == 3) and
+              all(.packages[]; .version == $version)
+          ' "$metadata" >/dev/null; then
+            echo "workspace package version does not match release version $VERSION" >&2
+            exit 1
+          fi
+
+      - name: Prove the exact merged release pull request
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+          COMMIT: ${{ steps.trigger.outputs.commit }}
+          GH_TOKEN: ${{ github.token }}
+        run: .github/scripts/check-release-pr.sh "$TAG" "$COMMIT"
+
+  build-linux:
+    name: build-linux
+    needs: validate
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the event commit
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Install Linux build dependencies
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config \
+            libfreetype-dev libfontconfig1-dev \
+            libx11-dev libx11-xcb-dev libxcb1-dev libxcb-render0-dev \
+            libxcb-shape0-dev libxcb-xfixes0-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev \
+            libwayland-dev libvulkan-dev libegl1-mesa-dev libgl1-mesa-dev \
+            libssl-dev
+
+      - name: Select stable Rust
+        shell: bash
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+
+      - name: Build the locked Linux archive
+        shell: bash
+        env:
+          VERSION: ${{ needs.validate.outputs.version }}
+        run: .github/scripts/build-release-linux.sh "$VERSION" "$RUNNER_TEMP/release-assets"
+
+      - name: Store the Linux build artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: linux-package-${{ needs.validate.outputs.version }}
+          path: ${{ runner.temp }}/release-assets/*
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 2
+
+  build-macos:
+    name: build-macos
+    needs: validate
+    runs-on: macos-15
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the event commit
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Select stable Rust and both macOS targets
+        shell: bash
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+
+      - name: Build and lipo the unsigned universal app
+        shell: bash
+        env:
+          VERSION: ${{ needs.validate.outputs.version }}
+          BUNDLE_VERSION: ${{ needs.validate.outputs.bundle_version }}
+        run: |
+          .github/scripts/build-release-macos.sh \
+            "$VERSION" "$BUNDLE_VERSION" "$RUNNER_TEMP/TreeRing.app"
+          tar -C "$RUNNER_TEMP" -czf "$RUNNER_TEMP/TreeRing.app.tar.gz" TreeRing.app
+
+      - name: Store the unsigned app archive
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: macos-app-${{ needs.validate.outputs.version }}
+          path: ${{ runner.temp }}/TreeRing.app.tar.gz
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 2
+
+  package-macos:
+    name: package-macos
+    needs: [validate, build-macos]
+    runs-on: macos-15
+    timeout-minutes: 90
+    # Apple credentials are reachable only in this signing job; only the
+    # identifiers may come from repository variables, while certificate,
+    # password, and key payloads remain secrets.
+    environment: release
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the event commit
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Download the unsigned app archive
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: macos-app-${{ needs.validate.outputs.version }}
+          path: ${{ runner.temp }}/unsigned
+
+      - name: Sign, notarize, staple, and package the DMG
+        shell: bash
+        env:
+          VERSION: ${{ needs.validate.outputs.version }}
+          BUNDLE_VERSION: ${{ needs.validate.outputs.bundle_version }}
+          APPLE_CERTIFICATE_P12_BASE64: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_NOTARY_ISSUER_ID: ${{ vars.APPLE_NOTARY_ISSUER_ID || secrets.APPLE_NOTARY_ISSUER_ID }}
+          APPLE_NOTARY_KEY_ID: ${{ vars.APPLE_NOTARY_KEY_ID || secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_KEY_P8_BASE64: ${{ secrets.APPLE_NOTARY_KEY_P8_BASE64 }}
+          APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID || secrets.APPLE_TEAM_ID }}
+        run: |
+          tar -xzf "$RUNNER_TEMP/unsigned/TreeRing.app.tar.gz" -C "$RUNNER_TEMP/unsigned"
+          app="$RUNNER_TEMP/unsigned/TreeRing.app"
+          chmod 755 "$app/Contents/MacOS/treering" "$app/Contents/MacOS/treering-askpass"
+          .github/scripts/package-release-macos.sh \
+            "$VERSION" "$BUNDLE_VERSION" "$app" "$RUNNER_TEMP/release-assets"
+
+      - name: Store the signed macOS artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: macos-release-${{ needs.validate.outputs.version }}
+          path: ${{ runner.temp }}/release-assets/*
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 2
+
+  transfer:
+    name: transfer-release-assets
+    needs: [validate, build-linux, package-macos]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # Draft releases are only visible with write access. Create/resume, upload,
+    # and the download-back check happen in this one privileged transfer job;
+    # verification jobs below are read-only.
+    permissions:
+      contents: write
+    outputs:
+      release_id: ${{ steps.transfer.outputs.release_id }}
+    steps:
+      - name: Check out the event commit
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Download the Linux package
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: linux-package-${{ needs.validate.outputs.version }}
+          path: ${{ runner.temp }}/incoming/linux
+
+      - name: Download the signed macOS package
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: macos-release-${{ needs.validate.outputs.version }}
+          path: ${{ runner.temp }}/incoming/macos
+
+      - name: Create or resume the draft, upload, re-download, and verify
+        id: transfer
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+          COMMIT: ${{ needs.validate.outputs.commit }}
+          VERSION: ${{ needs.validate.outputs.version }}
+          BUNDLE_VERSION: ${{ needs.validate.outputs.bundle_version }}
+          PRERELEASE: ${{ needs.validate.outputs.prerelease }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          .github/scripts/transfer-release-assets.sh \
+            "$TAG" "$COMMIT" "$VERSION" "$BUNDLE_VERSION" "$PRERELEASE" \
+            "$RUNNER_TEMP/incoming" "$RUNNER_TEMP/release-downloaded"
+          release_id="$(jq -r '.releaseId' "$RUNNER_TEMP/release-downloaded/release-manifest.json")"
+          [[ "$release_id" =~ ^[1-9][0-9]*$ ]]
+          echo "release_id=$release_id" >> "$GITHUB_OUTPUT"
+
+      - name: Store the assets that came back from the release
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-downloaded-${{ needs.validate.outputs.version }}
+          path: ${{ runner.temp }}/release-downloaded/*
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 2
+
+  verify-macos:
+    name: verify-macos
+    needs: [validate, transfer]
+    runs-on: macos-15
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      verified: ${{ steps.verify.outputs.verified }}
+    steps:
+      - name: Check out the event commit
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Download the assets that came back from the release
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-downloaded-${{ needs.validate.outputs.version }}
+          path: ${{ runner.temp }}/release
+
+      - name: Verify the downloaded DMG without a GUI
+        id: verify
+        shell: bash
+        env:
+          VERSION: ${{ needs.validate.outputs.version }}
+          BUNDLE_VERSION: ${{ needs.validate.outputs.bundle_version }}
+          COMMIT: ${{ needs.validate.outputs.commit }}
+          RELEASE_ID: ${{ needs.transfer.outputs.release_id }}
+        run: |
+          .github/scripts/verify-release-macos.sh \
+            "$VERSION" "$BUNDLE_VERSION" "$COMMIT" "$RELEASE_ID" \
+            "$RUNNER_TEMP/release/macos" \
+            "$RUNNER_TEMP/release/release-manifest.json"
+          echo 'verified=true' >> "$GITHUB_OUTPUT"
+
+  verify-linux:
+    name: verify-linux
+    needs: [validate, transfer]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      verified: ${{ steps.verify.outputs.verified }}
+    steps:
+      - name: Check out the event commit
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Download the assets that came back from the release
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-downloaded-${{ needs.validate.outputs.version }}
+          path: ${{ runner.temp }}/release
+
+      - name: Install Linux runtime dependencies
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config \
+            libfreetype-dev libfontconfig1-dev \
+            libx11-dev libx11-xcb-dev libxcb1-dev libxcb-render0-dev \
+            libxcb-shape0-dev libxcb-xfixes0-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev \
+            libwayland-dev libvulkan-dev libegl1-mesa-dev libgl1-mesa-dev \
+            libssl-dev
+
+      - name: Verify the downloaded Linux archive headlessly
+        id: verify
+        shell: bash
+        env:
+          VERSION: ${{ needs.validate.outputs.version }}
+          COMMIT: ${{ needs.validate.outputs.commit }}
+          RELEASE_ID: ${{ needs.transfer.outputs.release_id }}
+        run: |
+          unset DISPLAY WAYLAND_DISPLAY
+          .github/scripts/verify-release-linux.sh \
+            "$VERSION" "$COMMIT" "$RELEASE_ID" \
+            "$RUNNER_TEMP/release/linux" \
+            "$RUNNER_TEMP/release/release-manifest.json"
+          echo 'verified=true' >> "$GITHUB_OUTPUT"
+
+  publish:
+    name: publish-release
+    needs: [validate, transfer, verify-macos, verify-linux]
+    if: >-
+      needs.verify-macos.outputs.verified == 'true' &&
+      needs.verify-linux.outputs.verified == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # Publication is the other privileged draft interaction. The read-only
+    # verification jobs above never receive this token scope.
+    permissions:
+      contents: write
+    steps:
+      - name: Check out the event commit
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Download the assets that came back from the release
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-downloaded-${{ needs.validate.outputs.version }}
+          path: ${{ runner.temp }}/release
+
+      - name: Re-check and publish
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+          COMMIT: ${{ needs.validate.outputs.commit }}
+          VERSION: ${{ needs.validate.outputs.version }}
+          PRERELEASE: ${{ needs.validate.outputs.prerelease }}
+          RELEASE_ID: ${{ needs.transfer.outputs.release_id }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          .github/scripts/publish-release.sh \
+            "$TAG" "$COMMIT" "$VERSION" "$PRERELEASE" "$RELEASE_ID" \
+            "$RUNNER_TEMP/release/release-manifest.json"

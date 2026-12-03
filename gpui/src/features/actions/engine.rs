@@ -19,7 +19,7 @@ use treering_core::exec::{CancelToken, UserEnv};
 use treering_core::git::{
     Budget, NativeRef, Runner, discover_git, discover_repo,
 };
-use treering_core::service::Service;
+use treering_core::service::{ResetFilePreview, Service, WorkspaceIdentity};
 use treering_core::types::{
     Action, ActionTarget, AddProjectResult, AppError, ErrorCode, GitState, GraphOptions,
     GraphResult, GraphSelection, HeadState, LoadGraphRequest,
@@ -31,7 +31,7 @@ use crate::app_state::{ContextTarget, CoreSession, RepoSession};
 /// One user-visible target of a local action. References are raw ref names so
 /// extraction never depends on a display label or a split at the first slash.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum LocalTarget {
+pub(crate) enum LocalTarget {
     Ref(Vec<u8>),
     Commit(String),
 }
@@ -39,7 +39,7 @@ pub(super) enum LocalTarget {
 /// The approved first-batch actions. Each variant carries only the values the
 /// dialog collected; ref IDs are resolved against the prepared Service snapshot.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum LocalAction {
+pub(crate) enum LocalAction {
     CheckoutBranch {
         raw_ref: Vec<u8>,
     },
@@ -98,12 +98,44 @@ pub(super) enum LocalAction {
     DeleteTag {
         raw_ref: Vec<u8>,
     },
+    DropCommit {
+        oid: String,
+    },
+    StashPush {
+        message: String,
+        include_untracked: bool,
+    },
+    StashApply {
+        stash_id: String,
+        reinstate_index: bool,
+    },
+    StashPop {
+        stash_id: String,
+        reinstate_index: bool,
+    },
+    StashDrop {
+        stash_id: String,
+    },
+    StashBranch {
+        stash_id: String,
+        branch_name: String,
+    },
+    ResetUncommitted {
+        mode: treering_core::types::UncommittedResetMode,
+    },
+    CleanUntracked {
+        directories: bool,
+    },
+    ResetFileToRevision {
+        details_id: String,
+        file_id: String,
+    },
 }
 
 /// Worker outcome. `CancelledBeforeStart` is reserved for a cancel that was
 /// observed before the core action slot was taken, so no Git process ran.
 #[derive(Debug)]
-pub(super) enum RunOutcome {
+pub(crate) enum RunOutcome {
     Completed(treering_core::types::ActionResult),
     CancelledBeforeStart,
     Failed(AppError),
@@ -112,7 +144,7 @@ pub(super) enum RunOutcome {
 /// Everything needed to construct one Service-backed engine. Tests inject an
 /// isolated user environment and data root; discovery is always derived from
 /// the selected path by the browser's existing trust rules.
-pub(super) struct ActionEnvironment {
+pub(crate) struct ActionEnvironment {
     pub user_env: UserEnv,
     pub data_root: PathBuf,
 }
@@ -124,7 +156,7 @@ pub(super) struct TestHooks {
     pub before_admit: Mutex<Option<Arc<dyn Fn(&CancelToken) + Send + Sync>>>,
 }
 
-pub(super) struct ActionEngine {
+pub(crate) struct ActionEngine {
     user_env: UserEnv,
     data_root: PathBuf,
     sequence: AtomicU64,
@@ -136,8 +168,8 @@ pub(super) struct ActionEngine {
 /// One fully prepared write authority. Dropping it shuts down the private
 /// Service and removes its isolated project store. The retained graph is the
 /// only source of ref IDs, target identity and HEAD for the confirmation.
-pub(super) struct PreparedAction {
-    service: Arc<Service>,
+pub(crate) struct PreparedAction {
+    pub(crate) service: Arc<Service>,
     cleanup: Option<PrepareGuard>,
     background: gpui::BackgroundExecutor,
     #[allow(dead_code)]
@@ -149,6 +181,10 @@ pub(super) struct PreparedAction {
     pub graph: Arc<GraphResult>,
     pub target: ContextTarget,
     pub target_ref_id: Option<String>,
+    /// Write preflight, independent of the retained authority for reads.
+    pub workspace: Result<WorkspaceIdentity, AppError>,
+    /// For a reset-file request, the details/file binding and its exact target.
+    pub reset_file: Option<ResetFilePreview>,
 }
 
 impl Drop for PreparedAction {
@@ -170,7 +206,7 @@ fn stale() -> AppError {
 impl PreparedAction {
     /// Translate only the local actions the existing owner can present and
     /// confirm. Remote extensions of otherwise local actions are not supported.
-    pub(super) fn localize(&self, action: Action) -> Result<LocalAction, AppError> {
+    pub(crate) fn localize(&self, action: Action) -> Result<LocalAction, AppError> {
         let raw = |id: &str| {
             if self.target_ref_id.as_deref() != Some(id) { return Err(stale()); }
             self.target.raw_ref.clone().ok_or_else(stale)
@@ -193,6 +229,17 @@ impl PreparedAction {
             Action::ResetBranch { oid, mode } => LocalAction::ResetBranch { oid, mode },
             Action::AddTag { name, target_oid, tag_type, message, push_to_remote: None, skip_remote_check: false, .. } => LocalAction::AddTag { name, target_oid, tag_type, message, force: false },
             Action::DeleteTag { ref_id, delete_on_remote: None } => LocalAction::DeleteTag { raw_ref: raw(&ref_id)? },
+            // Drop commit is offered only by the commit context menu. Other
+            // panels may not inject it as a prefill intent (the T5 intent
+            // contract keeps unsupported action kinds out of this surface).
+            Action::StashPush { message, include_untracked } => LocalAction::StashPush { message, include_untracked },
+            Action::StashApply { stash_id, reinstate_index } => LocalAction::StashApply { stash_id, reinstate_index },
+            Action::StashPop { stash_id, reinstate_index } => LocalAction::StashPop { stash_id, reinstate_index },
+            Action::StashDrop { stash_id } => LocalAction::StashDrop { stash_id },
+            Action::StashBranch { stash_id, branch_name } => LocalAction::StashBranch { stash_id, branch_name },
+            Action::ResetUncommitted { mode } => LocalAction::ResetUncommitted { mode },
+            Action::CleanUntracked { directories } => LocalAction::CleanUntracked { directories },
+            Action::ResetFileToRevision { details_id, file_id } => LocalAction::ResetFileToRevision { details_id, file_id },
             _ => return Err(AppError::new("", ErrorCode::InvalidRequest, "This action is not supported by the actions panel.", false)),
         };
         // A prefill provides values, never trust or force consent.
@@ -203,7 +250,8 @@ impl PreparedAction {
     /// The exact target shown by the confirmation must still be the intent's
     /// target. This is a comparison against the retained snapshot, never a new
     /// repository read.
-    pub(super) fn verify_intent(&self, intent: &LocalAction) -> Result<(), AppError> {
+    pub(crate) fn verify_intent(&self, intent: &LocalAction) -> Result<(), AppError> {
+        self.workspace.as_ref().map_err(Clone::clone)?;
         let commit = self.target.commit_oid().unwrap_or_default();
         let raw = self.target.raw_ref.as_deref();
         let raw_matches = |expected: &[u8]| raw == Some(expected) && raw.is_some();
@@ -222,12 +270,24 @@ impl PreparedAction {
             | LocalAction::CherryPick { oid, .. }
             | LocalAction::Revert { oid, .. }
             | LocalAction::ResetBranch { oid, .. }
+            | LocalAction::DropCommit { oid }
             | LocalAction::CreateBranch {
                 target_oid: oid, ..
             }
             | LocalAction::AddTag {
                 target_oid: oid, ..
             } => commit_matches(oid),
+            // Stash, uncommitted and file-reset actions do not bind to a
+            // commit/ref target at preview time; their live identity is
+            // verified by core at admission against the retained query.
+            LocalAction::StashPush { .. }
+            | LocalAction::StashApply { .. }
+            | LocalAction::StashPop { .. }
+            | LocalAction::StashDrop { .. }
+            | LocalAction::StashBranch { .. }
+            | LocalAction::ResetUncommitted { .. }
+            | LocalAction::CleanUntracked { .. }
+            | LocalAction::ResetFileToRevision { .. } => true,
         };
         if !matched {
             return Err(stale());
@@ -251,14 +311,14 @@ impl Drop for PrepareGuard {
 }
 
 impl ActionEngine {
-    pub(super) fn production(background: gpui::BackgroundExecutor) -> Self {
+    pub(crate) fn production(background: gpui::BackgroundExecutor) -> Self {
         Self::new(ActionEnvironment {
             user_env: UserEnv::from_process(&[]),
             data_root: std::env::temp_dir(),
         }, background)
     }
 
-    pub(super) fn new(environment: ActionEnvironment, background: gpui::BackgroundExecutor) -> Self {
+    pub(crate) fn new(environment: ActionEnvironment, background: gpui::BackgroundExecutor) -> Self {
         Self {
             user_env: environment.user_env,
             data_root: environment.data_root,
@@ -271,7 +331,7 @@ impl ActionEngine {
 
     /// Production engine over the window's one core session. It never creates
     /// or shuts down a private `Service`.
-    pub(super) fn for_session(
+    pub(crate) fn for_session(
         _session: Arc<CoreSession>,
         background: gpui::BackgroundExecutor,
     ) -> Self {
@@ -287,7 +347,7 @@ impl ActionEngine {
     /// Prepare authority from the graph the window already retains. Target
     /// identity and ref ids come only from that immutable captured page; no
     /// live refs are read and no service is constructed.
-    pub(super) fn prepare_retained(
+    pub(crate) fn prepare_retained(
         &self,
         session: &Arc<CoreSession>,
         repo: &RepoSession,
@@ -296,6 +356,7 @@ impl ActionEngine {
         display_path: String,
         target: &ContextTarget,
         displayed: Option<NativeRef>,
+        reset_file: Option<(&str, &str)>,
         cancel: CancelToken,
     ) -> Result<Arc<PreparedAction>, AppError> {
         if cancel.is_cancelled() {
@@ -304,20 +365,14 @@ impl ActionEngine {
         let Some(query_id) = repo.query_id.as_deref() else {
             return Err(stale());
         };
-        let Some(commit_oid) = target.commit_oid() else {
-            return Err(stale());
-        };
-        // The displayed badge must be the exact captured native ref. The only
-        // bridge to its raw ref id is the narrow repo/query-scoped accessor on
-        // the retained snapshot; display strings never authorize a target.
-        let captured = session
-            .retained_native_refs(&repo.repo_id, query_id)
-            .map_err(|_| stale())?;
         let target_ref_id = match (target.raw_ref.as_deref(), displayed) {
             (Some(raw), Some(badge))
                 if badge.raw_name == raw
-                    && badge.commit_oid.as_deref() == Some(commit_oid)
-                    && captured.contains(&badge) =>
+                    && badge.commit_oid.as_deref() == target.commit_oid()
+                    && session
+                        .retained_native_refs(&repo.repo_id, query_id)
+                        .map_err(|_| stale())?
+                        .contains(&badge) =>
             {
                 Some(
                     session
@@ -326,18 +381,51 @@ impl ActionEngine {
                         .map_err(|_| stale())?,
                 )
             }
-            (None, None)
-                if graph
-                    .commits
-                    .iter()
-                    .any(|commit| commit.hash == commit_oid) =>
-            {
-                None
-            }
+            (None, None) => None,
             _ => return Err(stale()),
         };
+        // A commit row must still be part of this retained page; stash and
+        // uncommitted rows are bound by their retained stash summary.
+        match &target.target {
+            crate::app_state::RowTarget::Commit { oid } => {
+                if !graph.commits.iter().any(|commit| commit.hash == *oid) {
+                    return Err(stale());
+                }
+                if target.raw_ref.is_none() && target_ref_id.is_some() {
+                    return Err(stale());
+                }
+            }
+            crate::app_state::RowTarget::Stash { stash_id } => {
+                if !graph.commits.iter().any(|commit| {
+                    commit.stash.as_ref().is_some_and(|entry| &entry.stash_id == stash_id)
+                }) {
+                    return Err(stale());
+                }
+                if target.raw_ref.is_some() || target_ref_id.is_some() {
+                    return Err(stale());
+                }
+            }
+            crate::app_state::RowTarget::Uncommitted => {
+                if graph.uncommitted.is_none() || target.raw_ref.is_some() || target_ref_id.is_some() {
+                    return Err(stale());
+                }
+            }
+        }
+        let service = session.service().clone();
+        let reset_preview = match reset_file {
+            Some((details_id, file_id)) => {
+                Some(service.preview_file_reset(&repo.repo_id, query_id, details_id, file_id)?)
+            }
+            None => None,
+        };
+        // Capture the workspace exactly once, before any menu or confirmation
+        // is shown. The same identity is checked again by core before Git runs.
+        let workspace = service.capture_workspace_identity(&repo.repo_id, query_id, reset_file);
+        if cancel.is_cancelled() {
+            return Err(AppError::new("", ErrorCode::Cancelled, "动作已取消", false));
+        }
         Ok(Arc::new(PreparedAction {
-            service: session.service().clone(),
+            service,
             cleanup: None,
             background: self.background.clone(),
             root,
@@ -348,17 +436,20 @@ impl ActionEngine {
             graph,
             target: target.clone(),
             target_ref_id,
+            workspace,
+            reset_file: reset_preview,
         }))
     }
 
     /// Discover through the browser's fixed Git locations/exclusions, open the
     /// repository through one private Service, and retain one graph query.
-    pub(super) fn prepare(
+    pub(crate) fn prepare(
         &self,
         path: &Path,
         options: &GraphOptions,
         target: &ContextTarget,
         displayed: Option<NativeRef>,
+        reset_file: Option<(&str, &str)>,
         cancel: CancelToken,
     ) -> Result<Arc<PreparedAction>, AppError> {
         let sequence = self.sequence.fetch_add(1, Ordering::SeqCst) + 1;
@@ -408,10 +499,12 @@ impl ActionEngine {
             ));
         }
         let (repo_id, display_path) = open_selected(&service, &root)?;
-        // Action authority only needs the history snapshot. Uncommitted counts
-        // are a worktree-status read and must never fail or delay a preview.
+        // Action authority only needs the history snapshot. Stash rows are
+        // cheap to include; the worktree status count is only needed for the
+        // synthetic uncommitted row and never for a commit/ref preview.
         let mut preview_options = options.clone();
-        preview_options.show_uncommitted = false;
+        preview_options.show_stashes = true;
+        preview_options.show_uncommitted = matches!(target.target, crate::app_state::RowTarget::Uncommitted);
         let graph = service.load_graph(LoadGraphRequest::Load {
             request_id: format!("prepare_graph_{sequence}"),
             repo_id: repo_id.clone(),
@@ -425,9 +518,35 @@ impl ActionEngine {
                 Some(service.action_preview_ref_id(&repo_id, &graph.query_id, &badge)
                     .map_err(|_| stale())?)
             }
-            (None, None) if target.commit_oid().is_some_and(|oid| graph.commits.iter().any(|commit| commit.hash == oid)) => None,
+            (None, None) => None,
             _ => return Err(stale()),
         };
+        match &target.target {
+            crate::app_state::RowTarget::Commit { oid } => {
+                if !graph.commits.iter().any(|commit| commit.hash == *oid) || target_ref_id.is_some() != target.raw_ref.is_some() {
+                    return Err(stale());
+                }
+            }
+            crate::app_state::RowTarget::Stash { stash_id } => {
+                if !graph.commits.iter().any(|commit| {
+                    commit.stash.as_ref().is_some_and(|entry| &entry.stash_id == stash_id)
+                }) || target.raw_ref.is_some() {
+                    return Err(stale());
+                }
+            }
+            crate::app_state::RowTarget::Uncommitted => {
+                if graph.uncommitted.is_none() || target.raw_ref.is_some() {
+                    return Err(stale());
+                }
+            }
+        }
+        let reset_preview = match reset_file {
+            Some((details_id, file_id)) => {
+                Some(service.preview_file_reset(&repo_id, &graph.query_id, details_id, file_id)?)
+            }
+            None => None,
+        };
+        let workspace = service.capture_workspace_identity(&repo_id, &graph.query_id, reset_file);
         if cancel.is_cancelled() {
             return Err(AppError::new("", ErrorCode::Cancelled, "动作已取消", false));
         }
@@ -443,13 +562,15 @@ impl ActionEngine {
             graph: Arc::new(graph),
             target: target.clone(),
             target_ref_id,
+            workspace,
+            reset_file: reset_preview,
         }))
     }
 
     /// Execute only the prepared snapshot. The caller's job token is handed to
     /// core admission unchanged; a replacement moved after consent is caught by
     /// core's live ref check instead of being resolved again here.
-    pub(super) fn run(
+    pub(crate) fn run(
         &self,
         prepared: Arc<PreparedAction>,
         request_id: String,
@@ -495,15 +616,17 @@ impl ActionEngine {
         }
         // No final UI-side check: admission itself refuses an already-cancelled
         // caller token and installs that same token before the slot is usable.
-        match prepared.service.run_confirmed_action(
-            RunActionRequest {
-                request_id,
-                repo_id: prepared.repo_id.clone(),
-                query_id: prepared.query_id.clone(),
-                action,
-            },
-            cancel.clone(),
-        ) {
+        let request = RunActionRequest {
+            request_id,
+            repo_id: prepared.repo_id.clone(),
+            query_id: prepared.query_id.clone(),
+            action,
+        };
+        let outcome = match &prepared.workspace {
+            Ok(workspace) => prepared.service.run_confirmed_action_workspace(request, cancel.clone(), Some(workspace.clone())),
+            Err(error) => return RunOutcome::Failed(error.clone()),
+        };
+        match outcome {
             Ok(result) => RunOutcome::Completed(result),
             Err(error) if error.code == ErrorCode::Cancelled => {
                 RunOutcome::CancelledBeforeStart
@@ -567,7 +690,7 @@ fn open_selected(service: &Arc<Service>, root: &Path) -> Result<(String, String)
 }
 
 impl PreparedAction {
-    pub(super) fn cancel(&self, request_id: &str) -> Result<bool, AppError> {
+    pub(crate) fn cancel(&self, request_id: &str) -> Result<bool, AppError> {
         self.service
             .cancel_action(treering_core::types::CancelActionRequest {
                 request_id: "cancel".into(),
@@ -672,13 +795,56 @@ fn resolve(selected: Option<&str>, intent: &LocalAction) -> Result<Action, AppEr
             ref_id: ref_id()?,
             delete_on_remote: None,
         },
+        LocalAction::DropCommit { oid } => Action::DropCommit { oid: oid.clone() },
+        LocalAction::StashPush {
+            message,
+            include_untracked,
+        } => Action::StashPush {
+            message: message.clone(),
+            include_untracked: *include_untracked,
+        },
+        LocalAction::StashApply {
+            stash_id,
+            reinstate_index,
+        } => Action::StashApply {
+            stash_id: stash_id.clone(),
+            reinstate_index: *reinstate_index,
+        },
+        LocalAction::StashPop {
+            stash_id,
+            reinstate_index,
+        } => Action::StashPop {
+            stash_id: stash_id.clone(),
+            reinstate_index: *reinstate_index,
+        },
+        LocalAction::StashDrop { stash_id } => Action::StashDrop {
+            stash_id: stash_id.clone(),
+        },
+        LocalAction::StashBranch {
+            stash_id,
+            branch_name,
+        } => Action::StashBranch {
+            stash_id: stash_id.clone(),
+            branch_name: branch_name.clone(),
+        },
+        LocalAction::ResetUncommitted { mode } => Action::ResetUncommitted { mode: *mode },
+        LocalAction::CleanUntracked { directories } => Action::CleanUntracked {
+            directories: *directories,
+        },
+        LocalAction::ResetFileToRevision {
+            details_id,
+            file_id,
+        } => Action::ResetFileToRevision {
+            details_id: details_id.clone(),
+            file_id: file_id.clone(),
+        },
     })
 }
 
 #[cfg(test)]
 impl ActionEngine {
     #[allow(dead_code)]
-    pub(super) fn set_before_run_hook(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+    pub(crate) fn set_before_run_hook(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
         *self
             .hooks
             .before_run
@@ -687,7 +853,7 @@ impl ActionEngine {
     }
 
     #[allow(dead_code)]
-    pub(super) fn set_before_admit_hook(
+    pub(crate) fn set_before_admit_hook(
         &self,
         hook: Option<Arc<dyn Fn(&CancelToken) + Send + Sync>>,
     ) {
@@ -696,5 +862,41 @@ impl ActionEngine {
             .before_admit
             .lock()
             .unwrap_or_else(|poison| poison.into_inner()) = hook;
+    }
+}
+
+#[cfg(test)]
+impl PreparedAction {
+    /// Bind a reset-file confirmation to the same retained service/query that
+    /// produced this authority. Test-only: the production path binds it during
+    /// the natural prepare step.
+    pub(crate) fn bind_reset_for_test(
+        self: &Arc<Self>,
+        details_id: &str,
+        file_id: &str,
+    ) -> Result<Arc<Self>, AppError> {
+        let preview = self
+            .service
+            .preview_file_reset(&self.repo_id, &self.query_id, details_id, file_id)?;
+        let workspace = self.service.capture_workspace_identity(
+            &self.repo_id,
+            &self.query_id,
+            Some((details_id, file_id)),
+        )?;
+        Ok(Arc::new(PreparedAction {
+            service: self.service.clone(),
+            cleanup: None,
+            background: self.background.clone(),
+            root: self.root.clone(),
+            display_path: self.display_path.clone(),
+            repo_id: self.repo_id.clone(),
+            query_id: self.query_id.clone(),
+            head: self.head.clone(),
+            graph: self.graph.clone(),
+            target: self.target.clone(),
+            target_ref_id: self.target_ref_id.clone(),
+            workspace: Ok(workspace),
+            reset_file: Some(preview),
+        }))
     }
 }

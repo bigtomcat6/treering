@@ -1,6 +1,4 @@
 //! `load_graph`: graph reads over the frozen query snapshot.
-use std::ffi::OsString;
-use std::os::unix::ffi::OsStringExt;
 use std::sync::Arc;
 use std::time::{Duration,Instant};
 
@@ -8,7 +6,7 @@ use crate::avatars::{repo_source,AvatarJob};
 use crate::watcher::{RepoWatcher,WatchPaths};
 
 use crate::exec::CancelToken;
-use crate::git::{Budget,CommitExtra,DetailData,GitExec,GraphRefs,RawSide,Repo,RootSelection,Runner,UncommittedData,WorktreeBytes,WorktreeGuard,commit_signature,display_side,graph_roots,metadata_validation_failure,read_compare,read_compare_diff,read_details_with_extra,read_file_diff_origin,read_graph_log,read_graph_refs,read_head_commit,read_mailmap_identity,read_uncommitted,read_uncommitted_count,read_worktree_bytes,read_worktree_diff,resolve_branch_names,revalidate_repo,strict_failed,strict_run,untracked_mode,untracked_patch,validate_worktree_path,verify_env};
+use crate::git::{Budget,CommitExtra,DetailData,GitExec,GraphRefs,RawSide,Repo,RootSelection,Runner,UncommittedData,WorktreeBytes,WorktreeGuard,commit_signature,display_side,graph_roots,metadata_validation_failure,read_compare,read_compare_diff,read_details_with_extra,read_file_diff_origin,read_graph_log,read_graph_refs,read_head_commit,read_mailmap_identity,read_recreated_diff,read_uncommitted,read_uncommitted_count,read_worktree_bytes,read_worktree_diff,resolve_branch_names,revalidate_repo,untracked_patch,verify_env,verify_untracked};
 use crate::session::{BoundChange,CandidateFile,ChangeCandidate,ChangeWork,GraphCandidate,GraphFlags,GraphWork,PendingSelection,SelectionKind};
 use crate::types::*;
 
@@ -48,13 +46,14 @@ pub(super) fn metadata_gated<T>(r:&Runner,g:&GitExec,repo:&Repo,b:&Budget,invali
     revalidate_repo(r,g,repo,b).map_err(|e|{*invalid_metadata=metadata_validation_failure(&e);e})?;
     result
 }
-fn uncommitted_files(base:String,data:UncommittedData,guard_warnings:Vec<Warning>)->(Vec<CandidateFile>,Vec<Warning>) {
-    let mut files=Vec::with_capacity(data.tracked.len()+data.untracked.len());
-    for change in data.tracked {
+fn uncommitted_files(base:&str,data:UncommittedData,guard_warnings:Vec<Warning>,reverse:bool)->(Vec<CandidateFile>,Vec<Warning>) {
+    let mut files=Vec::with_capacity(data.tracked.len()+data.recreated.len()+data.untracked.len());
+    for (change,recreated) in data.tracked.into_iter().map(|change|(change,false)).chain(data.recreated.into_iter().map(|change|(change,true))) {
         let status=change_status(change.status);let additions=change.additions;let deletions=change.deletions;let similarity=change.similarity;
-        files.push(CandidateFile {status,change:BoundChange::Worktree {base:base.clone(),change},additions,deletions,similarity});
+        files.push(CandidateFile {status,change:BoundChange::Worktree {base:base.into(),change,recreated},additions,deletions,similarity});
     }
-    for (path,mode) in data.untracked {files.push(CandidateFile {status:ChangeFileStatus::U,change:BoundChange::Untracked {path,mode},additions:None,deletions:None,similarity:None});}
+    let status=if reverse {ChangeFileStatus::D}else{ChangeFileStatus::U};
+    for (path,mode) in data.untracked {files.push(CandidateFile {status,change:BoundChange::Untracked {path,mode},additions:None,deletions:None,similarity:None});}
     let mut warnings=guard_warnings;warnings.extend(data.warnings);
     if files.len()>10_000 {
         files.truncate(10_000);
@@ -63,7 +62,7 @@ fn uncommitted_files(base:String,data:UncommittedData,guard_warnings:Vec<Warning
     (files,warnings)
 }
 fn uncommitted_candidate(head:String,data:UncommittedData,guard_warnings:Vec<Warning>)->Result<ChangeCandidate,AppError> {
-    let (files,warnings)=uncommitted_files(head.clone(),data,guard_warnings);
+    let (files,warnings)=uncommitted_files(&head,data,guard_warnings,false);
     Ok(ChangeCandidate {target:ResolvedChangeTarget::Uncommitted {head_oid:head},commit:None,comparison:None,files,warnings})
 }
 fn range_file(from:&str,to:&str,change:&crate::git::NativeChange)->CandidateFile {
@@ -304,10 +303,10 @@ impl Service {
                         let head=read_head_commit(reads,&git,&repo,&budget)?;
                         let global=self.current_user_env().map(|env|env.global_config_files()).unwrap_or_default();
                         let guard=WorktreeGuard::load(reads,&git,&repo,&global,&budget)?;
-                        let data=read_uncommitted(reads,&git,&repo,&guard,&head,untracked,&budget)?;
+                        let data=read_uncommitted(reads,&git,&repo,&guard,&head,untracked,false,&budget)?;
                         uncommitted_candidate(head,data,guard.warnings().to_vec())
                     },
-                    ChangeWork::Compare {from,to:Some(to),..}=>{
+                    ChangeWork::Compare {from,to}=>{
                         let (changes,warnings)=read_compare(reads,&git,&repo,&from,&to,&budget)?;
                         let mut files=changes.iter().map(|change|range_file(&from,&to,change)).collect::<Vec<_>>();
                         sort_compare_files(&mut files);
@@ -316,16 +315,14 @@ impl Service {
                             to:CompareEnd::Commit {oid:to},
                         },commit:None,comparison:None,files,warnings})
                     },
-                    ChangeWork::Compare {from,to:None,untracked}=>{
+                    ChangeWork::CompareWorktree {base,target,untracked}=>{
                         let global=self.current_user_env().map(|env|env.global_config_files()).unwrap_or_default();
                         let guard=WorktreeGuard::load(reads,&git,&repo,&global,&budget)?;
-                        let data=read_uncommitted(reads,&git,&repo,&guard,&from,untracked,&budget)?;
-                        let (mut files,warnings)=uncommitted_files(from.clone(),data,guard.warnings().to_vec());
+                        let reverse=target.worktree_is_from();
+                        let data=read_uncommitted(reads,&git,&repo,&guard,&base,untracked,reverse,&budget)?;
+                        let (mut files,warnings)=uncommitted_files(&base,data,guard.warnings().to_vec(),reverse);
                         sort_compare_files(&mut files);
-                        Ok(ChangeCandidate {target:ResolvedChangeTarget::Compare {
-                            from:CompareEnd::Commit {oid:from},
-                            to:CompareEnd::Uncommitted,
-                        },commit:None,comparison:None,files,warnings})
+                        Ok(ChangeCandidate {target,commit:None,comparison:None,files,warnings})
                     },
                 }
             })();
@@ -358,7 +355,8 @@ impl Service {
         let request_id=request.request_id.clone();
         let result=(|| {
             validate_id(&request.request_id,64).map_err(|code|error(code,"Invalid identifier"))?;
-            let (git,repo,bound,epoch)={let s=self.lock()?;let git=Self::git(&s)?;let (repo,_target,bound,_options)=s.bound_file(&request.repo_id,&request.query_id,&request.details_id,&request.file_id)?;(git,repo,bound,s.epoch)};
+            let (git,repo,target,bound,epoch)={let s=self.lock()?;let git=Self::git(&s)?;let (repo,target,bound,_options)=s.bound_file(&request.repo_id,&request.query_id,&request.details_id,&request.file_id)?;(git,repo,target,bound,s.epoch)};
+            let reverse=target.worktree_is_from();
             let budget=Budget::rpc();let mut invalid_metadata=false;
             let decoder=crate::encoding::TextDecoder::from_setting("utf8");
             let response:Result<ChangeDiffResult,AppError>=(|| {
@@ -386,38 +384,32 @@ impl Service {
                         let to=change.to.as_ref().map(|side|raw_change_side(side,false)).transpose()?;
                         Ok(ChangeDiffResult {from,to,status,patch,warnings})
                     }),
-                    BoundChange::Worktree {base,change}=>metadata_gated(reads,&git,&repo,&budget,&mut invalid_metadata,||{
+                    BoundChange::Worktree {base,change,recreated}=>metadata_gated(reads,&git,&repo,&budget,&mut invalid_metadata,||{
                         let global=self.current_user_env().map(|env|env.global_config_files()).unwrap_or_default();
                         let guard=WorktreeGuard::load(reads,&git,&repo,&global,&budget)?;
-                        let (status,patch,warnings)=read_worktree_diff(reads,&git,&repo,&guard,base,change,&decoder,&budget)?;
-                        let from=change.from.as_ref().map(|side|raw_change_side(side,false)).transpose()?;
-                        let to=change.to.as_ref().map(|side|raw_change_side(side,true)).transpose()?;
+                        let (status,patch,warnings)=if *recreated {
+                            read_recreated_diff(reads,&git,&repo,&guard,change,reverse,&decoder,&budget)?
+                        }else {read_worktree_diff(reads,&git,&repo,&guard,base,change,reverse,&decoder,&budget)?};
+                        let from=change.from.as_ref().map(|side|raw_change_side(side,reverse)).transpose()?;
+                        let to=change.to.as_ref().map(|side|raw_change_side(side,!reverse)).transpose()?;
                         Ok(ChangeDiffResult {from,to,status,patch,warnings})
                     }),
                     BoundChange::Untracked {path,mode}=>metadata_gated(reads,&git,&repo,&budget,&mut invalid_metadata,||{
                         let global=self.current_user_env().map(|env|env.global_config_files()).unwrap_or_default();
                         let guard=WorktreeGuard::load(reads,&git,&repo,&global,&budget)?;
-                        validate_worktree_path(&repo.root,path)?;
-                        let path_arg=OsString::from_vec(path.clone());
-                        let args=guard.guarded(&[OsString::from("ls-files"),OsString::from("--others"),OsString::from("--exclude-standard"),OsString::from("-z"),OsString::from("--"),path_arg]);
-                        let output=strict_run(reads,&git,&repo,&args,&[],1024*1024,10,&budget)?;
-                        if output.status!=0||!output.stderr.is_empty() {return Err(strict_failed(&output));}
-                        let body=if output.stdout.is_empty(){&[][..]}else{output.stdout.strip_suffix(&[0]).ok_or_else(||error(ErrorCode::ParseError,"Missing untracked path NUL"))?};
-                        let listed=!body.is_empty()&&body.split(|b|*b==0).count()==1&&body==path.as_slice();
-                        if !listed {return Err(error(ErrorCode::DiffMismatch,"Selected change does not match the constrained comparison"));}
-                        let actual_mode=untracked_mode(&repo.root,path)?.ok_or_else(||error(ErrorCode::DiffMismatch,"Selected change does not match the constrained comparison"))?;
-                        if actual_mode!=*mode {return Err(error(ErrorCode::DiffMismatch,"Selected change does not match the constrained comparison"));}
+                        verify_untracked(reads,&git,&repo,&guard,path,mode,&budget)?;
                         let mut warnings=guard.warnings().to_vec();
                         let (status,patch)=match read_worktree_bytes(&repo.root,path,2*1024*1024)? {
                             WorktreeBytes::TooLarge=>(DiffStatus::TooLarge,None),
                             WorktreeBytes::Bytes(bytes)=>{
                                 if bytes.iter().take(8000).any(|b|*b==0) {(DiffStatus::Binary,None)}
-                                else {let (status,patch)=untracked_patch(path,mode,&bytes,&decoder)?;(status,patch)}
+                                else {untracked_patch(path,mode,&bytes,reverse,&decoder)?}
                             },
                         };
-                        let to=Some(untracked_surface(path,mode)?);
+                        let side=Some(untracked_surface(path,mode)?);
+                        let (from,to)=if reverse {(side,None)}else{(None,side)};
                         warnings.truncate(32);
-                        Ok(ChangeDiffResult {from:None,to,status,patch,warnings})
+                        Ok(ChangeDiffResult {from,to,status,patch,warnings})
                     }),
                 }
             })();

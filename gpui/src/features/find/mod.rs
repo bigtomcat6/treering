@@ -214,10 +214,15 @@ impl FindBar {
         let owner_window = window.window_handle();
         bar._shortcut_observer = Some(cx.intercept_keystrokes(move |event, window, app| {
             if window.window_handle() != owner_window
-                || event
-                    .context_stack
-                    .iter()
-                    .any(|context| context.contains("TextField") || context.contains("ActionModal"))
+                || event.context_stack.iter().any(|context| {
+                    // These contexts own the keyboard above the toolbar. The
+                    // find shortcut must not yank focus out of a preferences
+                    // modal or its restore confirmation.
+                    context.contains("TextField")
+                        || context.contains("ActionModal")
+                        || context.contains("PreferencesModal")
+                        || context.contains("ConfirmDialog")
+                })
             {
                 return;
             }
@@ -1968,7 +1973,9 @@ impl FindBar {
                 )
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.refresh_now(cx))),
             );
-        for item in toolbar_buttons::items() {
+        // Every extension item only emits its typed panel request through the
+        // shared state; the one mounted overlay owns the panel.
+        for item in toolbar_buttons::items(self.app.clone()) {
             root = root.child(item);
         }
         root = root

@@ -207,6 +207,30 @@ fn drop_commit_rules() {
 }
 
 #[test]
+fn drop_commit_replays_the_original_objects_even_if_head_has_a_replacement() {
+    let t = TestRepo::new(ObjectFormat::Sha1);
+    t.write(b"base", b"base\n");
+    let base = t.commit("base");
+    t.write(b"drop", b"drop\n");
+    let drop = t.commit("drop");
+    t.write(b"keep", b"keep\n");
+    let head = t.commit("keep");
+    let f = ActionFixture::open(&t);
+
+    // Same tree, but the replacement pretends HEAD has no selected ancestor.
+    // `rebase` must use the same original graph as the preflight checks.
+    let replacement = t.git(&["commit-tree", &t.oid("HEAD^{tree}"), "-p", &base, "-m", "replacement"]);
+    t.git(&["replace", &head, &replacement]);
+    assert_eq!(t.git(&["log", "-1", "--format=%s"]), "replacement");
+    let result = f.run(Action::DropCommit { oid: drop }).unwrap();
+    assert_eq!(result.status, ActionStatus::Succeeded, "{:?}", result.steps);
+    assert_eq!(t.git(&["log", "--format=%s"]), "keep\nbase");
+    assert_eq!(std::fs::read(t.root.join("keep")).unwrap(), b"keep\n");
+    assert!(!t.root.join("drop").exists());
+    assert_eq!(t.oid(&format!("refs/replace/{head}")), replacement);
+}
+
+#[test]
 fn reset_modes() {
     fn fixture() -> (TestRepo, ActionFixture, String) {
         let t = TestRepo::new(ObjectFormat::Sha1);
@@ -323,6 +347,39 @@ fn reset_rejects_head_that_only_matches_when_reads_are_mixed() {
     assert_eq!(err.code, ErrorCode::RepositoryChanged);
     assert_eq!(t.oid("refs/heads/master"), external);
     assert_eq!(t.oid("refs/heads/other"), expected);
+}
+
+#[test]
+fn drop_commit_refuses_when_a_later_commit_in_range_is_a_merge() {
+    let t = TestRepo::new(ObjectFormat::Sha1);
+    t.write(b"a", b"a\n");
+    t.commit("root");
+    t.git(&["branch", "side"]);
+    t.git(&["switch", "-q", "side"]);
+    t.write(b"s", b"side\n");
+    let side = t.commit("side");
+    t.git(&["switch", "-q", "master"]);
+    t.write(b"b", b"b\n");
+    let drop_me = t.commit("drop me");
+    t.write(b"c", b"c\n");
+    t.commit("after");
+    // A merge later in the replay range carries merge-only content; a plain
+    // rebase would flatten it and silently drop what only the merge introduced.
+    t.git(&["merge", "--no-ff", "side", "-m", "merge side"]);
+    assert_eq!(parents(&t, "HEAD"), 2);
+    t.write(b"d", b"d\n");
+    t.commit("tip");
+    let f = ActionFixture::open(&t);
+    let before = t.oid("HEAD");
+    let error = f.run(Action::DropCommit { oid: drop_me.clone() }).unwrap_err();
+    assert_eq!(error.code, ErrorCode::InvalidRequest, "{}", error.message);
+    assert!(error.message.contains("合并提交"), "{}", error.message);
+    assert_eq!(t.oid("HEAD"), before, "a refused drop must not rewrite history");
+    // The side commit is also before the merge, so its replay range still
+    // contains that merge and is refused for the same reason.
+    let error = f.run(Action::DropCommit { oid: side }).unwrap_err();
+    assert_eq!(error.code, ErrorCode::InvalidRequest, "{}", error.message);
+    assert!(error.message.contains("合并提交"), "{}", error.message);
 }
 
 #[test]
