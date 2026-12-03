@@ -108,6 +108,7 @@ fn core_result(refs: &[NativeRef], commits: &[&str]) -> treering_core::types::Gr
                 email: "fixture@example.invalid".to_string(),
                 date: 1_700_000_000,
                 message: "fixture row".to_string(),
+                subject_utf8: Some("fixture row".to_string()),
                 labels: Vec::new(),
                 stash: None,
             })

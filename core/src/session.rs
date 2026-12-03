@@ -11,7 +11,7 @@ pub(crate) use graph::{GraphWork,GraphCandidate,GraphFlags,PendingSelection,Sele
 pub(crate) use graph::{ChangeLease,ChangeWork,ChangeCandidate,CandidateFile,BoundChange,BoundFile};
 #[allow(unused_imports)] // consumed by SP2 task 5 stash bindings
 pub(crate) use graph::StashEntry;
-pub(crate) use actions::ActionSlot;
+pub(crate) use actions::{ActionSlot, preview_file_reset};
 
 #[derive(Clone)]
 pub struct OpenOwner {epoch:u64,generation:u64,pub(crate) ticket:StoreTicket}
@@ -389,7 +389,7 @@ mod tests {
             Self {_t:t,s,repo,info,snapshot,data,oid,other_oid}
         }
         fn req(&self)->LoadHistoryRequest {LoadHistoryRequest::Initial{request_id:"h".into(),repo_id:self.info.repo_id.clone(),filter_ref_id:None,show_remote_branches:true}}
-        fn candidate(&self,n:usize,more:bool)->HistoryCandidate {HistoryCandidate {snapshot:self.snapshot.clone(),page:HistoryPage {commits:vec![GitCommitNode {hash:self.oid.clone(),parent_hashes:vec![],author:"a".into(),email:"e".into(),message:"m".into(),date:1,refs:vec![]},GitCommitNode {hash:self.other_oid.clone(),parent_hashes:vec![self.oid.clone()],author:"a".into(),email:"e".into(),message:"second".into(),date:2,refs:vec![]}],requested_count:n,more},filter_raw:None,show_remote:true}}
+        fn candidate(&self,n:usize,more:bool)->HistoryCandidate {HistoryCandidate {snapshot:self.snapshot.clone(),page:HistoryPage {commits:vec![GitCommitNode {hash:self.oid.clone(),parent_hashes:vec![],author:"a".into(),email:"e".into(),message:"m".into(),subject_utf8:Some("m".into()),date:1,refs:vec![]},GitCommitNode {hash:self.other_oid.clone(),parent_hashes:vec![self.oid.clone()],author:"a".into(),email:"e".into(),message:"second".into(),subject_utf8:Some("second".into()),date:2,refs:vec![]}],requested_count:n,more},filter_raw:None,show_remote:true}}
         fn history(&mut self)->HistoryResult {let req=self.req();let l=self.s.begin_history(&req).unwrap();let c=self.candidate(300,true);self.s.finish_history(l,Ok(c)).unwrap()}
         fn details_req(&self,h:&HistoryResult)->DetailsRequest {DetailsRequest {request_id:"d".into(),repo_id:self.info.repo_id.clone(),query_id:h.query_id.clone(),commit_oid:self.oid.clone()}}
         fn details(&mut self,h:&HistoryResult)->DetailsResult {let req=self.details_req(h);let l=self.s.begin_details(&req).unwrap();self.s.finish_details(l,Ok(self.data.clone())).unwrap()}

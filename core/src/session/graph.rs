@@ -74,7 +74,7 @@ fn graph_stash(entry:&StashEntry)->GraphStash {
     GraphStash{stash_id:entry.stash_id.clone(),selector:format!("refs/stash@{{{}}}",entry.index),base_oid:entry.base.clone(),untracked_oid:entry.untracked.clone()}
 }
 fn stash_commit(record:&crate::git::StashRecord,entry:&StashEntry)->GraphCommit {
-    GraphCommit{hash:record.oid.clone(),parents:vec![record.base.clone()],author:record.author.clone(),email:record.email.clone(),date:record.date,message:record.subject.clone(),labels:vec![],stash:Some(graph_stash(entry))}
+    GraphCommit{hash:record.oid.clone(),parents:vec![record.base.clone()],author:record.author.clone(),email:record.email.clone(),date:record.date,message:record.subject.clone(),subject_utf8:Some(record.subject.clone()),labels:vec![],stash:Some(graph_stash(entry))}
 }
 impl Session {
     pub(crate) fn commits_by_email(&self,repo_id:&str,query_id:&str,emails:&[String])->Result<(Repo,Vec<Vec<String>>),AppError> {
@@ -345,7 +345,7 @@ impl Session {
         let mut commits=Vec::with_capacity(c.page.commits.len()+c.refs.stashes.len().min(1000));
         for node in c.page.commits {
             let node_labels=labels.remove(&node.hash).unwrap_or_default();
-            commits.push(GraphCommit{hash:node.hash,parents:node.parent_hashes,author:node.author,email:node.email,date:node.date,message:node.message,labels:node_labels,stash:None});
+            commits.push(GraphCommit{hash:node.hash,parents:node.parent_hashes,author:node.author,email:node.email,date:node.date,subject_utf8:node.subject_utf8,message:node.message,labels:node_labels,stash:None});
         }
         if options.show_stashes {
             for record in &c.refs.stashes {

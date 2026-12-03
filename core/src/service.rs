@@ -24,6 +24,7 @@ use crate::settings::SettingsState;
 use settings::UserEnvSource;
 pub use settings::SettingsWriteError;
 pub use project_tree::TreeScanLease;
+pub use actions::{ResetFilePreview, WorkspaceIdentity};
 #[cfg(debug_assertions)]
 pub use project_tree::test_support as project_tree_test_support;
 /// Test-support counter proving a window did not construct a second core

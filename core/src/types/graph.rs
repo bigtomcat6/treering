@@ -208,6 +208,12 @@ strict_request! {
 struct GraphCommit "GraphCommit" {
     pub hash: String, pub parents: Vec<String>, pub author: String, pub email: String,
     #[serde(with = "safe_number")] pub date: i64, pub message: String,
+    /// Exact UTF-8 first line of the commit message, when valid UTF-8.
+    /// `#[serde(skip)]` keeps the existing graph wire shape unchanged (the
+    /// escaped display `message` remains the public text); the actions menu
+    /// reads this only from a locally produced graph.
+    #[serde(skip)]
+    pub subject_utf8: Option<String>,
     #[serde(with = "graph_labels")] pub labels: Vec<GraphLabel>,
     #[serde(deserialize_with = "required_nullable")] pub stash: Option<GraphStash>,
 }
