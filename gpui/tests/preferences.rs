@@ -1214,7 +1214,7 @@ fn mounted_window_opens_preferences_and_keeps_the_actions_overlay_usable(
     // keyboard-owning actions menu is open keeps focus in the actions modal,
     // and Escape must leave both layers open.
     state.update(cx, |state, cx| {
-        state.open_panel(app_state::PanelKind::Preferences)
+        state.open_panel(app_state::PanelKind::Preferences, cx)
     });
     redraw(cx);
     assert_eq!(
@@ -1260,7 +1260,7 @@ fn mounted_window_opens_preferences_and_keeps_the_actions_overlay_usable(
     // The typed request reaches the same mounted entity; a fresh window has
     // no Git, so About presents Unknown rather than an invented value.
     state.update(cx, |state, cx| {
-        state.open_panel(app_state::PanelKind::About)
+        state.open_panel(app_state::PanelKind::About, cx)
     });
     wait_for_selector(cx, "preferences-about-version-Unknown", "About request");
     assert!(

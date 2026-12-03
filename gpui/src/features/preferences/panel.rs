@@ -801,7 +801,11 @@ impl PreferencesPanel {
         render::render_panel(self, cx)
     }
 
+    // These test-only helpers are called from the separate integration target
+    // that includes this module, so the unit-test build alone sees them as
+    // unused.
     #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn set_bool_for_test(
         &mut self,
         field: BoolField,
@@ -812,6 +816,7 @@ impl PreferencesPanel {
     }
 
     #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn set_choice_for_test(
         &mut self,
         field: ChoiceField,
@@ -822,11 +827,13 @@ impl PreferencesPanel {
     }
 
     #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn set_int_for_test(&mut self, field: IntField, value: i64, cx: &mut Context<Self>) {
         self.on_int(field, value, cx);
     }
 
     #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn hide_for_test(&mut self, cx: &mut Context<Self>) {
         self.visible = false;
         self.focus_pending = false;
@@ -834,6 +841,7 @@ impl PreferencesPanel {
     }
 
     #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn restore_is_open(&self, cx: &gpui::App) -> bool {
         self.controls
             .confirm
@@ -1026,6 +1034,7 @@ fn stepper(
 }
 
 #[cfg(test)]
+#[allow(dead_code)]
 impl PreferencesPanel {
     pub(crate) fn bool_value(&self, field: BoolField, cx: &gpui::App) -> bool {
         self.controls
