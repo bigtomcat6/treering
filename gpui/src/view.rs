@@ -40,6 +40,7 @@ pub struct WindowView {
     overlay: Option<AnyView>,
     startup_slot: JobSlot,
     mount_pending: bool,
+    state_observer: Option<gpui::Subscription>,
 }
 
 impl WindowView {
@@ -176,6 +177,7 @@ impl WindowView {
             overlay: mounts.overlay,
             startup_slot: JobSlot::default(),
             mount_pending: false,
+            state_observer: None,
         }
     }
 
@@ -194,6 +196,12 @@ impl WindowView {
 
 impl Render for WindowView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // The status footer and its Retry action live in this window view, so a
+        // state notification (new status, cleared refresh failure) must repaint
+        // the window, not only the graph child.
+        if self.state_observer.is_none() {
+            self.state_observer = Some(cx.observe(&self.state, |_, _, cx| cx.notify()));
+        }
         if std::mem::take(&mut self.mount_pending) {
             let mounts = Mounts::build(self.state.clone(), window, cx);
             self.sidebar = mounts.sidebar;
@@ -267,21 +275,39 @@ impl Render for WindowView {
                 crate::app_state::StatusTone::Success => rgb(0x6ee7b7),
                 crate::app_state::StatusTone::Error => rgb(0xfca5a5),
             };
-            root = root.child(
-                div()
-                    .id("treering-status-line")
-                    .debug_selector(|| "treering-status-line".to_string())
-                    .h(px(STATUS_HEIGHT))
-                    .w_full()
-                    .flex_shrink_0()
-                    .px_3()
-                    .flex()
-                    .items_center()
-                    .bg(rgb(0x1e2126))
-                    .text_color(colour)
-                    .text_xs()
-                    .child(SharedString::from(status.text)),
-            );
+            let retry = self
+                .state
+                .read_with(cx, |state, _| state.can_retry_refresh());
+            let state = self.state.clone();
+            let mut line = div()
+                .id("treering-status-line")
+                .debug_selector(|| "treering-status-line".to_string())
+                .h(px(STATUS_HEIGHT))
+                .w_full()
+                .flex_shrink_0()
+                .px_3()
+                .flex()
+                .items_center()
+                .gap_3()
+                .bg(rgb(0x1e2126))
+                .text_color(colour)
+                .text_xs()
+                .child(SharedString::from(status.text));
+            if retry {
+                line = line.child(
+                    div()
+                        .id("treering-status-retry")
+                        .debug_selector(|| "treering-status-retry".to_string())
+                        .flex_shrink_0()
+                        .cursor_pointer()
+                        .text_color(rgb(0x93c5fd))
+                        .child("Retry")
+                        .on_click(cx.listener(move |_view, _: &gpui::ClickEvent, _window, cx| {
+                            state.update(cx, |state, cx| state.retry_refresh_action(cx));
+                        })),
+                );
+            }
+            root = root.child(line);
         }
 
         if let Some(overlay) = &self.overlay {

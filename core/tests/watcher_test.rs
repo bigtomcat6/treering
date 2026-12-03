@@ -26,7 +26,7 @@ fn tracked_notifier() -> (treering_core::notice::Notifier, Receiver<Notice>, Arc
 
 fn next_revision(rx: &Receiver<Notice>, last: &Mutex<u64>, what: &str) -> u64 {
     match rx.recv_timeout(Duration::from_secs(5)) {
-        Ok(Notice::RepoChanged(revision)) => {
+        Ok(Notice::RepoChanged { revision, .. }) => {
             let mut last = last.lock().unwrap();
             assert!(revision > *last, "{what}: revision {revision} must exceed {}", *last);
             *last = revision;
@@ -44,7 +44,7 @@ fn drain_notices(rx: &Receiver<Notice>, last: &Mutex<u64>) {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() { return; }
         match rx.recv_timeout(remaining.min(Duration::from_millis(1500))) {
-            Ok(Notice::RepoChanged(revision)) => {
+            Ok(Notice::RepoChanged { revision, .. }) => {
                 let mut last = last.lock().unwrap();
                 assert!(revision > *last, "drained revision must be monotonic");
                 *last = revision;
@@ -57,9 +57,24 @@ fn drain_notices(rx: &Receiver<Notice>, last: &Mutex<u64>) {
     }
 }
 
+fn repo_changed(revision: u64) -> Notice {
+    Notice::RepoChanged { repo_id: String::new(), revision }
+}
+
 fn assert_notice(rx: &Receiver<Notice>, want: Notice, what: &str) {
     match rx.recv_timeout(Duration::from_secs(5)) {
-        Ok(got) => assert_eq!(got, want, "{what}"),
+        Ok(got) => match (got, want) {
+            (
+                Notice::RepoChanged { repo_id, revision },
+                Notice::RepoChanged { repo_id: expected, revision: wanted },
+            ) => {
+                assert_eq!(revision, wanted, "{what}");
+                if !expected.is_empty() {
+                    assert_eq!(repo_id, expected, "{what}");
+                }
+            }
+            (got, want) => assert_eq!(got, want, "{what}"),
+        },
         Err(error) => panic!("{what}: no notification within 5 s: {error:?}"),
     }
 }
@@ -407,14 +422,14 @@ fn service_notifies_after_open_and_add() {
     let lease = s.begin_open(&a_project, &a_leaf).unwrap();
     s.open_project(&lease).unwrap();
     a.write(b"src/open-project", b"content\n");
-    assert_notice(&rx, Notice::RepoChanged(1), "open_project watcher");
+    assert_notice(&rx, repo_changed(1), "open_project watcher");
 
     let (b_snapshot, b_project) = common::add_and_scan(&s, &b.root).unwrap();
     let b_leaf = common::root_leaf(&b_snapshot);
     b.write(b"src/add-selected", b"content\n");
     assert_no_notice(&rx, "add/scan must not switch the watcher", Duration::from_millis(1500));
     a.write(b"src/old-repo", b"content\n");
-    assert_notice(&rx, Notice::RepoChanged(2), "active repository keeps its watcher");
+    assert_notice(&rx, repo_changed(2), "active repository keeps its watcher");
     let _ = (b_project, b_leaf);
 }
 
@@ -439,7 +454,7 @@ fn action_mutes_notifications() {
     assert_eq!(worker.join().unwrap().unwrap().status, ActionStatus::Succeeded);
     assert_no_notice(&rx, "notification right after action", Duration::from_millis(1400));
     t.write(b"after-action", b"content\n");
-    assert_notice(&rx, Notice::RepoChanged(1), "write after action quiet period");
+    assert_notice(&rx, repo_changed(1), "write after action quiet period");
 }
 
 #[test]
@@ -461,7 +476,7 @@ fn invalidate_and_shutdown_stop_watching() {
     let lease = s.begin_open(&project, &leaf).unwrap();
     s.open_project(&lease).unwrap();
     t.write(b"after-reopen", b"content\n");
-    assert_notice(&rx, Notice::RepoChanged(1), "write after reopen");
+    assert_notice(&rx, repo_changed(1), "write after reopen");
 
     s.shutdown();
     t.write(b"after-shutdown", b"content\n");
