@@ -4,10 +4,11 @@
 //! The panel owns only its widgets and queue. It writes one sparse patch at a
 //! time through [`CoreSession::update_preferences`]; on the foreground it adopts
 //! the newest confirmed values once through [`AppState::adopt_session_preferences`].
-//! A failed write never advances the confirmed snapshot unless the store
-//! actually committed the replacement: the affected control is reconciled from
-//! the verified authoritative state and the field error stays visible for
-//! unrelated saves.
+//! A failed write never publishes a captured snapshot back into the shared
+//! session: the writer re-reads the store on its own thread and the foreground
+//! only reads the confirmed cache. The affected control is reconciled from that
+//! authoritative state, the failure disposition stays visible for unrelated
+//! saves, and the patch is never retried silently.
 
 use std::cell::Cell;
 use std::collections::VecDeque;
@@ -46,17 +47,28 @@ impl AboutState {
     }
 }
 
+/// What the writer can prove about a failed attempt. A pre-commit failure
+/// leaves the confirmed value untouched; a post-rename directory-sync failure
+/// has already replaced the file and only power-loss durability is unconfirmed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FailureDisposition {
+    NotSaved,
+    ReplacedDurabilityUnconfirmed,
+}
+
 /// One side of the writer seam. Tests inject this seam to emulate committed,
 /// pre-commit and session-less failures without touching the native store.
 #[derive(Clone)]
 pub(crate) enum WriteOutcome {
     Saved(Preferences),
-    /// The write was reported as failed, and `authoritative` is the value
-    /// verified by reading the store back: the committed replacement for a
-    /// post-rename durability failure, or the unchanged value for a pre-commit
-    /// failure.
+    /// The write was reported as failed. `authoritative` is the value the
+    /// writer verified by reading the store back on its own thread: the
+    /// committed replacement for a post-rename durability failure, or the
+    /// unchanged value for a pre-commit failure. The foreground must never
+    /// publish this captured snapshot back into the shared session.
     Failed {
         message: String,
+        disposition: FailureDisposition,
         authoritative: Preferences,
     },
 }
@@ -83,6 +95,7 @@ struct QueuedSave {
 pub(crate) struct FieldError {
     pub(crate) field: FieldKey,
     pub(crate) message: String,
+    pub(crate) disposition: FailureDisposition,
 }
 
 /// Widget reconciliation deferred out of control callbacks. `Select` notifies
@@ -111,6 +124,11 @@ pub(crate) struct PreferencesPanel {
     syncing: Rc<Cell<bool>>,
     focus: FocusHandle,
     focus_pending: bool,
+    /// True while a keyboard-owning layer above this panel (the actions modal
+    /// or this panel's own restore confirmation) holds focus. When that layer
+    /// dismisses without closing this panel, the panel takes the keyboard back
+    /// so graph shortcuts cannot run behind a visible modal.
+    occluded_by_modal: bool,
     return_focus: Option<FocusHandle>,
     _window_handle: AnyWindowHandle,
     pub(crate) read_only: Option<String>,
@@ -242,6 +260,7 @@ impl PreferencesPanel {
             syncing,
             focus,
             focus_pending: false,
+            occluded_by_modal: false,
             return_focus: None,
             _window_handle: window_handle,
             read_only,
@@ -294,8 +313,10 @@ impl PreferencesPanel {
     }
 
     pub(crate) fn open(&mut self, section: Section, cx: &mut Context<Self>) {
+        self.close_dropdowns(None, cx);
         self.section = section;
         self.focus_pending = true;
+        self.occluded_by_modal = false;
         self.visible = true;
         self.confirmed = self.app.read_with(cx, |state, _| state.preferences());
         self.read_only = self.app.read_with(cx, |state, _| read_only_reason(state));
@@ -308,11 +329,13 @@ impl PreferencesPanel {
         if !self.visible {
             return;
         }
+        self.close_dropdowns(None, cx);
         if let Some(confirm) = &self.controls.confirm {
             confirm.update(cx, |confirm, cx| confirm.hide(window, cx));
         }
         self.visible = false;
         self.focus_pending = false;
+        self.occluded_by_modal = false;
         if let Some(return_focus) = self.return_focus.take() {
             window.focus(&return_focus);
         }
@@ -328,25 +351,55 @@ impl PreferencesPanel {
         if !self.visible || confirm_open {
             return false;
         }
-        // Leave Escape to an open dropdown so the widget dismisses it; the
-        // panel closes on the next Escape or via Close.
-        if self
-            .controls
-            .choices
-            .iter()
-            .any(|(_, select)| select.read(cx).is_open())
-        {
+        // Yield only to the dropdown that is focused right now and belongs to
+        // the visible section. A stale open flag on a hidden row must never
+        // swallow Escape; switching sections closes those dropdowns.
+        let dropdown_owns_escape = self.controls.choices.iter().any(|(field, select)| {
+            field.section() == self.section
+                && select.read(cx).is_open()
+                && select.read(cx).focus_handle().is_focused(window)
+        });
+        if dropdown_owns_escape {
             return false;
         }
         self.close(window, cx);
         true
     }
 
-    pub(crate) fn select_section(&mut self, section: Section, cx: &mut Context<Self>) {
-        if self.section != section {
-            self.section = section;
-            cx.notify();
+    /// Close dropdowns whose rows are not part of `except`. When `except` is
+    /// `None`, every dropdown closes. Their open flag and focus stop are
+    /// obsolete once the row disappears, so they must not keep owning Escape.
+    fn close_dropdowns(&self, except: Option<Section>, cx: &mut Context<Self>) {
+        for (field, select) in &self.controls.choices {
+            if Some(field.section()) != except {
+                select.update(cx, |select, cx| select.close(cx));
+            }
         }
+    }
+
+    pub(crate) fn select_section(
+        &mut self,
+        section: Section,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.section == section {
+            return;
+        }
+        self.close_dropdowns(Some(section), cx);
+        self.section = section;
+        // The row that owned the dropdown focus is gone. Move focus to the
+        // section's own nav entry so the panel, not a hidden widget, owns the
+        // next Escape.
+        if let Some((_, focus)) = self
+            .controls
+            .nav
+            .iter()
+            .find(|(candidate, _)| *candidate == section)
+        {
+            window.focus(focus);
+        }
+        cx.notify();
     }
 
     /// Tab handling for the panel's own controls. Widget-owned Tab behavior is
@@ -505,22 +558,18 @@ impl PreferencesPanel {
             }
             Ok(WriteOutcome::Failed {
                 message,
+                disposition,
                 authoritative,
             }) => {
-                // The store may have committed before reporting a durability
-                // failure. Adopt the writer's verified value and never write
-                // the patch again.
-                if let Some(session) = self.app.read_with(cx, |state, _| state.session()) {
-                    session.adopt_preferences(authoritative.clone());
+                // The writer never publishes its captured snapshot back into
+                // the shared session: on main the session reloads its own
+                // authoritative cache under the writer lock before returning.
+                // The foreground only reads that cache (no disk I/O), so a
+                // newer writer's state cannot be overwritten here.
+                if !self.adopt_authoritative(cx) {
+                    self.confirmed = authoritative;
                 }
-                self.confirmed = authoritative;
-                if self.app.read_with(cx, |state, _| state.session().is_some()) {
-                    self.app.update(cx, |state, cx| {
-                        state.adopt_session_preferences(cx);
-                    });
-                    self.confirmed = self.app.read_with(cx, |state, _| state.preferences());
-                }
-                self.set_error(field, message);
+                self.set_error(field, message, disposition);
                 self.apply_display(cx);
                 if self.queue.is_empty() {
                     self.mark(field);
@@ -532,7 +581,10 @@ impl PreferencesPanel {
                     JobError::Disconnected => "Settings worker stopped without a result.".into(),
                     JobError::Shutdown => "Settings saving stopped during shutdown.".into(),
                 };
-                self.set_error(field, message);
+                // A slot failure is not a store verdict: the confirmed cache is
+                // still the last known state and nothing was replaced.
+                self.adopt_authoritative(cx);
+                self.set_error(field, message, FailureDisposition::NotSaved);
                 self.apply_display(cx);
                 if self.queue.is_empty() {
                     self.mark(field);
@@ -666,11 +718,16 @@ impl PreferencesPanel {
         }
     }
 
-    fn set_error(&mut self, field: FieldKey, message: String) {
+    fn set_error(&mut self, field: FieldKey, message: String, disposition: FailureDisposition) {
         if let Some(existing) = self.errors.iter_mut().find(|error| error.field == field) {
             existing.message = message;
+            existing.disposition = disposition;
         } else {
-            self.errors.push(FieldError { field, message });
+            self.errors.push(FieldError {
+                field,
+                message,
+                disposition,
+            });
         }
     }
 
@@ -692,6 +749,7 @@ impl PreferencesPanel {
             self.set_error(
                 FieldKey::Choice(field),
                 format!("Invalid value for {}", field.key()),
+                FailureDisposition::NotSaved,
             );
             self.mark(FieldKey::Choice(field));
             cx.notify();
@@ -779,24 +837,44 @@ impl PreferencesPanel {
         self.saving
     }
 
+    fn remember_return_focus(&mut self, window: &Window, cx: &gpui::App) {
+        // Capture only a focus target outside this panel. A modal closing onto
+        // the panel must not make the panel its own return target.
+        if self.return_focus.is_none() && !self.focus.contains_focused(window, cx) {
+            self.return_focus = window.focused(cx);
+        }
+    }
+
     fn render_open(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         self.flush_reconcile(cx);
         self.open_pending_restore(window, cx);
+        // This panel registers below the actions modal and its own restore
+        // confirmation. A higher keyboard-owning layer keeps the keyboard; when
+        // it dismisses while this panel stays visible, focus returns to the
+        // graph underneath and graph shortcuts would run behind an open modal.
+        // Reclaim the keyboard exactly on that transition.
+        let modal_owner = window.context_stack().iter().any(|context| {
+            context.contains("ActionModal") || context.contains("ConfirmDialog")
+        });
         if self.focus_pending {
-            // This panel registers below the actions modal. A programmatic
-            // open-panel request can arrive while a keyboard-owning modal
-            // (ActionModal or ConfirmDialog) is already focused; that modal
-            // keeps the keyboard and this lower layer must not steal it.
-            let modal_owner = window.context_stack().iter().any(|context| {
-                context.contains("ActionModal") || context.contains("ConfirmDialog")
-            });
-            if !modal_owner {
-                if self.return_focus.is_none() {
-                    self.return_focus = window.focused(cx);
-                }
+            // A programmatic open-panel request can arrive while a
+            // keyboard-owning modal is already focused; that modal keeps the
+            // keyboard and this lower layer must not steal it.
+            if modal_owner {
+                self.occluded_by_modal = true;
+            } else {
+                self.remember_return_focus(window, cx);
                 window.focus(&self.focus);
             }
             self.focus_pending = false;
+        } else if self.visible {
+            if modal_owner {
+                self.occluded_by_modal = true;
+            } else if self.occluded_by_modal {
+                self.occluded_by_modal = false;
+                self.remember_return_focus(window, cx);
+                window.focus(&self.focus);
+            }
         }
         render::render_panel(self, cx)
     }
@@ -837,6 +915,7 @@ impl PreferencesPanel {
     pub(crate) fn hide_for_test(&mut self, cx: &mut Context<Self>) {
         self.visible = false;
         self.focus_pending = false;
+        self.occluded_by_modal = false;
         cx.notify();
     }
 
@@ -882,21 +961,33 @@ fn session_writer(session: Option<Arc<CoreSession>>) -> SaveFn {
                 message:
                     "Preferences are read-only because this window has no application session."
                         .into(),
+                disposition: FailureDisposition::NotSaved,
                 authoritative: Preferences::default(),
             };
         };
-        match session.update_preferences(patch) {
+        match session.update_preferences(patch.clone()) {
             Ok((preferences, _warning)) => WriteOutcome::Saved(preferences),
             Err(error) => {
-                // A post-rename directory-sync failure still committed the new
-                // file. Read the authoritative state back so reconciliation
-                // uses the committed values; this is a read, never a retry.
-                let authoritative = session
-                    .reload_preferences()
-                    .map(|result| result.preferences)
-                    .unwrap_or_else(|_| session.preferences());
+                // Main's session reloads the authoritative cache under its
+                // writer lock before returning this error, so this is the
+                // newest confirmed snapshot; no foreground caller reads disk.
+                let authoritative = session.preferences();
+                // Interim disposition, derived only from the authoritative
+                // snapshot: if applying this patch there is already a no-op,
+                // the replacement (or an identical concurrent value) landed
+                // and only power-loss durability is unconfirmed. Otherwise the
+                // attempt changed nothing. A typed writer verdict is still the
+                // correct home for this distinction.
+                let mut candidate = authoritative.clone();
+                candidate.apply_patch(&patch);
+                let disposition = if candidate == authoritative {
+                    FailureDisposition::ReplacedDurabilityUnconfirmed
+                } else {
+                    FailureDisposition::NotSaved
+                };
                 WriteOutcome::Failed {
                     message: error.message().to_string(),
+                    disposition,
                     authoritative,
                 }
             }

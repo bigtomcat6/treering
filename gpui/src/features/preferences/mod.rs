@@ -4,7 +4,8 @@
 //! preferences handle through `CoreSession`; every write is a sparse patch on a
 //! serialized `JobSlot` worker, and the foreground adopts the newest confirmed
 //! values once through `AppState::adopt_session_preferences`. A failed write
-//! leaves the confirmed values untouched and reports the field that failed.
+//! reports the field and whether the file was replaced, and never retries or
+//! publishes a captured snapshot back into the shared session.
 //!
 //! The production registration is the one overlay line in `mounts.rs`, below
 //! the actions modal. The panel opens from `AppEvent::OpenPanel`
@@ -30,7 +31,7 @@ pub(crate) use model::{
 };
 #[cfg(test)]
 #[allow(unused_imports)]
-pub(crate) use panel::{PreferencesPanel, SaveFn, WriteOutcome};
+pub(crate) use panel::{FailureDisposition, PreferencesPanel, SaveFn, WriteOutcome};
 
 use gpui::{AnyView, App, AppContext as _, Entity, Window};
 #[cfg(test)]

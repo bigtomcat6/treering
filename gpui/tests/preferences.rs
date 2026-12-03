@@ -42,8 +42,8 @@ use gpui::{
 };
 use jobs::Jobs;
 use preferences_feature::{
-    AboutInfo, BoolField, ChoiceField, IntField, PreferencesPanel, SaveFn, Section, WriteOutcome,
-    new_with_about, new_with_seams,
+    AboutInfo, BoolField, ChoiceField, FailureDisposition, IntField, PreferencesPanel, SaveFn,
+    Section, WriteOutcome, new_with_about, new_with_seams,
 };
 use session::{CoreSession, StorageMode};
 use treering::graph::ROW_HEIGHT;
@@ -175,6 +175,20 @@ fn panel_error_named(
             .errors
             .iter()
             .any(|error| error.field.label() == label)
+    })
+}
+
+fn panel_error_disposition(
+    panel: &Entity<PreferencesPanel>,
+    cx: &mut VisualTestContext,
+    label: &str,
+) -> Option<FailureDisposition> {
+    panel.read_with(cx, |panel, _| {
+        panel
+            .errors
+            .iter()
+            .find(|error| error.field.label() == label)
+            .map(|error| error.disposition)
     })
 }
 
@@ -928,6 +942,7 @@ fn pre_commit_failure_rolls_back_without_claiming_a_replacement(cx: &mut TestApp
         counted.fetch_add(1, Ordering::SeqCst);
         WriteOutcome::Failed {
             message: "simulated pre-commit failure".into(),
+            disposition: FailureDisposition::NotSaved,
             authoritative: writer_session.preferences(),
         }
     });
@@ -953,6 +968,11 @@ fn pre_commit_failure_rolls_back_without_claiming_a_replacement(cx: &mut TestApp
     assert!(
         panel_error_named(&panel, cx, "paging.initialCount"),
         "a pre-commit failure keeps its field error"
+    );
+    assert_eq!(
+        panel_error_disposition(&panel, cx, "paging.initialCount"),
+        Some(FailureDisposition::NotSaved),
+        "a pre-commit failure must not claim the file was replaced"
     );
     assert!(!preferences_file(&temp).exists());
 }
@@ -982,6 +1002,7 @@ fn post_commit_failure_adopts_the_authoritative_value_without_a_second_write(
             message:
                 "Preference file was replaced but the directory sync failed; durability is unconfirmed."
                     .into(),
+            disposition: FailureDisposition::ReplacedDurabilityUnconfirmed,
             authoritative: committed,
         }
     });
@@ -1009,8 +1030,71 @@ fn post_commit_failure_adopts_the_authoritative_value_without_a_second_write(
         panel_error_named(&panel, cx, "paging.initialCount"),
         "the durability error stays visible"
     );
+    assert_eq!(
+        panel_error_disposition(&panel, cx, "paging.initialCount"),
+        Some(FailureDisposition::ReplacedDurabilityUnconfirmed),
+        "the banner distinguishes a replaced file from an unsaved preference"
+    );
+    assert!(
+        cx.debug_bounds("preferences-error-state-replaced-paging.initialCount")
+            .is_some(),
+        "the replaced-file banner is addressable independently of the not-saved one"
+    );
     let saved = fs::read_to_string(preferences_file(&temp)).unwrap();
     assert!(saved.contains("\"initialCount\":2500"), "{saved}");
+}
+
+#[gpui::test]
+fn failed_save_never_reinstalls_a_captured_old_snapshot(cx: &mut TestAppContext) {
+    let temp = TempDir::new("stale-snapshot");
+    let session = CoreSession::open_in(temp.0.join("data")).expect("fresh session");
+    let jobs = Jobs::default();
+    let state =
+        cx.new(|cx| AppState::new_launch_with_session(None, session.clone(), jobs.clone(), cx));
+    let writer_session = session.clone();
+    let writer: SaveFn = Arc::new(move |_patch| {
+        // A slower writer captured the old value, then another owner committed
+        // a newer one before this failure reached the foreground.
+        let captured = writer_session.preferences();
+        let paging = treering_core::types::PagingPatch {
+            initial_count: Some(3_100),
+            ..treering_core::types::PagingPatch::default()
+        };
+        writer_session
+            .update_preferences(PreferencesPatch {
+                paging: Some(paging),
+                ..PreferencesPatch::default()
+            })
+            .expect("newer owner write");
+        WriteOutcome::Failed {
+            message: "simulated failure after a later write".into(),
+            disposition: FailureDisposition::NotSaved,
+            authoritative: captured,
+        }
+    });
+    let (panel, cx) = cx.add_window_view(|window, cx| {
+        new_with_seams(state.clone(), unknown_about(), Some(writer), window, cx)
+    });
+    open(&panel, Section::Paging, cx);
+    panel.update(cx, |panel, cx| {
+        panel.set_int_for_test(IntField::PagingInitial, 2_500, cx)
+    });
+    settle(&panel, cx);
+    assert_eq!(
+        session.preferences().paging.initial_count,
+        3_100,
+        "the shared session keeps the later writer's value"
+    );
+    assert_eq!(
+        state.read_with(cx, |state, _| state.preferences().paging.initial_count),
+        3_100,
+        "the foreground adopts the newest confirmed cache, not the captured snapshot"
+    );
+    assert_eq!(
+        panel.read_with(cx, |panel, cx| panel.int_value(IntField::PagingInitial, cx)),
+        3_100,
+        "the control reconciles to the authoritative cache"
+    );
 }
 
 #[gpui::test]
@@ -1041,6 +1125,45 @@ fn escape_dismisses_an_open_dropdown_before_the_panel(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("escape");
     cx.run_until_parked();
     assert!(!panel.read_with(cx, |panel, _| panel.is_open()));
+}
+
+#[gpui::test]
+fn switching_sections_closes_the_obsolete_dropdown_and_escape_closes_the_panel(
+    cx: &mut TestAppContext,
+) {
+    let (_temp, _session, _state, panel, cx) = harness(cx, "stale-dropdown", unknown_about());
+    open(&panel, Section::Timeline, cx);
+    click(cx, "preferences-timeline.dateDisplay");
+    let timeline_select = panel.read_with(cx, |panel, _| {
+        panel
+            .controls
+            .choices
+            .iter()
+            .find(|(field, _)| *field == ChoiceField::TimelineDate)
+            .map(|(_, select)| select.clone())
+            .unwrap()
+    });
+    assert!(
+        timeline_select.read_with(cx, |select, _| select.is_open()),
+        "the Timeline dropdown is open before switching sections"
+    );
+    // The row that owned the dropdown focus disappears when Rows is painted.
+    click(cx, "preferences-nav-rows");
+    assert!(
+        !timeline_select.read_with(cx, |select, _| select.is_open()),
+        "switching sections closes the obsolete section's dropdown"
+    );
+    assert!(
+        panel.read_with(cx, |panel, _| panel.is_open()),
+        "the panel is still open after switching sections"
+    );
+    // A single Escape now reaches the panel; a stale dropdown must not swallow it.
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(
+        !panel.read_with(cx, |panel, _| panel.is_open()),
+        "Escape closes the panel once the stale dropdown is gone"
+    );
 }
 
 #[gpui::test]
@@ -1231,16 +1354,51 @@ fn mounted_window_opens_preferences_and_keeps_the_actions_overlay_usable(
     );
 
     // The actions layer is above the preferences card, so the menu entry is
-    // clickable; choosing it opens a dialog and cancel restores graph focus.
+    // clickable; choosing it opens a dialog, then cancel dismisses only the
+    // actions layer. The preferences panel stays visible underneath and now
+    // owns the keyboard, so no graph shortcut can run behind the open modal.
     click(cx, "treering-action-item-1");
     wait_for_selector(cx, "treering-action-dialog", "actions dialog");
     click(cx, "treering-action-cancel");
-    wait_for_focus(cx, &graph_focus, "actions dialog cancel restored graph focus");
+    // The dialog restores focus to the graph; this frame lets the still-visible
+    // preferences modal reclaim the keyboard before any shortcut can run.
+    redraw(cx);
+    wait_for_focus(
+        cx,
+        &gear_focus,
+        "a dismissed higher Actions dialog hands focus back into preferences",
+    );
+    assert!(
+        cx.debug_bounds("preferences-panel").is_some(),
+        "the preferences panel remains the visible modal after the actions dialog closes"
+    );
 
-    // The preferences layer opened under the menu is still open: it is the
-    // only full-window occluder left, so the graph must receive no input.
-    cx.simulate_mouse_down(row, MouseButton::Right, Modifiers::none());
-    assert_no_context_target(cx, &target_rx, "preferences still open under the menu");
+    // Cmd+F is the configured find shortcut: with preferences still visible it
+    // must not steal focus out of the panel and into the graph toolbar.
+    cx.simulate_keystrokes("secondary-f");
+    redraw(cx);
+    assert_eq!(
+        cx.update(|window, cx| window.focused(cx)),
+        Some(gear_focus.clone()),
+        "the find shortcut must not steal focus from the visible preferences modal"
+    );
+    assert_no_context_target(cx, &target_rx, "preferences open after dismissing actions");
+
+    // The restore confirmation is another keyboard-owning layer inside this
+    // panel: the find shortcut must not steal its focus either.
+    click(cx, "preferences-restore-timeline");
+    wait_for_selector(cx, "preferences-restore-dialog-panel", "restore dialog");
+    let restore_focus = cx
+        .update(|window, cx| window.focused(cx))
+        .expect("restore confirmation owns focus");
+    cx.simulate_keystrokes("secondary-f");
+    redraw(cx);
+    assert_eq!(
+        cx.update(|window, cx| window.focused(cx)),
+        Some(restore_focus),
+        "the find shortcut must not steal focus from the restore confirmation"
+    );
+    click(cx, "preferences-restore-dialog-cancel");
 
     // Escape reaches that still-open preferences layer and closes it; the
     // same row becomes reachable again, proving the closed layer contributes

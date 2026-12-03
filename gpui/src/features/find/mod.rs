@@ -214,10 +214,15 @@ impl FindBar {
         let owner_window = window.window_handle();
         bar._shortcut_observer = Some(cx.intercept_keystrokes(move |event, window, app| {
             if window.window_handle() != owner_window
-                || event
-                    .context_stack
-                    .iter()
-                    .any(|context| context.contains("TextField") || context.contains("ActionModal"))
+                || event.context_stack.iter().any(|context| {
+                    // These contexts own the keyboard above the toolbar. The
+                    // find shortcut must not yank focus out of a preferences
+                    // modal or its restore confirmation.
+                    context.contains("TextField")
+                        || context.contains("ActionModal")
+                        || context.contains("PreferencesModal")
+                        || context.contains("ConfirmDialog")
+                })
             {
                 return;
             }

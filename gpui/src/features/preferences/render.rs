@@ -11,7 +11,9 @@ use gpui::{
 };
 
 use super::model::{BoolField, ChoiceField, IntField, Section};
-use super::panel::{DIM, ERROR, PANEL_BG, PANEL_BORDER, PreferencesPanel, TEXT};
+use super::panel::{
+    DIM, ERROR, PANEL_BG, PANEL_BORDER, PreferencesPanel, TEXT, FailureDisposition,
+};
 use crate::widgets::{Banner, BannerTone, Button, ButtonKind, Checkbox, Select, Stepper};
 
 const PANEL_WIDTH: f32 = 780.0;
@@ -111,8 +113,8 @@ fn render_sidebar(
                 } else {
                     ButtonKind::Ghost
                 })
-                .on_click(cx.listener(move |panel, _, _, cx| {
-                    panel.select_section(section, cx);
+                .on_click(cx.listener(move |panel, _, window, cx| {
+                    panel.select_section(section, window, cx);
                 })),
             ),
         );
@@ -181,6 +183,21 @@ fn render_body(
 
     for error in &panel.errors {
         let field = error.field.label();
+        // A pre-commit failure left the store untouched; a post-rename
+        // failure already replaced the file and only power-loss durability is
+        // unconfirmed. They must never read as the same outcome.
+        let (title, tone, state) = match error.disposition {
+            FailureDisposition::NotSaved => (
+                "Preference not saved",
+                BannerTone::Error,
+                "not-saved",
+            ),
+            FailureDisposition::ReplacedDurabilityUnconfirmed => (
+                "Preference file replaced; durability unconfirmed",
+                BannerTone::Warning,
+                "replaced",
+            ),
+        };
         body = body.child(
             div().px_3().pt_2().child(
                 div()
@@ -189,12 +206,19 @@ fn render_body(
                         move || format!("preferences-field-error-{field}")
                     })
                     .child(
-                        Banner::new(
-                            format!("preferences-error-{}", field),
-                            BannerTone::Error,
-                            format!("{field}: {}", error.message),
-                        )
-                        .title("Preference not saved"),
+                        div()
+                            .debug_selector({
+                                let field = field.clone();
+                                move || format!("preferences-error-state-{state}-{field}")
+                            })
+                            .child(
+                                Banner::new(
+                                    format!("preferences-error-{}", field),
+                                    tone,
+                                    format!("{field}: {}", error.message),
+                                )
+                                .title(title),
+                            ),
                     ),
             ),
         );
