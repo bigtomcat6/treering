@@ -2669,6 +2669,7 @@ mod tests {
         click(cx, "find-branch-option-refs/heads/main");
         click(cx, "find-branch-done");
         let before = state.read_with(cx, |state, _| state.graph_request().selection.clone());
+        let view_epoch = state.read_with(cx, |state, _| state.view_epoch());
         // Toggle tag history off; the exact branch selection must stay intact.
         click(cx, "find-tags-on");
         cx.run_until_parked();
@@ -2677,11 +2678,22 @@ mod tests {
             after, before,
             "toggling tag history must not disturb the branch filter"
         );
-        assert_eq!(
-            state.read_with(cx, |state, _| state.graph_request().options.show_tags),
-            false,
-            "tag history option still toggles in the graph"
-        );
+        // This fixture has no mounted GraphView, so no first-read restore is
+        // adopted for the fake repository binding. The observable contract
+        // here is that the session-backed click records a repository view edit
+        // instead of rewriting the global default. The mounted restore case in
+        // `gpui/tests/view_state.rs` proves the edited option reaches the graph
+        // request once the restore is adopted.
+        state.read_with(cx, |state, _| {
+            assert!(
+                state.view_epoch() > view_epoch,
+                "tag history is recorded in the repository view"
+            );
+            assert!(
+                state.preferences().rows.show_tags,
+                "the session-backed toggle must not rewrite the global default"
+            );
+        });
     }
 
     #[gpui::test]
