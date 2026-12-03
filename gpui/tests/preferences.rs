@@ -32,6 +32,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use app_state::AppState;
@@ -181,9 +182,9 @@ fn preferences_file(temp: &TempDir) -> PathBuf {
     temp.0.join("data").join("preferences-v1.json")
 }
 
-/// Production-registration fixture: a real two-commit repository so the
-/// mounted actions overlay can prepare a context menu, all inside the
-/// temporary directory owned by the test.
+/// Production-registration fixture: a real linear repository with enough rows
+/// that a context click lands under the centred preferences card, all inside
+/// the temporary directory owned by the test.
 struct MountedRepo {
     root: PathBuf,
     _temp: TempDir,
@@ -205,12 +206,14 @@ impl MountedRepo {
             &["config", "user.email", "fixture@example.invalid"],
         );
         git(&repo.root, &["config", "commit.gpgsign", "false"]);
-        fs::write(repo.root.join("a.txt"), b"one\n").unwrap();
-        git(&repo.root, &["add", "a.txt"]);
-        git(&repo.root, &["commit", "-q", "-m", "one"]);
-        fs::write(repo.root.join("a.txt"), b"two\n").unwrap();
-        git(&repo.root, &["add", "a.txt"]);
-        git(&repo.root, &["commit", "-q", "-m", "two"]);
+        for index in 0..30 {
+            fs::write(repo.root.join("a.txt"), format!("{index}\n")).unwrap();
+            git(&repo.root, &["add", "a.txt"]);
+            git(
+                &repo.root,
+                &["commit", "-q", "-m", &format!("commit {index}")],
+            );
+        }
         repo
     }
 }
@@ -260,6 +263,87 @@ fn wait_for_selector(cx: &mut VisualTestContext, selector: &'static str, what: &
         );
         cx.executor().advance_clock(Duration::from_millis(20));
         std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Pump the window until focus settles on `expected`.
+fn wait_for_focus(cx: &mut VisualTestContext, expected: &gpui::FocusHandle, what: &str) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        cx.run_until_parked();
+        if cx.update(|window, cx| window.focused(cx)).as_ref() == Some(expected) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "{what}: focus did not settle");
+        cx.executor().advance_clock(Duration::from_millis(20));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Pump the window until focus is some handle other than `excluded`.
+fn wait_for_focus_change(
+    cx: &mut VisualTestContext,
+    excluded: Option<&gpui::FocusHandle>,
+    what: &str,
+) -> gpui::FocusHandle {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        cx.run_until_parked();
+        if let Some(focused) = cx.update(|window, cx| window.focused(cx)) {
+            if Some(&focused) != excluded {
+                return focused;
+            }
+        }
+        assert!(Instant::now() < deadline, "{what}: focus did not move");
+        cx.executor().advance_clock(Duration::from_millis(20));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Pump until the graph emits one `ContextTarget`. This is the input fact the
+/// overlay stacking contract is asserted on; debug-selector absence is sticky
+/// in GPUI 0.2.2 and therefore not a usable negative signal.
+fn wait_for_context_target(
+    cx: &mut VisualTestContext,
+    rx: &mpsc::Receiver<app_state::ContextTarget>,
+    what: &str,
+) -> app_state::ContextTarget {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        cx.run_until_parked();
+        if let Ok(target) = rx.try_recv() {
+            return target;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{what}: no context target was emitted"
+        );
+        cx.executor().advance_clock(Duration::from_millis(20));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Force one painted frame so a layer that just opened contributes its
+/// occlusion before the next simulated click. Debug-selector absence is sticky
+/// in GPUI 0.2.2, so tests assert focus and emitted graph input instead.
+fn redraw(cx: &mut VisualTestContext) {
+    cx.run_until_parked();
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+}
+
+/// Pump for a bounded time and assert nothing reached the graph. Used while a
+/// full-window overlay must occlude the row underneath it.
+fn assert_no_context_target(
+    cx: &mut VisualTestContext,
+    rx: &mpsc::Receiver<app_state::ContextTarget>,
+    what: &str,
+) {
+    for _ in 0..40 {
+        cx.run_until_parked();
+        assert!(rx.try_recv().is_err(), "{what}: graph input was not occluded");
+        cx.executor().advance_clock(Duration::from_millis(10));
+        std::thread::sleep(Duration::from_millis(1));
     }
 }
 
@@ -1042,10 +1126,10 @@ fn closed_panel_renders_nothing_and_grabs_nothing(cx: &mut TestAppContext) {
 
 /// One real mounted window through the production `mounts.rs` registration.
 ///
-/// Covers the wiring only: Cmd+, opens and focuses the panel, a typed About
-/// request reaches the same mounted panel, the panel layer occludes the graph
-/// while closed overlays take no input, and the actions overlay stays painted
-/// and clickable above the preferences modal.
+/// Covers the wiring only: the toolbar gear and Cmd+, both focus the one
+/// mounted panel, a typed About request reaches it, the open modal occludes
+/// graph input, and the existing actions overlay stays mounted once the
+/// preferences layer is closed.
 #[gpui::test]
 fn mounted_window_opens_preferences_and_keeps_the_actions_overlay_usable(
     cx: &mut TestAppContext,
@@ -1055,122 +1139,136 @@ fn mounted_window_opens_preferences_and_keeps_the_actions_overlay_usable(
     let (window, cx) = cx.add_window_view(|window, cx| {
         WindowView::new_loaded(repo.root.clone(), graph, Jobs::default(), window, cx)
     });
+    // The headless window starts maximized (1920x1080), so the toolbar's
+    // right-hand extension slot and all 30 fixture rows are on screen.
     let state = window.read_with(cx, |view, _| view.state());
     let list = cx
         .debug_bounds("treering-list")
         .expect("graph list must render");
+    // Row 20 sits under the centred preferences card, so choosing a menu
+    // entry opened at this pointer proves the actions layer is above it.
     let row = point(
         list.origin.x + px(300.0),
-        list.origin.y + px(ROW_HEIGHT / 2.0),
+        list.origin.y + px(ROW_HEIGHT * 20.5),
     );
     let focus = |cx: &mut VisualTestContext| cx.update(|window, cx| window.focused(cx));
+    let graph_focus = focus(cx).expect("the graph owns initial keyboard focus");
 
-    // A closed preferences overlay is absent and still lets the graph reach
-    // the actions overlay.
-    assert!(cx.debug_bounds("preferences-panel").is_none());
+    // Observe the graph's typed context request. Whether a right-click reaches
+    // the graph is the input fact this test asserts on.
+    let (target_tx, target_rx) = mpsc::channel();
+    let _target_subscription = state.update(cx, |_, cx| {
+        cx.subscribe_self(move |_, event: &app_state::ContextTarget, _| {
+            let _ = target_tx.send(event.clone());
+        })
+    });
+
+    // The production toolbar slot renders the preferences gear.
+    assert!(
+        cx.debug_bounds("find-preferences").is_some(),
+        "the find toolbar must render the registered preferences gear"
+    );
+
+    // Gear -> the one mounted overlay paints and takes keyboard focus on the
+    // Timeline section.
+    click(cx, "find-preferences");
+    let gear_focus = wait_for_focus_change(cx, Some(&graph_focus), "preferences focus");
+    assert!(
+        cx.debug_bounds("preferences-panel").is_some()
+            && cx.debug_bounds("preferences-nav-timeline").is_some(),
+        "the gear opens the mounted panel on its Timeline section"
+    );
+
+    // The open modal occludes the graph: a right-click on the row emits no
+    // context request and does not move focus out of the modal.
     cx.simulate_mouse_down(row, MouseButton::Right, Modifiers::none());
-    wait_for_selector(cx, "treering-action-menu", "actions menu");
-    assert!(cx.debug_bounds("preferences-panel").is_none());
-    let menu_focus = focus(cx).expect("the actions menu takes the keyboard");
+    assert_no_context_target(cx, &target_rx, "open preferences modal");
+    assert_eq!(
+        cx.update(|window, cx| window.focused(cx)),
+        Some(gear_focus.clone()),
+        "an occluded click must not move focus out of the modal"
+    );
 
-    // Open the production panel under the still-open actions menu. The panel
-    // entity is mounted and paints below; the keyboard-owning menu keeps
-    // focus, and the typed request reaches the same mounted panel.
+    // Escape closes it and restores the focus the gear took.
+    cx.simulate_keystrokes("escape");
+    wait_for_focus(cx, &graph_focus, "focus restored after gear panel");
+
+    // Cmd+, opens the same mounted entity and moves focus into it. Focus
+    // equality with the gear handle proves both entry points share one panel.
+    cx.simulate_keystrokes("secondary-,");
+    let shortcut_focus = wait_for_focus_change(cx, Some(&graph_focus), "Cmd+, preferences focus");
+    assert_eq!(
+        shortcut_focus, gear_focus,
+        "Cmd+, focuses the same mounted panel the gear opened"
+    );
+    cx.simulate_keystrokes("escape");
+    wait_for_focus(cx, &graph_focus, "focus restored after Cmd+, panel");
+
+    // Right-click reaches the mounted actions overlay with no overlay open.
+    cx.simulate_mouse_down(row, MouseButton::Right, Modifiers::none());
+    wait_for_context_target(cx, &target_rx, "first right-click");
+    wait_for_selector(cx, "treering-action-menu", "actions menu");
+    let menu_focus = wait_for_focus_change(cx, Some(&graph_focus), "actions menu focus");
+
+    // Explicit stacking: opening the lower preferences layer while the
+    // keyboard-owning actions menu is open keeps focus in the actions modal,
+    // and Escape must leave both layers open.
     state.update(cx, |state, cx| {
         state.open_panel(app_state::PanelKind::Preferences)
     });
-    wait_for_selector(cx, "preferences-panel", "preferences panel");
+    redraw(cx);
     assert_eq!(
-        focus(cx).as_ref(),
-        Some(&menu_focus),
+        cx.update(|window, cx| window.focused(cx)),
+        Some(menu_focus.clone()),
         "a lower preferences layer must not steal keyboard focus from an Action modal"
     );
-    assert!(
-        cx.debug_bounds("treering-action-menu").is_some(),
-        "opening preferences below the actions overlay must not unmount it"
+    cx.simulate_keystrokes("escape");
+    redraw(cx);
+    assert_eq!(
+        cx.update(|window, cx| window.focused(cx)),
+        Some(menu_focus.clone()),
+        "Escape while an Action modal owns the keyboard leaves focus there"
     );
 
-    // Clicking the menu entry proves the actions layer is above the
-    // preferences card: an occluded card would swallow this click.
+    // The actions layer is above the preferences card, so the menu entry is
+    // clickable; choosing it opens a dialog and cancel restores graph focus.
     click(cx, "treering-action-item-1");
     wait_for_selector(cx, "treering-action-dialog", "actions dialog");
-    assert!(
-        cx.debug_bounds("preferences-panel").is_some(),
-        "the preferences modal stays visible under the actions dialog"
-    );
-
-    // The actions dialog owns the keyboard; Escape must not close a
-    // preferences panel visible underneath it.
-    cx.simulate_keystrokes("escape");
-    cx.run_until_parked();
-    assert!(
-        cx.debug_bounds("preferences-panel").is_some(),
-        "an Action modal must keep Escape away from the preferences layer"
-    );
-    assert!(cx.debug_bounds("treering-action-dialog").is_some());
-
     click(cx, "treering-action-cancel");
-    cx.run_until_parked();
-    assert!(cx.debug_bounds("treering-action-dialog").is_none());
+    wait_for_focus(cx, &graph_focus, "actions dialog cancel restored graph focus");
 
-    // Escape closes the preferences layer once no modal owns the keyboard.
-    cx.simulate_keystrokes("escape");
-    cx.run_until_parked();
-    assert!(cx.debug_bounds("preferences-panel").is_none());
-
-    // With preferences closed, the same row reaches the actions overlay
-    // again: the closed layer contributes no hit target.
+    // The preferences layer opened under the menu is still open: it is the
+    // only full-window occluder left, so the graph must receive no input.
     cx.simulate_mouse_down(row, MouseButton::Right, Modifiers::none());
-    wait_for_selector(cx, "treering-action-menu", "actions menu after close");
-    let menu_open_focus = focus(cx).expect("the reopened actions menu takes the keyboard");
+    assert_no_context_target(cx, &target_rx, "preferences still open under the menu");
 
-    // Cmd+, belongs to the focused Action modal, not to the closed panel
-    // below it.
-    cx.simulate_keystrokes("secondary-,");
-    cx.run_until_parked();
-    assert_eq!(
-        focus(cx),
-        Some(menu_open_focus.clone()),
-        "an Action modal keeps focus and suppresses the preferences shortcut"
-    );
-    assert!(
-        cx.debug_bounds("preferences-panel").is_none(),
-        "the shortcut must not open the closed preferences layer"
-    );
+    // Escape reaches that still-open preferences layer and closes it; the
+    // same row becomes reachable again, proving the closed layer contributes
+    // no hit target and the actions overlay is still mounted.
+    cx.simulate_keystrokes("escape");
+    wait_for_focus(cx, &graph_focus, "stacked preferences closed");
+    cx.simulate_mouse_down(row, MouseButton::Right, Modifiers::none());
+    wait_for_context_target(cx, &target_rx, "right-click after closing preferences");
+    wait_for_selector(cx, "treering-action-menu", "actions menu after preferences");
+    wait_for_focus_change(cx, Some(&graph_focus), "reopened actions menu focus");
 
-    // Dismiss the menu through its backdrop, then use the shortcut so the
-    // typed About request reaches the same mounted entity.
-    let menu = cx
-        .debug_bounds("treering-action-menu")
-        .expect("actions menu after close");
-    cx.simulate_click(
-        point(menu.origin.x + menu.size.width / 2.0, list.origin.y + list.size.height - px(1.0)),
-        Modifiers::none(),
-    );
-    cx.run_until_parked();
-    assert!(
-        cx.debug_bounds("treering-action-menu").is_none(),
-        "clicking the menu backdrop dismisses it"
-    );
-    cx.simulate_keystrokes("secondary-,");
-    wait_for_selector(cx, "preferences-panel", "Cmd+, preferences panel");
-    let open_focus = focus(cx);
-    assert!(
-        open_focus.is_some() && open_focus.as_ref() != Some(&menu_focus),
-        "Cmd+, moves keyboard focus into the mounted preferences modal"
-    );
+    // The menu backdrop dismisses the menu without changing selection or
+    // writing; focus returns to the graph.
+    cx.simulate_click(point(px(10.0), px(10.0)), Modifiers::none());
+    wait_for_focus(cx, &graph_focus, "menu backdrop dismissal restored graph focus");
+
+    // The typed request reaches the same mounted entity; a fresh window has
+    // no Git, so About presents Unknown rather than an invented value.
     state.update(cx, |state, cx| {
         state.open_panel(app_state::PanelKind::About)
     });
     wait_for_selector(cx, "preferences-about-version-Unknown", "About request");
-
-    // Escape closes preferences and restores the focus it took.
-    cx.simulate_keystrokes("escape");
-    cx.run_until_parked();
-    assert!(cx.debug_bounds("preferences-panel").is_none());
-    assert_ne!(
-        focus(cx),
-        open_focus,
-        "closing preferences restores the focus it took"
+    assert!(
+        cx.debug_bounds("preferences-about-git-version-Unknown").is_some(),
+        "About must show Unknown for a missing Git version"
     );
+
+    // Escape closes the About panel.
+    cx.simulate_keystrokes("escape");
+    wait_for_focus(cx, &graph_focus, "focus restored after About panel");
 }

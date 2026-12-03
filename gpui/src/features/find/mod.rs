@@ -1968,7 +1968,9 @@ impl FindBar {
                 )
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.refresh_now(cx))),
             );
-        for item in toolbar_buttons::items() {
+        // Every extension item only emits its typed panel request through the
+        // shared state; the one mounted overlay owns the panel.
+        for item in toolbar_buttons::items(self.app.clone()) {
             root = root.child(item);
         }
         root = root

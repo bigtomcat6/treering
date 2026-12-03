@@ -783,5 +783,10 @@ fn date_parts(seconds: i64) -> (i64, u32, u32) {
     (year, month, date)
 }
 
+// Test-facing names used by the feature's integration target through
+// `preferences/mod.rs`; the production panel calls the underlying functions
+// directly, so these aliases exist only for the test build.
+#[cfg(test)]
 pub(crate) use date_formatter as format_for_date_display;
+#[cfg(test)]
 pub(crate) use section_defaults as defaults_for_section;

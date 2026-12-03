@@ -767,10 +767,14 @@ impl PreferencesPanel {
         self.focus.clone()
     }
 
+    #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn is_open(&self) -> bool {
         self.visible
     }
 
+    #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn saving(&self) -> bool {
         self.saving
     }

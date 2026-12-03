@@ -8,29 +8,40 @@
 //!
 //! The production registration is the one overlay line in `mounts.rs`, below
 //! the actions modal. The panel opens from `AppEvent::OpenPanel`
-//! (`PanelKind::Preferences` / `PanelKind::About`) or its Cmd+, key handler.
-//! The toolbar gear is owned by T9 and is not wired here.
+//! (`PanelKind::Preferences` / `PanelKind::About`), its Cmd+, key handler, or
+//! the find toolbar's preferences gear, which emits the same typed request.
 
 mod about;
 mod model;
 mod panel;
 mod render;
 
-pub(crate) use about::AboutLoader;
-pub(crate) use model::{AboutInfo, BoolField, ChoiceField, IntField, Section};
-pub(crate) use panel::{PreferencesPanel, SaveFn, WriteOutcome};
+// These names exist for the feature's test target, which includes this module
+// directly; the production mount only needs `mount` below, and the panel
+// modules import each other by path.
 #[cfg(test)]
+#[allow(unused_imports)]
+pub(crate) use about::AboutLoader;
+#[cfg(test)]
+#[allow(unused_imports)]
 pub(crate) use model::{
+    AboutInfo, BoolField, ChoiceField, IntField, Section,
     defaults_for_section as section_defaults, format_for_date_display as date_formatter,
 };
+#[cfg(test)]
+#[allow(unused_imports)]
+pub(crate) use panel::{PreferencesPanel, SaveFn, WriteOutcome};
 
-use gpui::{AnyView, App, AppContext as _, Context, Entity, Window};
+use gpui::{AnyView, App, AppContext as _, Entity, Window};
+#[cfg(test)]
+use gpui::Context;
 
 use crate::app_state::AppState;
 
 /// Build a panel with an injected About source. Tests use this seam to prove
 /// the missing-Git presentation without mutating the process environment.
 #[cfg(test)]
+#[allow(dead_code)]
 pub(crate) fn new_with_about(
     state: Entity<AppState>,
     about: AboutLoader,
@@ -43,6 +54,7 @@ pub(crate) fn new_with_about(
 /// Build a panel with both injectable seams: the About source and the settings
 /// writer. Tests use this to emulate committed and uncommitted store failures.
 #[cfg(test)]
+#[allow(dead_code)]
 pub(crate) fn new_with_seams(
     state: Entity<AppState>,
     about: AboutLoader,
@@ -53,6 +65,8 @@ pub(crate) fn new_with_seams(
     PreferencesPanel::new_with_seams(state, about, writer, window, cx)
 }
 
+#[allow(dead_code)] // The test target includes this module directly and never mounts it.
 pub(crate) fn mount(state: Entity<AppState>, window: &mut Window, cx: &mut App) -> AnyView {
-    cx.new(|cx| PreferencesPanel::new(state, window, cx)).into()
+    cx.new(|cx| panel::PreferencesPanel::new(state, window, cx))
+        .into()
 }
