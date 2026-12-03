@@ -268,7 +268,7 @@ impl Harness {
         ContextTarget {
             repo_epoch,
             graph_revision,
-            commit_oid: oid.to_owned(),
+            target: crate::app_state::RowTarget::Commit { oid: oid.to_owned() },
             raw_ref: None,
             position: point(px(10.0), px(10.0)),
         }

@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use treering_core::git::{Budget, Runner, discover_git};
 use treering::data::{discovery_environment, load_repo};
-use treering::graph::{EDGE_CAP, LIST_HEIGHT, OVERSCAN, ROW_CAP, ROW_HEIGHT};
+use treering::graph::{EDGE_CAP, OVERSCAN, ROW_CAP, ROW_HEIGHT};
 use treering::jobs::Jobs;
 use treering::view::WindowView;
 use gpui::{Modifiers, ScrollDelta, ScrollWheelEvent, point, px};
@@ -238,7 +238,10 @@ fn real_fixture_renders_bounded_rows_and_dispatches_input(cx: &mut gpui::TestApp
         "graph edges must be materialised for a multi-lane fixture"
     );
     assert!(first_report.edge_paths <= EDGE_CAP);
-    let bounded_window = (LIST_HEIGHT / ROW_HEIGHT).ceil() as usize + 2 * OVERSCAN as usize;
+    let bounded_window =
+        (graph_view.read_with(cx, |view, _| view.list_height()) / ROW_HEIGHT)
+        .ceil() as usize
+        + 2 * OVERSCAN as usize;
     assert!(
         first_report.rows <= bounded_window,
         "visible rows must stay within the viewport plus bounded overscan: {} > {bounded_window}",

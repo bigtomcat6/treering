@@ -51,7 +51,9 @@ workflow log, fixture and test artifact must be safe to publish.
   - display name and window title: `TreeRing`;
   - bundle identifier: `io.github.bigtomcat6.treering`;
   - application data: `io.github.bigtomcat6.treering`;
-  - find settings: `io.github.bigtomcat6.treering-find`;
+  - find preferences: the application data `preferences-v1.json`;
+  - previous find-specific data: `io.github.bigtomcat6.treering-find` (left
+    untouched; never read, migrated, dual-written or deleted);
   - environment variables: the `TREERING_` prefix.
 - There is no migration from an earlier product namespace. Do not add probing,
   copying or fallback reads for one.

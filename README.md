@@ -15,7 +15,7 @@ platform release acceptance are not part of this repository yet.
   arbitrarily long histories.
 - **Commit details** — changed-file lists, bounded patches and review state.
 - **Find** — commit search, parent/child jumps, branch/remote/tag filters and
-  persisted display options in an isolated store.
+  persisted display options in the one application preferences store.
 - **Project sidebar** — project folders, repository discovery, repository names,
   scans, drag admission and isolated project stores.
 - **Preferences** — four typed TreeRing-native groups (`timeline`, `rows`,
@@ -74,10 +74,18 @@ cargo test --workspace --locked
 for the host are not the ones under test. The fixture Git must be **2.47** or
 newer. Run the headless suite with `DISPLAY` and `WAYLAND_DISPLAY` unset.
 
-Run the desktop app against a repository:
+Run the desktop app:
 
 ```sh
-cargo run -p treering --locked -- /path/to/repository
+cargo run -p treering --locked
+```
+
+Without an argument, TreeRing loads the saved project folders and shows them in
+the sidebar. A path argument registers that folder as a project, scans it and
+opens the repository only when the folder itself is the repository root:
+
+```sh
+cargo run -p treering --locked -- /path/to/folder-or-repository
 ```
 
 ## Identifiers and data locations
@@ -85,8 +93,13 @@ cargo run -p treering --locked -- /path/to/repository
 - Display name and window title: **TreeRing**
 - Bundle identifier: `io.github.bigtomcat6.treering`
 - Application data: `io.github.bigtomcat6.treering`
-- Find preferences: `io.github.bigtomcat6.treering-find`
+- Find preferences: the application data `preferences-v1.json` (shared with
+  the sidebar and graph display settings)
 - Environment variables owned by TreeRing use the `TREERING_` prefix.
+
+The previous `io.github.bigtomcat6.treering-find` directory is intentionally
+left untouched: TreeRing does not read, migrate, dual-write or delete it.
+Customizations made there must be reapplied in the unified preferences.
 
 TreeRing does not migrate or probe data from an older product namespace. A
 fresh namespace is intentional.

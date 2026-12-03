@@ -28,10 +28,13 @@ pub(super) fn build(graph: &GraphResult, target: &ContextTarget) -> Vec<MenuItem
 }
 
 fn commit_menu(graph: &GraphResult, target: &ContextTarget) -> Vec<MenuItem> {
+    let Some(target_oid) = target.commit_oid() else {
+        return Vec::new();
+    };
     let Some(commit) = graph
         .commits
         .iter()
-        .find(|commit| commit.hash == target.commit_oid)
+        .find(|commit| commit.hash == target_oid)
     else {
         return Vec::new();
     };
@@ -144,7 +147,7 @@ fn ref_menu(graph: &GraphResult, target: &ContextTarget, raw: &[u8]) -> Vec<Menu
     else {
         return Vec::new();
     };
-    if reference.commit_oid.as_deref() != Some(target.commit_oid.as_str()) {
+    if reference.commit_oid.as_deref() != target.commit_oid() {
         return Vec::new();
     }
     match kind {
@@ -330,7 +333,7 @@ mod tests {
         ContextTarget {
             repo_epoch: 1,
             graph_revision: 1,
-            commit_oid: HASH.into(),
+            target: crate::app_state::RowTarget::Commit { oid: HASH.into() },
             raw_ref: raw,
             position: gpui::point(gpui::px(1.0), gpui::px(1.0)),
         }

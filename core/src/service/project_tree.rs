@@ -29,8 +29,8 @@ use crate::{
     session::{error, ActiveStamp},
     types::project_tree::{
         CancelProjectScanRequest, CancelProjectScanResult, MigrationEntry, MigrationReason,
-        MigrationReport, ProjectList, ProjectSnapshot, RefreshProjectTreeRequest, ScanReason,
-        ScanState, TreeDropSummary, TreeStateChange, UpdateProjectTreeStateRequest,
+        MigrationReport, ProjectList, ProjectSnapshot, ProjectStatus, RefreshProjectTreeRequest,
+        ScanReason, ScanState, TreeDropSummary, TreeStateChange, UpdateProjectTreeStateRequest,
     },
     types::{AppError, ErrorCode, RepoKey, Warning},
 };
@@ -107,8 +107,12 @@ pub(crate) struct TreeService {
     pub(crate) scans: Arc<Mutex<ScanSlots>>,
     pub(crate) commit: Mutex<()>,
     pub(crate) settings_generation: AtomicU64,
+    /// Set at bind time, before a writable project store can be opened.
+    pub(crate) read_only: std::sync::atomic::AtomicBool,
     #[cfg(debug_assertions)]
     pub(crate) test_budget: Mutex<Option<Duration>>,
+    #[cfg(feature = "test-support")]
+    pub(crate) before_open: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 pub(crate) struct DepthChangePlan {
@@ -121,11 +125,14 @@ impl TreeService {
     pub(crate) fn new() -> Self {
         Self {
             paths: Mutex::new(None),
+            #[cfg(feature = "test-support")]
+            before_open: Mutex::new(None),
             init: Mutex::new(InitState::Unbound),
             inner: Mutex::new(TreeInner { store: None, cache: None, last_drop: None }),
             scans: Arc::new(Mutex::new(ScanSlots::default())),
             commit: Mutex::new(()),
             settings_generation: AtomicU64::new(0),
+            read_only: std::sync::atomic::AtomicBool::new(false),
             #[cfg(debug_assertions)]
             test_budget: Mutex::new(None),
         }
@@ -165,6 +172,11 @@ impl TreeService {
             let scans = self.scans.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(active) = scans.active.as_ref() {
                 active.scan_ticket.revoke();
+                // The new depth invalidates the in-flight scan's publication
+                // authority. Signal its read traversal too, so a browse or
+                // writer window can replace it promptly instead of waiting for
+                // the full budget to expire.
+                active.cancel.cancel();
             }
         }
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
@@ -445,6 +457,287 @@ impl Service {
         self.tree_snapshot(None, &lease).map(|_| ())
     }
 
+    /// Bind the project store for a browse-only window. The store is read
+    /// through [`ProjectTreeStore::load_new_read_only`]; scans publish only to
+    /// the in-memory cache, and every mutating service method stays unavailable.
+    pub fn bind_project_tree_paths_read_only(
+        &self,
+        new_path: PathBuf,
+        legacy_path: PathBuf,
+    ) -> Result<(), AppError> {
+        ProjectTreeStore::validate_new_path(&new_path)?;
+        let _commit = self.tree.commit.lock().unwrap_or_else(|p| p.into_inner());
+        if !self.is_project_tree_read_only() && self.data_dir().is_ok() {
+            return Err(error(ErrorCode::InvalidRequest, "Data storage is already bound for writing."));
+        }
+        let mut paths = self.tree.paths.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(existing) = paths.as_ref() {
+            if !self.is_project_tree_read_only() || existing.new_path != new_path || existing.legacy_path != legacy_path {
+                return Err(error(ErrorCode::InvalidRequest, "项目存储已绑定"));
+            }
+        } else {
+            *paths = Some(TreePaths { new_path, legacy_path });
+        }
+        self.tree.read_only.store(true, Ordering::SeqCst);
+        let mut init = self.tree.init.lock().unwrap_or_else(|p| p.into_inner());
+        if *init == InitState::Unbound {
+            *init = InitState::Idle;
+        }
+        Ok(())
+    }
+
+    pub fn is_project_tree_read_only(&self) -> bool {
+        self.tree.read_only.load(Ordering::SeqCst)
+    }
+
+    /// Re-read a list the writer saved after this window bound an empty browse
+    /// store, so a browse window picks it up without a restart.
+    fn reload_read_only_store_if_missing(&self) -> Result<(), AppError> {
+        if !self.is_project_tree_read_only() {
+            return Ok(());
+        }
+        let missing = self
+            .tree
+            .inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .store
+            .is_none();
+        if !missing {
+            return Ok(());
+        }
+        let paths = self
+            .tree
+            .paths
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+            .ok_or_else(not_configured)?;
+        match ProjectTreeStore::load_new_read_only(paths.new_path)? {
+            Some(store) => self.adopt_store(store),
+            // Still no writer list; keep browsing the empty in-memory list.
+            None => Ok(()),
+        }
+    }
+
+    /// The persisted project whose canonical root equals `path`, without
+    /// creating or migrating anything. Used for command-line reselection in a
+    /// browse-only window; a new path is never registered here.
+    pub fn read_only_project_id(&self, path: &Path) -> Result<Option<String>, AppError> {
+        if !self.is_project_tree_read_only() {
+            return Err(error(ErrorCode::InvalidRequest, "项目列表不是只读模式"));
+        }
+        let canonical = fs::canonicalize(path).map_err(|_| {
+            AppError::new(
+                "",
+                ErrorCode::InvalidRequest,
+                &format!("Project folder is unavailable: {}", path.display()),
+                false,
+            )
+        })?;
+        self.read_only_snapshot(None)?;
+        let inner = self.tree.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(store) = inner.store.as_ref() else {
+            return Ok(None);
+        };
+        Ok(store
+            .projects()
+            .iter()
+            .find(|project| project.root == canonical)
+            .map(|project| project.project_id.clone()))
+    }
+
+    /// Read the saved project list and one optional in-memory tree. This build
+    /// never persists revisions, scan states, expansion or migration.
+    pub fn read_only_snapshot(&self, project_id: Option<&str>) -> Result<ProjectSnapshot, AppError> {
+        if !self.is_project_tree_read_only() {
+            return Err(error(ErrorCode::InvalidRequest, "项目列表不是只读模式"));
+        }
+        if let Some(project_id) = project_id {
+            crate::types::validate_id(project_id, 128).map_err(|_| invalid())?;
+        }
+        let ticket = StoreTicket::new();
+        self.ensure_tree_ready(&ticket)?;
+        self.reload_read_only_store_if_missing()?;
+        let active = {
+            let session = self.lock()?;
+            let active = session.active_snapshot()?;
+            SnapshotActive {
+                root: active.root,
+                repo_id: active.repo_id,
+                stamp: active.stamp,
+            }
+        };
+        let inner = self.tree.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let TreeInner { store, cache, last_drop } = &*inner;
+        let (Some(store), Some(cache)) = (store.as_ref(), cache.as_ref()) else {
+            // The writer owns the lease but has not saved a list yet. There is
+            // genuinely nothing to browse; report an empty list, not a storage
+            // failure.
+            return Ok(ProjectSnapshot {
+                list: ProjectList {
+                    revision: 0,
+                    projects: Vec::new(),
+                    active_repo_id: None,
+                    active_repo_key: None,
+                    active_project_ids: Vec::new(),
+                    last_drop: None,
+                    migration: MigrationReport {
+                        source: crate::types::project_tree::MigrationSource::None,
+                        entries: Vec::new(),
+                    },
+                    warnings: Vec::new(),
+                },
+                tree: None,
+            });
+        };
+        build_snapshot(cache, store, project_id, &active, cache.revision, None, last_drop.as_ref())
+    }
+
+    /// Discover and cache one project without touching the store. The result is
+    /// visible only to this browse-only window; a later restart rescans.
+    pub fn read_only_scan(&self, project_id: &str, cancel: &ReadCancellation) -> Result<ProjectSnapshot, AppError> {
+        if !self.is_project_tree_read_only() {
+            return Err(error(ErrorCode::InvalidRequest, "项目列表不是只读模式"));
+        }
+        crate::types::validate_id(project_id, 128).map_err(|_| invalid())?;
+        let ticket = StoreTicket::new();
+        self.ensure_tree_ready(&ticket)?;
+        self.reload_read_only_store_if_missing()?;
+        let (root, generation, max_depth) = {
+            let inner = self.tree.inner.lock().unwrap_or_else(|p| p.into_inner());
+            let cache = inner.cache.as_ref().ok_or_else(not_configured)?;
+            let project = cache.entry(project_id).ok_or_else(invalid)?;
+            (project.root.clone(), project.scan.generation, self.scan_depth())
+        };
+        let budget = self.tree.budget();
+        let candidate = self.scan_root(&root, max_depth, &budget, cancel);
+        let active = {
+            let session = self.lock()?;
+            let active = session.active_snapshot()?;
+            SnapshotActive {
+                root: active.root,
+                repo_id: active.repo_id,
+                stamp: active.stamp,
+            }
+        };
+        let mut inner = self.tree.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let TreeInner { store, cache, last_drop } = &mut *inner;
+        let store = store.as_ref().ok_or_else(not_configured)?;
+        let cache = cache.as_mut().ok_or_else(not_configured)?;
+        let index = cache
+            .projects
+            .iter()
+            .position(|project| project.project_id == project_id)
+            .ok_or_else(invalid)?;
+        if cache.projects[index].scan.generation != generation {
+            return Err(stale());
+        }
+        let candidate = if cancel.is_cancelled() { cancelled_candidate(max_depth) } else { candidate };
+        let next_generation = next_serial(generation)?;
+        let old = cache.projects[index].clone();
+        let mut state = candidate.state;
+        let mut reason = candidate.reason;
+        let warnings = normalize_warnings(&candidate.warnings);
+        let mut repositories = old.repositories.clone();
+        let mut status = old.status;
+        if state == ScanState::Complete {
+            let stored_order = store
+                .project(project_id)
+                .map_err(|_| stale())?
+                .repository_order
+                .clone();
+            match complete_repositories(&old, &stored_order, &candidate) {
+                Ok(found) => {
+                    repositories = found;
+                    status = ProjectStatus::Available;
+                    reason = None;
+                }
+                Err(AdoptFailure(adopt_reason)) => {
+                    state = ScanState::Partial;
+                    reason = Some(adopt_reason);
+                }
+            }
+        }
+        if state != ScanState::Complete {
+            if state == ScanState::Cancelled {
+                reason = Some(ScanReason::Cancelled);
+            } else {
+                if !matches!(state, ScanState::Partial | ScanState::Failed) {
+                    state = ScanState::Partial;
+                    reason = Some(ScanReason::InvalidMetadata);
+                }
+                let scan_reason = reason.unwrap_or(ScanReason::InvalidMetadata);
+                reason = Some(scan_reason);
+                let blocked =
+                    scan_reason == ScanReason::LinkedWorktree || scan_reason == ScanReason::ForbiddenRoot;
+                if blocked {
+                    repositories.clear();
+                } else {
+                    let revoked = candidate
+                        .pruned
+                        .iter()
+                        .filter(|pruned| {
+                            matches!(
+                                pruned.reason,
+                                ScanReason::LinkedWorktree | ScanReason::ForbiddenRoot
+                            )
+                        })
+                        .map(|pruned| pruned.path.clone())
+                        .collect::<Vec<_>>();
+                    repositories.retain(|repository| {
+                        !revoked.iter().any(|path| {
+                            repository.repo.root == *path
+                                || repository.repo.root.starts_with(path)
+                        })
+                    });
+                }
+                status = if blocked {
+                    ProjectStatus::Blocked
+                } else {
+                    match state {
+                        ScanState::Partial => ProjectStatus::Available,
+                        ScanState::Failed
+                            if matches!(
+                                scan_reason,
+                                ScanReason::RootUnavailable | ScanReason::PermissionDenied
+                            ) =>
+                        {
+                            ProjectStatus::Missing
+                        }
+                        _ => old.status,
+                    }
+                };
+            }
+        }
+        let tree_changed = !same_repositories(&old.repositories, &repositories)
+            || old.warnings != warnings;
+        let revision = cache.next_revision()?;
+        {
+            let project = &mut cache.projects[index];
+            project.scan.generation = next_generation;
+            project.scan.state = state;
+            project.scan.reason = reason;
+            project.scan.max_depth = Some(max_depth);
+            project.scan.cached_count = repositories.len() as u64;
+            project.repositories = repositories;
+            project.status = status;
+            project.warnings = warnings;
+        }
+        if tree_changed {
+            cache.projects[index].tree_revision = revision;
+        }
+        build_snapshot(
+            cache,
+            store,
+            Some(project_id),
+            &active,
+            cache.revision,
+            None,
+            last_drop.as_ref(),
+        )
+    }
+
     pub(crate) fn ensure_ready(&self, ticket: &StoreTicket) -> Result<(), AppError> {
         self.ensure_tree_ready(ticket)
     }
@@ -475,6 +768,14 @@ impl Service {
     }
 
     fn load_tree(&self, paths: &TreePaths, ticket: &StoreTicket) -> Result<(), AppError> {
+        if self.tree.read_only.load(Ordering::SeqCst) {
+            return match ProjectTreeStore::load_new_read_only(paths.new_path.clone())? {
+                Some(store) => self.adopt_store(store),
+                // Another window owns the lease but has not saved a list yet.
+                // Browse an empty in-memory list; a later read retries the file.
+                None => Ok(()),
+            };
+        }
         match ProjectTreeStore::load_new(paths.new_path.clone())? {
             Some(store) => self.adopt_store(store),
             None => self.initialize_migration(paths, ticket),
@@ -1000,47 +1301,53 @@ impl Service {
     }
 
     fn run_scan(&self, lease: &TreeScanLease) -> ScanCandidate {
-        if lease.cancel.is_cancelled() {
-            return cancelled_candidate(lease.max_depth);
+        self.scan_root(&lease.root, lease.max_depth, &lease.budget, &lease.cancel)
+    }
+
+    /// One discovery pass shared by the writer scan and the browse-only
+    /// in-memory scan. No file outside the project is written.
+    fn scan_root(&self, root: &Path, max_depth: u8, budget: &Budget, cancel: &ReadCancellation) -> ScanCandidate {
+        if cancel.is_cancelled() {
+            return cancelled_candidate(max_depth);
         }
-        if lease.budget.remaining().is_err() {
-            return partial_candidate(lease.max_depth, ScanReason::TimeLimit, "treeScanTimeLimit");
+        if budget.remaining().is_err() {
+            return partial_candidate(max_depth, ScanReason::TimeLimit, "treeScanTimeLimit");
         }
-        let (canonical, environment) = match self.discovery_environment(&lease.root) {
+        let (canonical, environment) = match self.discovery_environment(root) {
             Ok(selection) => selection,
             Err(error) => {
                 let reason = match error.code {
-                    ErrorCode::Timeout => return partial_candidate(lease.max_depth, ScanReason::TimeLimit, "treeScanTimeLimit"),
+                    ErrorCode::Timeout => return partial_candidate(max_depth, ScanReason::TimeLimit, "treeScanTimeLimit"),
                     ErrorCode::PermissionDenied => ScanReason::PermissionDenied,
                     _ => ScanReason::RootUnavailable,
                 };
-                return failed_candidate(lease.max_depth, reason, "treeScanRootUnavailable");
+                return failed_candidate(max_depth, reason, "treeScanRootUnavailable");
             }
         };
-        if canonical.as_os_str().as_encoded_bytes() != lease.root.as_os_str().as_encoded_bytes() {
-            return failed_candidate(lease.max_depth, ScanReason::RootUnavailable, "treeScanRootUnavailable");
+        if canonical.as_os_str().as_encoded_bytes() != root.as_os_str().as_encoded_bytes() {
+            return failed_candidate(max_depth, ScanReason::RootUnavailable, "treeScanRootUnavailable");
         }
-        let git = match discover_git_cancellable(&self.runner, &environment, &lease.budget, &lease.cancel) {
+        let git = match discover_git_cancellable(&self.runner, &environment, budget, cancel) {
             Ok(git) => git,
-            Err(error) if error.code == ErrorCode::Cancelled || lease.cancel.is_cancelled() => {
-                return cancelled_candidate(lease.max_depth);
+            Err(error) if error.code == ErrorCode::Cancelled || cancel.is_cancelled() => {
+                return cancelled_candidate(max_depth);
             }
             Err(error) => {
                 let reason = match error.code {
-                    ErrorCode::Timeout => return partial_candidate(lease.max_depth, ScanReason::TimeLimit, "treeScanTimeLimit"),
+                    ErrorCode::Timeout => return partial_candidate(max_depth, ScanReason::TimeLimit, "treeScanTimeLimit"),
                     ErrorCode::PermissionDenied => ScanReason::PermissionDenied,
                     _ => ScanReason::InvalidMetadata,
                 };
-                return failed_candidate(lease.max_depth, reason, "treeScanInvalidMetadata");
+                return failed_candidate(max_depth, reason, "treeScanInvalidMetadata");
             }
         };
         crate::project_tree::scan_project(
             &self.runner,
             &git,
-            &lease.root,
-            lease.max_depth,
-            &lease.budget,
-            &lease.cancel,
+            root,
+            max_depth,
+            budget,
+            cancel,
         )
     }
 
@@ -1538,6 +1845,11 @@ pub mod test_support {
 
     pub fn set_scan_budget(service: &Service, duration: Option<Duration>) {
         *service.tree.test_budget.lock().unwrap_or_else(|p| p.into_inner()) = duration;
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn before_open(service: &Service, hook: impl FnOnce() + Send + 'static) {
+        *service.tree.before_open.lock().unwrap() = Some(Box::new(hook));
     }
 
     pub fn scan_owner(lease: &TreeScanLease) -> u64 {

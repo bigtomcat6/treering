@@ -413,7 +413,7 @@ fn render_files(
                             let status = status_letter(&change.status);
                             let path = change_path(change).to_string();
                             let selector = format!("detail-file-{file_token}-{status}-{path}");
-                            let raw = change.raw.clone();
+                            let identity = change.identity.clone();
                             let action_key = action_key.clone();
                             let selected = selected_file == Some(change_index);
                             let label = row_label(change, &name);
@@ -439,7 +439,7 @@ fn render_files(
                                     .hover(|style| style.bg(rgb(0x262b32)))
                                     .on_click(cx.listener(move |panel, _: &ClickEvent, _, cx| {
                                         if let Some(key) = action_key.clone() {
-                                            panel.select_file(change_index, raw.clone(), key, cx);
+                                            panel.select_file(change_index, identity.clone(), key, cx);
                                         }
                                     }))
                                     .child(

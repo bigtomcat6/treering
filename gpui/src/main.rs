@@ -9,21 +9,19 @@ use std::path::PathBuf;
 
 use treering::jobs::Jobs;
 use treering::perf_trace;
-use treering::view::{WINDOW_HEIGHT, WINDOW_TITLE, WINDOW_WIDTH, WindowView};
-use gpui::{AppContext, Application, Bounds, WindowBounds, WindowOptions};
+use treering::view::{
+    WINDOW_HEIGHT, WINDOW_MIN_HEIGHT, WINDOW_MIN_WIDTH, WINDOW_TITLE, WINDOW_WIDTH, WindowView,
+};
+use gpui::{AppContext, Application, Bounds, Size, WindowBounds, WindowOptions, px};
 
 fn main() {
     perf_trace::install();
-    let repo_path = match std::env::args().nth(1) {
-        Some(path) => PathBuf::from(path),
-        None => {
-            eprintln!("usage: treering <repo path>");
+    let cli_path = std::env::args_os().nth(1).map(PathBuf::from);
+    if let Some(path) = &cli_path {
+        if !path.exists() {
+            eprintln!("path does not exist: {}", path.display());
             std::process::exit(2);
         }
-    };
-    if !repo_path.exists() {
-        eprintln!("path does not exist: {}", repo_path.display());
-        std::process::exit(2);
     }
 
     let jobs = Jobs::default();
@@ -38,16 +36,18 @@ fn main() {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             focus: true,
             show: true,
-            // The slice is a fixed 680px graph because the window cannot be resized.
-            is_resizable: false,
+            is_resizable: true,
+            window_min_size: Some(Size {
+                width: px(WINDOW_MIN_WIDTH),
+                height: px(WINDOW_MIN_HEIGHT),
+            }),
             ..Default::default()
         };
-        let repo = repo_path.clone();
         let window_jobs = app_jobs.clone();
         let _window = cx
             .open_window(options, move |window, cx| {
                 window.set_window_title(WINDOW_TITLE);
-                cx.new(|cx| WindowView::new(repo, window_jobs, window, cx))
+                cx.new(|cx| WindowView::new_launch(cli_path.clone(), window_jobs, window, cx))
             })
             .expect("open window");
 
@@ -82,4 +82,7 @@ fn main() {
     // Linux can stop the native event loop on close before the async waiter
     // finishes. Join after the loop returns, never in a UI callback.
     jobs.join_after_exit();
+    if let Some(session) = treering::session::installed() {
+        session.shutdown();
+    }
 }

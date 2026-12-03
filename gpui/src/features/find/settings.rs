@@ -1,11 +1,15 @@
 //! Confirmed preferences for the find toolbar.
 //!
-//! Find owns a separate core preferences directory,
-//! `io.github.bigtomcat6.treering-find`, and never reads or writes the
-//! application's store or the sidebar's store. The directory is protected by a
-//! stable, nonblocking exclusive lock held for the writable service's lifetime.
-//! A second instance can search with in-memory defaults but neither opens nor
-//! writes the store.
+//! The one authority is [`crate::session::CoreSession`]: the toolbar and the
+//! sidebar patch the same application-data `preferences-v1.json`. The previous
+//! `io.github.bigtomcat6.treering-find` directory is left untouched and is never
+//! read, migrated, written or deleted; users who customized the old store must
+//! reapply those choices.
+//!
+//! `CoreSettings` is the isolated test fixture for store-level coverage only;
+//! the desktop application never constructs it.
+
+#![allow(dead_code)] // isolated fixture wired only by feature tests
 
 use std::fs::{self, File, OpenOptions};
 use std::io;
@@ -17,12 +21,15 @@ use std::sync::{Arc, Mutex};
 use treering_core::git::{DiscoveryEnv, Runner};
 use treering_core::service::Service;
 use treering_core::types::{
-    CommitOrder, DateDisplay, GetSettingsRequest, Preferences, PreferencesPatch, RowsPatch,
-    SearchPatch, SettingsResult, TimelinePatch, TimestampSource, UpdateSettingsRequest,
+    CommitOrder, DateDisplay, Preferences, PreferencesPatch, RowsPatch, SearchPatch,
+    SettingsResult, TimelinePatch, TimestampSource,
 };
+use treering_core::types::{GetSettingsRequest, UpdateSettingsRequest};
 
 use crate::app_state::GraphDisplay;
-use crate::data::{GraphQuery, format_date, format_date_only};
+#[cfg(test)]
+use crate::data::GraphQuery;
+use crate::data::{format_date, format_date_only};
 
 use super::find::format_relative;
 
@@ -108,6 +115,11 @@ impl Default for Confirmed {
 }
 
 impl Confirmed {
+    pub fn from_preferences(preferences: Preferences) -> Self {
+        let find_letter = find_binding_letter(&preferences.search.find_shortcut);
+        Self { preferences, find_letter }
+    }
+
     pub fn from_result(result: &SettingsResult) -> Self {
         let find_letter = find_binding_letter(&result.preferences.search.find_shortcut);
         Self { preferences: result.preferences.clone(), find_letter }
@@ -123,6 +135,7 @@ impl Confirmed {
 
     /// Build the graph request from the current preferences. `branch` is the
     /// toolbar's raw ref identity; unrelated read defaults stay in core.
+    #[cfg(test)]
     pub fn query(&self, branch: Option<&[u8]>) -> GraphQuery {
         GraphQuery {
             options: treering_core::settings::graph_options(&self.preferences, None, None),
@@ -157,10 +170,7 @@ struct DataLock {
     _file: File,
 }
 
-/// The one existing core preferences service, bound to an explicit directory.
-/// The caller owns discovery; tests pass a temporary directory and never touch
-/// the real application data directory. The lock file stays in place; the
-/// kernel releases `flock` ownership when the handle drops.
+/// Test-only isolated core preferences fixture. Production never constructs it.
 pub struct CoreSettings {
     service: Arc<Service>,
     last: Mutex<SettingsResult>,
@@ -261,9 +271,7 @@ fn acquire_lock(dir: &Path) -> Result<DataLock, String> {
     }
 }
 
-/// The platform application-data base. Find deliberately owns a sibling
-/// directory; it never probes or copies the application or sidebar data directory.
-#[cfg_attr(test, allow(dead_code))]
+/// Test fixture only: a private directory for the isolated preferences store.
 fn default_data_dir() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
     #[cfg(target_os = "macos")]

@@ -3,7 +3,7 @@
 use std::fs;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, atomic::Ordering};
 
 use crate::exec::UserEnv;
 use crate::git::display_bytes;
@@ -18,6 +18,10 @@ fn requested_scan_depth(changes: &PreferencesPatch) -> Option<u8> {
     changes.discovery.as_ref().and_then(|discovery| discovery.scan_depth)
 }
 
+fn read_only() -> AppError {
+    AppError::new("", ErrorCode::PermissionDenied, "Preferences are read-only in this window.", false)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum UserEnvSource { Process, Fixed }
 
@@ -25,9 +29,11 @@ impl Service {
     /// Binds the data directory, creating it (0700) when missing, and opens the
     /// native preference store. A second bind is rejected.
     pub fn bind_data_dir(&self, dir: PathBuf) -> Result<(), AppError> {
+        let _commit = self.tree.commit.lock().unwrap_or_else(|p| p.into_inner());
         {
             let mut bound = self.data_dir.lock().unwrap_or_else(|p| p.into_inner());
             if bound.is_some() { return Err(error(ErrorCode::InvalidRequest, "数据目录已绑定")); }
+            if self.is_project_tree_read_only() { return Err(read_only()); }
             let mut builder = fs::DirBuilder::new();
             builder.recursive(true).mode(0o700);
             builder.create(&dir).map_err(|_| error(ErrorCode::StorageFailed, "数据目录无法创建"))?;
@@ -37,6 +43,34 @@ impl Service {
             *self.repo_states.lock().unwrap_or_else(|p| p.into_inner()) = Some(crate::repo_state::RepoStateStore::open(&dir));
             *bound = Some(dir);
         }
+        Ok(())
+    }
+
+    /// Bind only the preferences store for a browse-only window. The directory
+    /// must already exist: this path never creates it and never opens a store
+    /// that could rewrite or quarantine another instance's files.
+    pub fn bind_data_dir_read_only(&self, dir: PathBuf) -> Result<(), AppError> {
+        let _commit = self.tree.commit.lock().unwrap_or_else(|p| p.into_inner());
+        let mut bound = self.data_dir.lock().unwrap_or_else(|p| p.into_inner());
+        if bound.is_some() { return Err(error(ErrorCode::InvalidRequest, "数据目录已绑定")); }
+        let paths = self.tree.paths.lock().unwrap_or_else(|p| p.into_inner());
+        if paths.is_some() && !self.is_project_tree_read_only() {
+            return Err(error(ErrorCode::InvalidRequest, "Project storage is already bound for writing."));
+        }
+        match fs::symlink_metadata(&dir) {
+            Ok(metadata) if metadata.is_dir() => {}
+            _ => return Err(AppError::new(
+                "",
+                ErrorCode::StorageFailed,
+                "The saved project storage directory is unavailable.",
+                true,
+            )),
+        }
+        let state = SettingsState::open(&dir)
+            .map_err(|_| error(ErrorCode::StorageFailed, "偏好无法读取"))?;
+        self.tree.read_only.store(true, Ordering::SeqCst);
+        *self.settings.lock().unwrap_or_else(|p| p.into_inner()) = Some(state);
+        *bound = Some(dir);
         Ok(())
     }
 
@@ -71,6 +105,7 @@ impl Service {
         // settings and tree.
         validate_patch(&req.changes)?;
         let _commit = self.tree.commit.lock().unwrap_or_else(|p| p.into_inner());
+        if self.is_project_tree_read_only() { return Err(read_only()); }
         let requested_depth = requested_scan_depth(&req.changes);
         let old_depth = {
             let binding = self.settings.lock().unwrap_or_else(|p| p.into_inner());
@@ -235,6 +270,7 @@ mod tests {
         let old_generation = lease.generation;
         let settings_before = ts::settings_generation(&service);
         update_depth(&service, 7).unwrap();
+        assert!(lease.cancel.is_cancelled(), "a committed depth change must signal the running scan");
         assert_eq!(read_depth(&service), 7);
         assert_eq!(ts::settings_generation(&service), settings_before + 1);
         let view = ts::cache_view(&service, &project_id).unwrap();

@@ -208,7 +208,7 @@ mod tests {
             target_rx.try_recv().is_err(),
             "badge must stop the duplicate row-bubbled context target"
         );
-        assert_eq!(target.commit_oid, FIRST);
+        assert_eq!(target.commit_oid(), Some(FIRST));
         assert_eq!(target.raw_ref.as_deref(), Some(RAW_BRANCH));
         assert_eq!(
             state.read_with(cx, |state, _| state.selected_oid().map(str::to_string)),

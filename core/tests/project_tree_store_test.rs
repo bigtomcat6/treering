@@ -102,6 +102,58 @@ fn tune_first(mut keys: Vec<RepoKey>, length: usize) -> Vec<RepoKey> {
 }
 
 #[test]
+fn browse_snapshot_retries_a_writer_rename_during_read() {
+    let temp = TestRepo::empty();
+    let (mut writer, path) = fresh_empty(&temp);
+    let project = writer.add(temp.root.clone(), &StoreTicket::new()).unwrap().0;
+    let mut writer = Some(writer);
+    let _hook = test_support::install(move |stage, _| {
+        if stage == test_support::Stage::AfterRead && let Some(mut writer) = writer.take() {
+            std::thread::scope(|scope| scope.spawn(|| {
+                writer.update_expanded(&project.project_id, false, &StoreTicket::new()).unwrap();
+            }).join().unwrap());
+        }
+    });
+    let browse = ProjectTreeStore::load_new_read_only(path).unwrap().unwrap();
+    assert_eq!(browse.projects()[0].root, temp.root);
+    assert!(!browse.projects()[0].expanded, "read the replacement, not the stale descriptor");
+}
+
+#[test]
+fn browse_snapshot_reports_retryable_churn_and_recovers_when_writes_stop() {
+    let temp = TestRepo::empty();
+    let (mut writer, path) = fresh_empty(&temp);
+    writer.add(temp.root.clone(), &StoreTicket::new()).unwrap();
+    let replacement = path.with_extension("next");
+    let hook = test_support::install(move |stage, path| {
+        if stage == test_support::Stage::AfterRead {
+            fs::copy(path, &replacement).unwrap();
+            fs::rename(&replacement, path).unwrap();
+        }
+    });
+    let failure = error(ProjectTreeStore::load_new_read_only(path.clone()), ErrorCode::StaleRequest);
+    assert!(failure.retryable);
+    drop(hook);
+    assert_eq!(ProjectTreeStore::load_new_read_only(path).unwrap().unwrap().projects()[0].root, temp.root);
+}
+
+#[test]
+fn browse_snapshot_does_not_retry_an_unsafe_replacement() {
+    let temp = TestRepo::empty();
+    let (_writer, path) = fresh_empty(&temp);
+    let original = path.with_extension("original");
+    let target = original.clone();
+    let _hook = test_support::install(move |stage, path| {
+        if stage == test_support::Stage::AfterRead {
+            fs::rename(path, &target).unwrap();
+            symlink(&target, path).unwrap();
+        }
+    });
+    error(ProjectTreeStore::load_new_read_only(path.clone()), ErrorCode::StorageFailed);
+    assert_eq!(fs::read_link(path).unwrap(), original);
+}
+
+#[test]
 fn tree_preferences_are_atomic_and_bounded() {
     // Alias, expanded, hidden and both order levels survive each other's writes.
     let t = TestRepo::empty();
