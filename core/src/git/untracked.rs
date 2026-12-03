@@ -56,18 +56,22 @@ pub(crate) fn read_worktree_bytes(root:&Path,path:&[u8],cap:usize)->Result<Workt
     file.take(cap as u64+1).read_to_end(&mut bytes).map_err(|e|invalid(&format!("Cannot read worktree file: {e}")))?;
     if bytes.len()>cap {Ok(WorktreeBytes::TooLarge)}else {Ok(WorktreeBytes::Bytes(bytes))}
 }
-pub(crate) fn untracked_patch(path:&[u8],mode:&str,bytes:&[u8],decoder:&crate::encoding::TextDecoder)->Result<(DiffStatus,Option<String>),AppError> {
+pub(crate) fn untracked_patch(path:&[u8],mode:&str,bytes:&[u8],reverse:bool,decoder:&crate::encoding::TextDecoder)->Result<(DiffStatus,Option<String>),AppError> {
     if !matches!(mode,"100644"|"100755"|"120000") {return Err(malformed("Invalid untracked file mode"));}
     super::validate_tree_path(path)?;
     let mut old=Vec::with_capacity(path.len()+2);old.extend_from_slice(b"a/");old.extend_from_slice(path);
     let mut new=Vec::with_capacity(path.len()+2);new.extend_from_slice(b"b/");new.extend_from_slice(path);
-    let mut patch=format!("diff --git {} {}\nnew file mode {mode}\n--- /dev/null\n+++ {}\n",quote_path(&old),quote_path(&new),quote_path(&new));
+    let (old,new)=(quote_path(&old),quote_path(&new));
+    let mut patch=format!("diff --git {old} {new}\n");
+    if reverse {write!(patch,"deleted file mode {mode}\n--- {old}\n+++ /dev/null\n").unwrap();}
+    else {write!(patch,"new file mode {mode}\n--- /dev/null\n+++ {new}\n").unwrap();}
     if !bytes.is_empty() {
         let text=match decoder.decode(bytes.to_vec()) {Some(text)=>text,None=>return Ok((DiffStatus::UnsupportedEncoding,None))};
         let mut lines=text.split('\n').collect::<Vec<_>>();
         if text.ends_with('\n') {lines.pop();}
-        patch.push_str(&format!("@@ -0,0 +1,{} @@\n",lines.len()));
-        for line in &lines {patch.push('+');patch.push_str(line);patch.push('\n');}
+        if reverse {writeln!(patch,"@@ -1,{} +0,0 @@",lines.len()).unwrap();}
+        else {writeln!(patch,"@@ -0,0 +1,{} @@",lines.len()).unwrap();}
+        for line in &lines {patch.push(if reverse {'-'}else{'+'});patch.push_str(line);patch.push('\n');}
         if !text.ends_with('\n') {patch.push_str("\\ No newline at end of file\n");}
     }
     Ok((DiffStatus::Text,Some(patch)))
