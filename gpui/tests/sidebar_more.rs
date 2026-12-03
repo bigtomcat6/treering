@@ -29,7 +29,8 @@ mod project_tree;
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -163,9 +164,29 @@ struct Fake {
     store: Arc<Mutex<Store>>,
     read_only: bool,
     confirmed_names: bool,
+    initial_tree: bool,
+    scan_returns_tree: bool,
+    fail_reorder: AtomicBool,
     reorders: AtomicUsize,
     hides: AtomicUsize,
     sort_writes: AtomicUsize,
+    scans: AtomicUsize,
+    opens: AtomicUsize,
+    alias_gate: Mutex<Option<(Sender<()>, Receiver<()>)>>,
+    hide_gate: Mutex<Option<(Sender<()>, Receiver<()>)>>,
+    open_gate: Mutex<Option<(Sender<()>, Receiver<()>)>>,
+    reorder_gate: Mutex<Option<(Sender<()>, Receiver<()>)>>,
+}
+
+fn pass_gate(gate: &Mutex<Option<(Sender<()>, Receiver<()>)>>) {
+    let held = gate
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .take();
+    if let Some((started, release)) = held {
+        let _ = started.send(());
+        let _ = release.recv_timeout(Duration::from_secs(10));
+    }
 }
 
 impl Fake {
@@ -211,37 +232,46 @@ impl Fake {
         }))
     }
 
+    fn instance(store: Arc<Mutex<Store>>) -> Arc<Fake> {
+        Arc::new(Self::values(store))
+    }
+
     fn backend(store: Arc<Mutex<Store>>) -> Arc<dyn ProjectTreeBackend> {
-        Arc::new(Self {
-            store,
-            read_only: false,
-            confirmed_names: false,
-            reorders: AtomicUsize::new(0),
-            hides: AtomicUsize::new(0),
-            sort_writes: AtomicUsize::new(0),
-        })
+        Self::instance(store)
     }
 
     fn backend_with_confirmed_names(store: Arc<Mutex<Store>>) -> Arc<dyn ProjectTreeBackend> {
         Arc::new(Self {
-            store,
-            read_only: false,
             confirmed_names: true,
-            reorders: AtomicUsize::new(0),
-            hides: AtomicUsize::new(0),
-            sort_writes: AtomicUsize::new(0),
+            ..Self::values(store)
         })
     }
 
     fn backend_read_only(store: Arc<Mutex<Store>>) -> Arc<dyn ProjectTreeBackend> {
         Arc::new(Self {
-            store,
             read_only: true,
+            ..Self::values(store)
+        })
+    }
+
+    fn values(store: Arc<Mutex<Store>>) -> Self {
+        Self {
+            store,
+            read_only: false,
             confirmed_names: false,
+            initial_tree: true,
+            scan_returns_tree: false,
+            fail_reorder: AtomicBool::new(false),
             reorders: AtomicUsize::new(0),
             hides: AtomicUsize::new(0),
             sort_writes: AtomicUsize::new(0),
-        })
+            scans: AtomicUsize::new(0),
+            opens: AtomicUsize::new(0),
+            alias_gate: Mutex::new(None),
+            hide_gate: Mutex::new(None),
+            open_gate: Mutex::new(None),
+            reorder_gate: Mutex::new(None),
+        }
     }
 
     fn snapshot_with(&self, project_id: Option<&str>) -> Result<ProjectSnapshot, AppError> {
@@ -271,7 +301,11 @@ impl ProjectTreeBackend for Fake {
     fn initialize(&self) -> Result<ProjectSnapshot, AppError> {
         // The first project's cached tree is published with the initial
         // snapshot, mirroring a core bootstrap that already has cached leaves.
-        self.snapshot_with(Some("project_b"))
+        if self.initial_tree {
+            self.snapshot_with(Some("project_b"))
+        } else {
+            self.snapshot_with(None)
+        }
     }
 
     fn snapshot(&self) -> Result<ProjectSnapshot, AppError> {
@@ -280,6 +314,23 @@ impl ProjectTreeBackend for Fake {
 
     fn tree(&self, project_id: &str) -> Result<ProjectSnapshot, AppError> {
         self.snapshot_with(Some(project_id))
+    }
+
+    fn open_project(
+        &self,
+        _project_id: &str,
+        _repository_id: &str,
+        _cancel: treering_core::exec::CancelToken,
+    ) -> Result<
+        Option<(
+            Arc<treering_core::service::Service>,
+            treering_core::service::PreparedProjectOpen,
+        )>,
+        AppError,
+    > {
+        self.opens.fetch_add(1, Ordering::SeqCst);
+        pass_gate(&self.open_gate);
+        Ok(None)
     }
 
     fn begin_picker(self: Arc<Self>) -> Result<Box<dyn PickLease>, AppError> {
@@ -292,11 +343,16 @@ impl ProjectTreeBackend for Fake {
 
     fn scan(
         &self,
-        _request: ScanRequest,
+        request: ScanRequest,
         _control: Arc<ScanControl>,
         _cancel: treering_core::exec::CancelToken,
     ) -> Result<ProjectSnapshot, AppError> {
-        self.snapshot_with(None)
+        self.scans.fetch_add(1, Ordering::SeqCst);
+        if self.scan_returns_tree {
+            self.snapshot_with(Some(request.project_id()))
+        } else {
+            self.snapshot_with(None)
+        }
     }
 
     fn cancel(&self, _key: &ScanKey) -> Result<bool, AppError> {
@@ -410,6 +466,15 @@ impl ProjectTreeBackend for Fake {
         project_id: &str,
         order: &[String],
     ) -> Result<ProjectSnapshot, AppError> {
+        pass_gate(&self.reorder_gate);
+        if self.fail_reorder.load(Ordering::SeqCst) {
+            return Err(AppError::new(
+                "",
+                ErrorCode::StorageFailed,
+                "fixture reorder rejected",
+                true,
+            ));
+        }
         if self.read_only {
             return Err(unsupported());
         }
@@ -444,6 +509,7 @@ impl ProjectTreeBackend for Fake {
         project_id: &str,
         alias: Option<String>,
     ) -> Result<ProjectSnapshot, AppError> {
+        pass_gate(&self.alias_gate);
         if self.read_only {
             return Err(unsupported());
         }
@@ -465,6 +531,7 @@ impl ProjectTreeBackend for Fake {
         repository_id: &str,
         hidden: bool,
     ) -> Result<ProjectSnapshot, AppError> {
+        pass_gate(&self.hide_gate);
         if self.read_only {
             return Err(unsupported());
         }
@@ -1408,5 +1475,390 @@ fn real_core_persists_order_alias_hide_and_sort_across_restart(cx: &mut TestAppC
         panel.read_with(cx, |panel, _| panel.repository_sort(&beta_id)),
         project_tree::RepoSort::Name,
         "the per-project repository sort must survive a real restart"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Review-fix coverage: serialized sidebar writes, hide/open coherence, search
+// inventory discovery, Manual-only reordering, and bounded preference storage.
+// ---------------------------------------------------------------------------
+
+fn hold_gate(
+    gate: &Mutex<Option<(Sender<()>, Receiver<()>)>>,
+) -> (Receiver<()>, Sender<()>) {
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    *gate.lock().unwrap_or_else(|poison| poison.into_inner()) =
+        Some((started_tx, release_rx));
+    (started_rx, release_tx)
+}
+
+#[gpui::test]
+fn alias_commit_waits_for_an_in_flight_hide_and_settles_the_same_editor(
+    cx: &mut TestAppContext,
+) {
+    let store = Fake::store();
+    let backend = Fake::instance(store);
+    let fake = backend.clone();
+    let (started, release) = hold_gate(&fake.hide_gate);
+    let state = state_for(cx);
+    let (panel, cx) = mount_panel(cx, state, backend.clone());
+    load(cx, &panel);
+
+    // Start a hide that stays blocked inside the worker.
+    right_click(cx, "treering-project-tree-repo-project_b-repo_b2");
+    click(cx, "treering-project-tree-hide-repo_b2");
+    started
+        .recv_timeout(Duration::from_secs(3))
+        .expect("hide worker reached its gate");
+    assert!(
+        panel.read_with(cx, |panel, _| panel.state_inflight_for_test()),
+        "the hide owns the shared state slot"
+    );
+
+    // A rename committed while the hide is in flight must be refused, not
+    // replace the hide callback and wedge both operations.
+    right_click(cx, "treering-project-tree-project-project_b");
+    click(cx, "treering-project-tree-rename-project_b");
+    cx.simulate_keystrokes("backspace backspace backspace backspace");
+    cx.simulate_input("Blocked");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert!(
+        panel.read_with(cx, |panel, _| panel.alias_editor_open()),
+        "the refused rename must keep its editor open for a later retry"
+    );
+    assert_eq!(
+        panel.read_with(cx, |panel, _| panel.alias("project_b")),
+        None,
+        "a refused rename must not reach the backend"
+    );
+    assert!(
+        panel.read_with(cx, |panel, _| panel.state_inflight_for_test()),
+        "the hide must still own the shared state slot"
+    );
+
+    // Releasing the hide settles it and only then frees the slot.
+    release.send(()).unwrap();
+    wait_for(cx, &panel, |panel| {
+        panel.state_settled()
+            && panel
+                .hidden_repository_ids("project_b")
+                .contains(&"repo_b2".to_string())
+    });
+    assert!(
+        panel.read_with(cx, |panel, _| panel.alias_editor_open()),
+        "the originating editor is still open after the hide settles"
+    );
+
+    // Retrying the same open editor now succeeds and settles its own callback.
+    click(cx, "treering-project-tree-alias-save-project_b");
+    wait_for(cx, &panel, |panel| {
+        panel.state_settled()
+            && panel.alias("project_b").is_some_and(|alias| alias == "Blocked")
+    });
+    assert!(
+        panel.read_with(cx, |panel, _| !panel.alias_editor_open()),
+        "the originating editor must close after its own save settles"
+    );
+}
+
+#[gpui::test]
+fn hide_alias_reverse_arrival_order_settles_without_wedging(cx: &mut TestAppContext) {
+    let store = Fake::store();
+    let backend = Fake::instance(store);
+    let fake = backend.clone();
+    let (started, release) = hold_gate(&fake.alias_gate);
+    let state = state_for(cx);
+    let (panel, cx) = mount_panel(cx, state, backend.clone());
+    load(cx, &panel);
+
+    // Start an alias save that stays blocked inside the worker.
+    right_click(cx, "treering-project-tree-project-project_b");
+    click(cx, "treering-project-tree-rename-project_b");
+    cx.simulate_keystrokes("backspace backspace backspace backspace");
+    cx.simulate_input("Saved");
+    cx.simulate_keystrokes("enter");
+    started
+        .recv_timeout(Duration::from_secs(3))
+        .expect("alias worker reached its gate");
+    assert!(
+        panel.read_with(cx, |panel, _| panel.state_inflight_for_test()),
+        "the alias save owns the shared state slot"
+    );
+
+    // A hide requested while the alias is saving must be refused; otherwise
+    // it would replace the alias callback and wedge the slot.
+    right_click(cx, "treering-project-tree-repo-project_b-repo_b2");
+    let hide_bounds = cx
+        .debug_bounds("treering-project-tree-hide-repo_b2")
+        .expect("hide action");
+    cx.simulate_click(
+        point(
+            hide_bounds.origin.x + px(4.0),
+            hide_bounds.origin.y + hide_bounds.size.height / 2.0,
+        ),
+        Modifiers::none(),
+    );
+    redraw(cx);
+    assert!(
+        panel.read_with(cx, |panel, _| panel.hidden_repository_ids("project_b")
+            .iter()
+            .all(|id| id != "repo_b2")),
+        "a hide must not run while the alias save owns the slot"
+    );
+
+    release.send(()).unwrap();
+    wait_for(cx, &panel, |panel| {
+        panel.state_settled() && panel.alias("project_b").is_some_and(|alias| alias == "Saved")
+    });
+    assert!(
+        panel.read_with(cx, |panel, _| !panel.alias_editor_open()),
+        "the originating alias editor settles"
+    );
+
+    // The refused hide can now run.
+    right_click(cx, "treering-project-tree-repo-project_b-repo_b2");
+    click(cx, "treering-project-tree-hide-repo_b2");
+    wait_for(cx, &panel, |panel| {
+        panel.state_settled()
+            && panel
+                .hidden_repository_ids("project_b")
+                .contains(&"repo_b2".to_string())
+    });
+}
+
+#[gpui::test]
+fn hide_cancels_a_blocked_open_of_the_same_repository(cx: &mut TestAppContext) {
+    let store = Fake::store();
+    let backend = Fake::instance(store);
+    let fake = backend.clone();
+    let (started, release) = hold_gate(&fake.open_gate);
+    let state = state_for(cx);
+    let (panel, cx) = mount_panel(cx, state.clone(), backend.clone());
+    load(cx, &panel);
+
+    panel.update(cx, |panel, cx| {
+        panel.open_repository_for_test("project_b", "repo_b2", cx);
+    });
+    started
+        .recv_timeout(Duration::from_secs(3))
+        .expect("open worker reached its gate");
+    assert_eq!(
+        panel.read_with(cx, |panel, _| panel
+            .pending_open_repository_for_test()),
+        Some(("project_b".to_string(), "repo_b2".to_string()))
+    );
+
+    // Hiding the same row while its open is still in flight must cancel only
+    // that exact pending open instead of letting it publish later.
+    right_click(cx, "treering-project-tree-repo-project_b-repo_b2");
+    click(cx, "treering-project-tree-hide-repo_b2");
+    wait_for(cx, &panel, |panel| {
+        panel.state_settled()
+            && panel
+                .hidden_repository_ids("project_b")
+                .contains(&"repo_b2".to_string())
+    });
+    assert_eq!(
+        panel.read_with(cx, |panel, _| panel
+            .pending_open_repository_for_test()),
+        None,
+        "hiding the target cancels the matching pending open"
+    );
+
+    release.send(()).unwrap();
+    for _ in 0..40 {
+        cx.executor().advance_clock(Duration::from_millis(20));
+        cx.run_until_parked();
+    }
+    assert_eq!(
+        state.read_with(cx, |state, _| state.requested_path().to_path_buf()),
+        PathBuf::from("initial"),
+        "a canceled open must not publish after the row became hidden"
+    );
+    assert!(
+        panel.read_with(cx, |panel, _| {
+            let hidden = panel.hidden_repository_ids("project_b");
+            hidden.contains(&"repo_b2".to_string()) && hidden.contains(&"repo_b3".to_string())
+        }),
+        "the row stays hidden"
+    );
+}
+
+#[gpui::test]
+fn hide_leaves_an_unrelated_blocked_open_untouched(cx: &mut TestAppContext) {
+    let store = Fake::store();
+    let backend = Fake::instance(store);
+    let fake = backend.clone();
+    let (started, release) = hold_gate(&fake.open_gate);
+    let state = state_for(cx);
+    let (panel, cx) = mount_panel(cx, state.clone(), backend.clone());
+    load(cx, &panel);
+
+    panel.update(cx, |panel, cx| {
+        panel.open_repository_for_test("project_b", "repo_b1", cx);
+    });
+    started
+        .recv_timeout(Duration::from_secs(3))
+        .expect("open worker reached its gate");
+
+    // Hiding a different row must leave the unrelated pending open intact.
+    right_click(cx, "treering-project-tree-repo-project_b-repo_b2");
+    click(cx, "treering-project-tree-hide-repo_b2");
+    wait_for(cx, &panel, |panel| {
+        panel.state_settled()
+            && panel
+                .hidden_repository_ids("project_b")
+                .contains(&"repo_b2".to_string())
+    });
+    assert_eq!(
+        panel.read_with(cx, |panel, _| panel
+            .pending_open_repository_for_test()),
+        Some(("project_b".to_string(), "repo_b1".to_string())),
+        "an unrelated open keeps its pending identity"
+    );
+
+    release.send(()).unwrap();
+    wait_for(cx, &panel, |panel| {
+        panel.pending_open_repository_for_test().is_none()
+    });
+    redraw(cx);
+    assert_eq!(
+        state.read_with(cx, |state, _| state.requested_path().to_path_buf()),
+        PathBuf::from("/fixture/beta/zzz"),
+        "the unrelated open still publishes"
+    );
+}
+
+#[gpui::test]
+fn hiding_the_currently_requested_repository_is_refused(cx: &mut TestAppContext) {
+    let store = Fake::store();
+    let backend = Fake::instance(store);
+    let state = state_for(cx);
+    let (panel, cx) = mount_panel(cx, state.clone(), backend.clone());
+    load(cx, &panel);
+
+    panel.update(cx, |panel, cx| {
+        panel.open_repository_for_test("project_b", "repo_b1", cx);
+    });
+    wait_for(cx, &panel, |panel| panel.state_settled());
+    assert_eq!(
+        state.read_with(cx, |state, _| state.requested_path().to_path_buf()),
+        PathBuf::from("/fixture/beta/zzz")
+    );
+
+    right_click(cx, "treering-project-tree-repo-project_b-repo_b1");
+    click(cx, "treering-project-tree-hide-repo_b1");
+    cx.run_until_parked();
+    assert_eq!(
+        panel.read_with(cx, |panel, _| panel
+            .hidden_repository_ids("project_b")),
+        vec!["repo_b3".to_string()],
+        "the displayed repository must not be hidden from under the open reader"
+    );
+    assert!(
+        panel.read_with(cx, |panel, _| panel
+            .notice_text_for_test()
+            .is_some_and(|text| text.contains("currently open"))),
+        "the refusal must explain that the open repository is the reason"
+    );
+}
+
+#[gpui::test]
+fn real_core_rechecks_hidden_state_before_the_open_binding(cx: &mut TestAppContext) {
+    use treering_core::service::project_tree_test_support::{active_snapshot, before_open};
+
+    let temp = TempDir::new("core-hidden-open");
+    let data = temp.path.join("data");
+    let beta = temp.path.join("beta");
+    init_fixture_repo(&beta.join("one"), "one");
+    init_fixture_repo(&beta.join("two"), "two");
+    {
+        let registration = project_tree::CoreBackend::new(data.clone());
+        registration.add_path(beta.clone()).expect("add beta");
+    }
+    let backend = Arc::new(project_tree::CoreBackend::new(data.clone()));
+    let service = backend.service_for_test();
+    let state = state_for(cx);
+    let (panel, cx) = mount_panel(cx, state.clone(), backend.clone());
+    load(cx, &panel);
+    wait_for(cx, &panel, |panel| {
+        panel.state_settled() && panel.project_count() == 1
+    });
+    let beta_id = panel.read_with(cx, |panel, _| {
+        panel.project_id_by_name("beta").expect("beta project")
+    });
+    wait_for(cx, &panel, |panel| {
+        panel.visible_repository_ids(&beta_id).len() >= 2
+    });
+
+    // Open one leaf so the registry has a known previous binding.
+    let first = panel.read_with(cx, |panel, _| {
+        panel.visible_repository_ids(&beta_id)[0].clone()
+    });
+    panel.update(cx, |panel, cx| {
+        panel.open_repository_for_test(&beta_id, &first, cx);
+    });
+    wait_for(cx, &panel, |panel| {
+        panel.pending_open_repository_for_test().is_none()
+    });
+    let first_scope = active_snapshot(&service).expect("active snapshot");
+    assert!(first_scope.0.is_some(), "the first leaf is the active binding");
+
+    // Block the next worker before its lease, then hide the target row while
+    // it is waiting. Core admission must reject it and keep the old binding.
+    let second = panel.read_with(cx, |panel, _| {
+        panel
+            .visible_repository_ids(&beta_id)
+            .into_iter()
+            .find(|id| *id != first)
+            .expect("second leaf")
+    });
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    before_open(&service, move || {
+        let _ = entered_tx.send(());
+        let _ = release_rx.recv_timeout(Duration::from_secs(5));
+    });
+    panel.update(cx, |panel, cx| {
+        panel.open_repository_for_test(&beta_id, &second, cx);
+    });
+    entered_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("second open reached the pre-lease gate");
+
+    right_click(
+        cx,
+        leaked(format!(
+            "treering-project-tree-repo-{beta_id}-{second}"
+        )),
+    );
+    click(cx, leaked(format!("treering-project-tree-hide-{second}")));
+    wait_for(cx, &panel, |panel| {
+        panel.state_settled()
+            && panel.hidden_repository_ids(&beta_id).contains(&second)
+    });
+
+    release_tx.send(()).unwrap();
+    wait_for(cx, &panel, |panel| panel.state_settled());
+    for _ in 0..80 {
+        cx.executor().advance_clock(Duration::from_millis(20));
+        cx.run_until_parked();
+    }
+    let after = active_snapshot(&service).expect("active snapshot after hide");
+    assert_eq!(
+        after.1, first_scope.1,
+        "a hidden target must not replace the admitted registry binding"
+    );
+    assert_eq!(
+        state.read_with(cx, |state, _| state.requested_path().to_path_buf()),
+        first_scope.0.unwrap(),
+        "the view stays on the previously open repository"
+    );
+    assert_eq!(
+        panel.read_with(cx, |panel, _| panel.pending_open_repository_for_test()),
+        None,
+        "the canceled pending open is cleared"
     );
 }

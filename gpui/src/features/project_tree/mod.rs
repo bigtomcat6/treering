@@ -430,6 +430,13 @@ pub(super) struct ScanRequest {
     request_id: String,
 }
 
+impl ScanRequest {
+    #[cfg(test)]
+    pub(super) fn project_id(&self) -> &str {
+        &self.project_id
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Tone {
     Info,
@@ -585,6 +592,11 @@ pub(super) struct CoreBackend {
 }
 
 impl CoreBackend {
+    #[cfg(test)]
+    pub(super) fn service_for_test(&self) -> Arc<Service> {
+        self.service.clone()
+    }
+
     pub(super) fn new(data_dir: PathBuf) -> Self {
         let service = Service::new(
             Runner::new(),
@@ -1130,6 +1142,9 @@ struct AliasEditor {
     project_id: String,
     input: Entity<TextInput>,
     saving: bool,
+    /// Monotonic generation so a stale callback from an earlier editor cannot
+    /// clear or replace a newer one that the user already started.
+    generation: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -1207,6 +1222,7 @@ pub(super) struct ProjectTreePanel {
     hidden_group_expanded: HashMap<String, bool>,
     menu: Option<RowMenu>,
     alias_editor: Option<AliasEditor>,
+    alias_generation: u64,
     sorts_epoch: u64,
     #[cfg(test)]
     pick_override: Option<PathBuf>,
@@ -1326,6 +1342,7 @@ impl ProjectTreePanel {
             hidden_group_expanded: HashMap::new(),
             menu: None,
             alias_editor: None,
+            alias_generation: 0,
             sorts_epoch: 0,
             #[cfg(test)]
             pick_override: None,
@@ -2612,6 +2629,13 @@ impl ProjectTreePanel {
     }
 
     fn open_repository(&mut self, project_id: &str, repository_id: &str, cx: &mut Context<Self>) {
+        // A hide/restore/order save owns the tree and may hide this row before
+        // this open could publish. Wait for that owner to settle instead of
+        // racing it, so the pre-publish hidden check stays meaningful.
+        if self.state_inflight {
+            self.set_notice("A sidebar change is still saving; try again.", Tone::Info, cx);
+            return;
+        }
         let Some(tree) = self.trees.get(project_id) else {
             self.set_notice("Repository list is not loaded yet.", Tone::Info, cx);
             return;
@@ -2670,11 +2694,42 @@ impl ProjectTreePanel {
         let jobs = self.app.read_with(cx, |state, _| state.jobs());
         let project = project_id.to_string();
         let repository = repository_id.to_string();
+        let callback_key = key.clone();
         self.open_slot.start(
             &jobs,
             cx,
             move |cancel| backend.open_project(&project, &repository, cancel),
             move |panel, result, cx| {
+                // Hiding the exact row invalidates this slot and clears the
+                // pending identity; a late worker result must be declined
+                // instead of touching the switch or the core registry.
+                if panel.pending_open_repository.as_ref() != Some(&callback_key) {
+                    cx.notify();
+                    return;
+                }
+                let row_openable = |panel: &ProjectTreePanel| {
+                    panel
+                        .trees
+                        .get(&callback_key.0)
+                        .and_then(|tree| {
+                            tree.repositories
+                                .iter()
+                                .find(|repository| repository.repository_id == callback_key.1)
+                        })
+                        .is_some_and(|repository| !repository.hidden)
+                };
+                if !row_openable(panel) {
+                    panel.pending_open_repository = None;
+                    panel
+                        .app
+                        .update(cx, |state, cx| state.set_repo_switch_pending(false, cx));
+                    panel.set_notice(
+                        "The repository was hidden before it could open; nothing was switched.",
+                        Tone::Info,
+                        cx,
+                    );
+                    return;
+                }
                 panel.pending_open_repository = None;
                 match result {
                     Ok(Ok(Some((service, candidate)))) => {
@@ -2686,6 +2741,18 @@ impl ProjectTreePanel {
                         if panel.app.read_with(cx, |state, _| state.action_running()) {
                             panel.app.update(cx, |state, cx| state.set_repo_switch_pending(false, cx));
                             panel.set_notice("Wait for the current action before switching repositories.", Tone::Info, cx);
+                            return;
+                        }
+                        // Recheck after the worker: the row could have become
+                        // hidden while this result waited on the UI thread.
+                        // Never admit a core binding for a hidden row.
+                        if !row_openable(panel) {
+                            panel.app.update(cx, |state, cx| state.set_repo_switch_pending(false, cx));
+                            panel.set_notice(
+                                "The repository was hidden before it could open; nothing was switched.",
+                                Tone::Info,
+                                cx,
+                            );
                             return;
                         }
                         let opened = match service.publish_project_open(candidate) {
@@ -2709,6 +2776,19 @@ impl ProjectTreePanel {
                         }
                     }
                     Ok(Ok(None)) => {
+                        // Same late-hidden recheck for the path-only fallback.
+                        if !row_openable(panel) {
+                            panel
+                                .app
+                                .update(cx, |state, cx| state.set_repo_switch_pending(false, cx));
+                            panel.set_notice(
+                                "The repository was hidden before it could open; nothing was switched.",
+                                Tone::Info,
+                                cx,
+                            );
+                            cx.notify();
+                            return;
+                        }
                         panel
                             .app
                             .update(cx, |state, cx| state.open_repo(path.clone(), cx));
@@ -3578,6 +3658,39 @@ impl ProjectTreePanel {
             );
             return;
         }
+        if hidden {
+            let target_path = self
+                .trees
+                .get(project_id)
+                .and_then(|tree| {
+                    tree.repositories
+                        .iter()
+                        .find(|repository| repository.repository_id == repository_id)
+                })
+                .and_then(|repository| path_from_repo_key(&repository.repo_key));
+            let key = (project_id.to_string(), repository_id.to_string());
+            let pending_same = self.pending_open_repository.as_ref() == Some(&key);
+            if pending_same {
+                // Cancel only the exact pending open; its late result is
+                // declined by the callback identity check.
+                self.open_slot.invalidate();
+                self.pending_open_repository = None;
+                self.app
+                    .update(cx, |state, cx| state.set_repo_switch_pending(false, cx));
+            }
+            let current = target_path
+                .is_some_and(|path| self.app.read_with(cx, |state, _| state.requested_path() == path));
+            if !pending_same && current {
+                // The view and registry already show this row as open; hiding
+                // it now would leave the graph bound to a hidden repository.
+                self.set_notice(
+                    "The repository that is currently open cannot be hidden. Open another repository first.",
+                    Tone::Info,
+                    cx,
+                );
+                return;
+            }
+        }
         let Some(backend) = self.backend.clone() else {
             return;
         };
@@ -3648,10 +3761,13 @@ impl ProjectTreePanel {
         let input = cx.new(|cx| {
             TextInput::with_selector(initial, "Display name", "treering-sidebar-alias-input", cx)
         });
+        let generation = self.alias_generation.wrapping_add(1);
+        self.alias_generation = generation;
         self.alias_editor = Some(AliasEditor {
             project_id: project_id.to_string(),
             input: input.clone(),
             saving: false,
+            generation,
         });
         self.menu = None;
         window.focus(&input.read(cx).focus_handle());
@@ -3665,6 +3781,14 @@ impl ProjectTreePanel {
         if editor.saving {
             return;
         }
+        // The alias save shares the one `state_slot` with hide, restore,
+        // expansion, project reorder and repository reorder. Replacing an
+        // in-flight owner would drop its callback and leave `state_inflight`
+        // stuck, so every writer takes this same guard before starting.
+        if self.state_inflight {
+            self.set_notice("A sidebar change is still saving; try again.", Tone::Info, cx);
+            return;
+        }
         let Some(backend) = self.backend.clone() else {
             return;
         };
@@ -3675,21 +3799,40 @@ impl ProjectTreePanel {
             Some(text)
         };
         editor.saving = true;
+        let generation = editor.generation;
         let project = editor.project_id.clone();
         // The editor keeps its text until the save settles, but the body
         // regains focus so navigation is not trapped in a stale field.
         window.focus(&self.body_focus);
+        self.state_inflight = true;
         let jobs = self.app.read_with(cx, |state, _| state.jobs());
         self.state_slot.start(
             &jobs,
             cx,
             move |_| backend.update_alias(&project, alias),
             move |panel, result, cx| {
-                let Some(editor) = panel.alias_editor.as_mut() else {
+                panel.state_inflight = false;
+                // Settle only the editor that issued this save. A later editor
+                // opened while this callback was queued keeps its text and
+                // saving flag instead of being cleared by a stale save.
+                let editor = panel
+                    .alias_editor
+                    .as_mut()
+                    .filter(|editor| editor.generation == generation);
+                let editor_project = editor.map(|editor| {
+                    editor.saving = false;
+                    editor.project_id.clone()
+                });
+                let Some(editor_project) = editor_project else {
+                    // The originating editor is gone; the snapshot still
+                    // belongs to this window, so apply it and keep the notice
+                    // tied to this save.
+                    if let Ok(Ok(snapshot)) = result {
+                        panel.adopt_snapshot(snapshot, cx);
+                    }
+                    cx.notify();
                     return;
                 };
-                editor.saving = false;
-                let editor_project = editor.project_id.clone();
                 match result {
                     Ok(Ok(snapshot)) => {
                         let cleared = snapshot
@@ -3982,6 +4125,37 @@ impl ProjectTreePanel {
         cx: &mut Context<Self>,
     ) {
         self.open_repository(project_id, repository_id, cx);
+    }
+
+    pub(super) fn state_inflight_for_test(&self) -> bool {
+        self.state_inflight
+    }
+
+    pub(super) fn notice_text_for_test(&self) -> Option<String> {
+        self.notice.as_ref().map(|notice| notice.text.clone())
+    }
+
+    pub(super) fn pending_open_repository_for_test(&self) -> Option<(String, String)> {
+        self.pending_open_repository.clone()
+    }
+
+    pub(super) fn alias_editor_generation_for_test(&self) -> Option<u64> {
+        self.alias_editor.as_ref().map(|editor| editor.generation)
+    }
+
+    pub(super) fn query_for_test(&self) -> &str {
+        &self.query
+    }
+
+    pub(super) fn scan_queue_len_for_test(&self) -> usize {
+        self.scan_queue.len()
+    }
+
+    pub(super) fn active_scan_project_for_test(&self) -> Option<String> {
+        self
+            .active_scan
+            .as_ref()
+            .map(|scan| scan.key.project_id.clone())
     }
 }
 
