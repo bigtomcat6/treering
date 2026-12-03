@@ -30,6 +30,7 @@ pub use project_tree::test_support as project_tree_test_support;
 /// service. Compiled out of production builds.
 #[cfg(any(test, feature = "test-support"))]
 static SERVICE_CREATIONS:AtomicUsize=AtomicUsize::new(0);
+static NEXT_SERVICE:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(1);
 /// Number of core services constructed in this process (test support only).
 #[cfg(any(test, feature = "test-support"))]
 pub fn service_creation_count()->usize {SERVICE_CREATIONS.load(Ordering::SeqCst)}
@@ -37,7 +38,7 @@ pub fn service_creation_count()->usize {SERVICE_CREATIONS.load(Ordering::SeqCst)
 #[cfg(any(test, feature = "test-support"))]
 pub fn reset_service_creation_count() {SERVICE_CREATIONS.store(0,Ordering::SeqCst);}
 
-pub struct Service {runner:Runner,pub(crate) action_reads:Runner,environment:DiscoveryEnv,session:Arc<Mutex<Session>>,pub(crate) tree:project_tree::TreeService,pub(crate) user_env:Mutex<Option<UserEnv>>,pub(crate) askpass:Mutex<Option<AskpassBroker>>,pub(crate) ops:OpRunner,pub(crate) notifier:Mutex<Option<Notifier>>,pub(crate) watch:Arc<Mutex<WatchGate>>,pub(crate) watcher:Mutex<Option<RepoWatcher>>,pub(crate) data_dir:Mutex<Option<PathBuf>>,pub(crate) settings:Mutex<Option<SettingsState>>,pub(crate) reviews:Mutex<Option<ReviewStore>>,pub(crate) repo_states:Mutex<Option<crate::repo_state::RepoStateStore>>,pub(crate) opener:Mutex<Option<Arc<dyn crate::opener::Opener>>>,pub(crate) save_picker:Mutex<Option<Arc<dyn crate::integrations::archive::SavePicker>>>,pub(crate) folder_picker:Mutex<Option<Arc<dyn FolderPicker>>>,pub(crate) terminal_base:Mutex<PathBuf>,pub(crate) background:Mutex<Option<Arc<dyn BackgroundLauncher>>>,pub(crate) clock:Arc<RwLock<Clock>>,pub(crate) env_source:Mutex<UserEnvSource>,pub(crate) avatars:Mutex<Option<Arc<AvatarService>>>}
+pub struct Service {instance:u64,runner:Runner,pub(crate) action_reads:Runner,environment:DiscoveryEnv,session:Arc<Mutex<Session>>,pub(crate) tree:project_tree::TreeService,pub(crate) user_env:Mutex<Option<UserEnv>>,pub(crate) askpass:Mutex<Option<AskpassBroker>>,pub(crate) ops:OpRunner,pub(crate) notifier:Mutex<Option<Notifier>>,pub(crate) watch:Arc<Mutex<WatchGate>>,pub(crate) watcher:Mutex<Option<RepoWatcher>>,pub(crate) data_dir:Mutex<Option<PathBuf>>,pub(crate) settings:Mutex<Option<SettingsState>>,pub(crate) reviews:Mutex<Option<ReviewStore>>,pub(crate) repo_states:Mutex<Option<crate::repo_state::RepoStateStore>>,pub(crate) opener:Mutex<Option<Arc<dyn crate::opener::Opener>>>,pub(crate) save_picker:Mutex<Option<Arc<dyn crate::integrations::archive::SavePicker>>>,pub(crate) folder_picker:Mutex<Option<Arc<dyn FolderPicker>>>,pub(crate) terminal_base:Mutex<PathBuf>,pub(crate) background:Mutex<Option<Arc<dyn BackgroundLauncher>>>,pub(crate) clock:Arc<RwLock<Clock>>,pub(crate) env_source:Mutex<UserEnvSource>,pub(crate) avatars:Mutex<Option<Arc<AvatarService>>>}
 pub struct OpenLease {session:Arc<Mutex<Session>>,pub(crate) owner:OpenOwner,project_id:String,repository_id:String,project_root:PathBuf,candidate_root:PathBuf,repo:Repo,consumed:AtomicBool}
 /// A validated open that has not changed the active repository yet.
 pub struct PreparedProjectOpen {lease:OpenLease, git:GitExec, repo:Repo, cancel:CancelToken}
@@ -52,7 +53,7 @@ impl Service {
     pub fn new(runner:Runner,environment:DiscoveryEnv)->Self {
         #[cfg(any(test, feature = "test-support"))]
         {let _=SERVICE_CREATIONS.fetch_add(1,Ordering::SeqCst);}
-        Self {runner,action_reads:Runner::new(),environment,session:Arc::new(Mutex::new(Session::new())),tree:project_tree::TreeService::new(),user_env:Mutex::new(None),askpass:Mutex::new(None),ops:OpRunner::new(),notifier:Mutex::new(None),watch:Arc::new(Mutex::new(WatchGate::new())),watcher:Mutex::new(None),data_dir:Mutex::new(None),settings:Mutex::new(None),reviews:Mutex::new(None),repo_states:Mutex::new(None),opener:Mutex::new(None),save_picker:Mutex::new(None),folder_picker:Mutex::new(None),terminal_base:Mutex::new(std::env::temp_dir()),background:Mutex::new(None),clock:Arc::new(RwLock::new(crate::store::system_clock())),env_source:Mutex::new(UserEnvSource::Fixed),avatars:Mutex::new(None)}}
+        Self {instance:NEXT_SERVICE.fetch_add(1,std::sync::atomic::Ordering::Relaxed),runner,action_reads:Runner::new(),environment,session:Arc::new(Mutex::new(Session::new())),tree:project_tree::TreeService::new(),user_env:Mutex::new(None),askpass:Mutex::new(None),ops:OpRunner::new(),notifier:Mutex::new(None),watch:Arc::new(Mutex::new(WatchGate::new())),watcher:Mutex::new(None),data_dir:Mutex::new(None),settings:Mutex::new(None),reviews:Mutex::new(None),repo_states:Mutex::new(None),opener:Mutex::new(None),save_picker:Mutex::new(None),folder_picker:Mutex::new(None),terminal_base:Mutex::new(std::env::temp_dir()),background:Mutex::new(None),clock:Arc::new(RwLock::new(crate::store::system_clock())),env_source:Mutex::new(UserEnvSource::Fixed),avatars:Mutex::new(None)}}
     pub fn set_opener(&self,opener:Arc<dyn crate::opener::Opener>) {
         *self.opener.lock().unwrap_or_else(|p|p.into_inner())=Some(opener);
     }

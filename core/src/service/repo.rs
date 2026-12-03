@@ -458,6 +458,101 @@ impl Service {
         attach(result, &request_id)
     }
 
+    /// One restore of the T16 view for `repo_id`. It reads through the existing
+    /// typed store parse without creating, quarantining, repairing or migrating
+    /// anything. A missing record is silent defaults; an invalid or unreadable
+    /// record is defaults plus a warning naming the reason.
+    ///
+    /// In a writable window this also captures the opaque T16-only save handle
+    /// from the same live binding. The handle is the only accepted save input:
+    /// it carries the originating service/store and the exact raw-root identity
+    /// captured here, so a pending view save can finish after the page switches
+    /// to another repository without weakening `update_repo_state`'s stale-ID
+    /// validation.
+    pub fn restore_repo_view(&self, req: GetRepoStateRequest) -> Result<RepoViewResult, AppError> {
+        let request_id = req.request_id.clone();
+        let result = (|| {
+            validate_id(&req.request_id, 64).map_err(|code| error(code, "请求标识不合法"))?;
+            let store_dir = self.data_dir()?;
+            // Resolve the key from the live binding exactly once, so a later
+            // page switch can never redirect this read to another repository.
+            let (git, repo, epoch) = self.state_repo_with_git(&req.repo_id)?;
+            let key = repo_key(&repo.root);
+            self.revalidate_state(&git, &repo, epoch)?;
+            let read_only = self.is_project_tree_read_only();
+            // The restore path never quarantines or rewrites: use the existing
+            // preserving read-only parser for both writable and browse-only
+            // windows. A writable window still gets the save handle below.
+            let (view, warnings) = {
+                let guard = self.repo_state_store()?;
+                match guard.as_ref() {
+                    Some(store) => store.restore_view_read_only(&key)?,
+                    None => {
+                        let store = crate::repo_state::RepoStateStore::open(&store_dir);
+                        store.restore_view_read_only(&key)?
+                    }
+                }
+            };
+            self.revalidate_state(&git, &repo, epoch)?;
+            if !self.same_state_repo(&req.repo_id, &repo.root) {
+                return Err(error(ErrorCode::StaleRequest, "仓库视图读取已过期"));
+            }
+            let identity = match std::fs::metadata(&repo.root) {
+                Ok(metadata) => (metadata.dev(), metadata.ino()),
+                Err(_) => return Err(error(ErrorCode::RepositoryChanged, "仓库根目录不可用")),
+            };
+            let handle = (!read_only).then(|| RepoViewSaveHandle {
+                service: self.instance,
+                store: store_dir,
+                root: repo.root.clone(),
+                key,
+                identity,
+            });
+            Ok(RepoViewResult { view, warnings, handle })
+        })();
+        attach(result, &request_id)
+    }
+
+    /// Save only the T16-owned fields through an opaque handle captured by a
+    /// live restore. The key and root identity cannot be supplied by the caller;
+    /// the handle carries both. The handle may finish a pending save after the
+    /// page moved to another repository, but only while this service still owns
+    /// the same data-directory writer lease and the captured root is unchanged.
+    pub fn save_repo_view(&self, req: UpdateRepoViewRequest) -> Result<RepoViewResult, AppError> {
+        let request_id = req.request_id.clone();
+        let result = (|| {
+            validate_id(&req.request_id, 64).map_err(|code| error(code, "请求标识不合法"))?;
+            let handle = &req.handle;
+            if handle.service != self.instance {
+                return Err(error(ErrorCode::StaleRequest, "仓库视图保存句柄已过期"));
+            }
+            let data_dir = self.data_dir()?;
+            if handle.store != data_dir || self.is_project_tree_read_only() {
+                return Err(AppError::new("", ErrorCode::ReadOnly, "仓库视图为只读", false));
+            }
+            if crate::review::repo_key(&handle.root) != handle.key {
+                return Err(error(ErrorCode::StaleRequest, "仓库视图保存句柄已过期"));
+            }
+            match std::fs::metadata(&handle.root) {
+                Ok(metadata) if (metadata.dev(), metadata.ino()) == handle.identity => {}
+                _ => return Err(error(ErrorCode::RepositoryChanged, "仓库根目录已替换")),
+            }
+            let (view, warnings) = {
+                let guard = self.repo_state_store()?;
+                let store = guard
+                    .as_ref()
+                    .ok_or_else(|| error(ErrorCode::NotConfigured, "数据目录未初始化"))?;
+                // The save's tests must see a stable root identity; revalidate
+                // happened before the handle was issued, and the lease check
+                // above binds this writer to the same store.
+                store.save_view(&handle.key, &req.patch)?
+            };
+            service_checkpoint(ServiceStage::RepoStateResolved);
+            Ok(RepoViewResult { view, warnings, handle: Some(handle.clone()) })
+        })();
+        attach(result, &request_id)
+    }
+
     pub fn update_repo_state(&self, req: UpdateRepoStateRequest) -> Result<RepoStateResult, AppError> {
         let request_id = req.request_id.clone();
         let result = (|| {

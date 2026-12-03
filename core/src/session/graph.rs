@@ -10,7 +10,7 @@ pub(crate) enum SelectionKind {All,Head,Branches}
 #[derive(Clone,Debug)]
 pub(crate) struct GraphFlags {pub(crate) kind:SelectionKind,pub(crate) selected:Vec<Vec<u8>>,pub(crate) globs:Vec<String>,pub(crate) reflog:bool}
 #[derive(Clone,Debug)]
-pub(crate) enum PendingSelection {All,Head,Branches{raw:Vec<Vec<u8>>,names:Vec<String>,globs:Vec<String>}}
+pub(crate) enum PendingSelection {All,Head,Branches{raw:Vec<Vec<u8>>,names:Vec<String>,globs:Vec<String>},SavedBranches{raw:Vec<Vec<u8>>,globs:Vec<String>}}
 #[derive(Debug)]
 pub(crate) enum GraphWork {
     Load {repo:Repo,selection:PendingSelection,options:GraphOptions},
@@ -93,6 +93,14 @@ impl Session {
         self.begin_graph_read(req,None,&[])
     }
     pub(crate) fn begin_graph_read(&mut self,req:&LoadGraphRequest,cancel:Option<&crate::exec::CancelToken>,retained_raw:&[Vec<u8>])->Result<(GraphLease,GraphWork),AppError> {
+        self.begin_graph_read_saved(req,cancel,retained_raw,&[])
+    }
+    /// Admit the one graph read that restores a saved view. `saved_raw` are
+    /// losslessly retained full ref identities from the repository view. They
+    /// are bounded and validated here, then matched against the fresh selectable
+    /// catalog inside this same read; they are never forwarded as Git
+    /// arguments, names or old query identifiers.
+    pub(crate) fn begin_graph_read_saved(&mut self,req:&LoadGraphRequest,cancel:Option<&crate::exec::CancelToken>,retained_raw:&[Vec<u8>],saved_raw:&[Vec<u8>])->Result<(GraphLease,GraphWork),AppError> {
         crate::exec::check_read_cancel(cancel)?;
         self.live()?;
         id(req.request_id(),64)?;
@@ -101,26 +109,46 @@ impl Session {
             LoadGraphRequest::Load {selection,options,count,..} => {
                 if *count==0||*count>100000 {return Err(error(ErrorCode::InvalidRequest,"Graph load count outside limits"));}
                 validate_options(options)?;
+                if !saved_raw.is_empty() {
+                    if saved_raw.len()>64 {return Err(error(ErrorCode::InvalidRequest,"Saved branch selection is too large"));}
+                    let mut seen=HashSet::new();
+                    for reference in saved_raw {
+                        if reference.is_empty()||reference.len()>1024||reference.iter().any(|byte|*byte==0)
+                            ||!reference.starts_with(b"refs/") {
+                            return Err(error(ErrorCode::InvalidRequest,"Saved branch selection contains an invalid reference"));
+                        }
+                        if !seen.insert(reference.clone()) {
+                            return Err(error(ErrorCode::InvalidRequest,"Saved branch selection contains a duplicate reference"));
+                        }
+                    }
+                    if !matches!(selection,GraphSelection::Branches{..}) {
+                        return Err(error(ErrorCode::InvalidRequest,"Saved branch selection requires a branch request"));
+                    }
+                }
                 let selection=match selection {
                     GraphSelection::All=>PendingSelection::All,
                     GraphSelection::Head=>PendingSelection::Head,
                     GraphSelection::Branches {ref_ids,names,globs} => {
                         for value in names.iter().chain(globs.iter()) {validate_token(value)?;}
-                        if ref_ids.is_empty()&&retained_raw.is_empty()&&names.is_empty()&&globs.is_empty() {return Err(error(ErrorCode::InvalidRequest,"Branch selection must not be empty"));}
-                        let mut raw=Vec::new();let mut seen=HashSet::new();
-                        if !ref_ids.is_empty()||!retained_raw.is_empty() {
-                            let q=self.graph.query.as_ref().ok_or_else(||error(ErrorCode::InvalidRef,"No current graph reference catalog"))?;
-                            for raw_name in retained_raw {
-                                if !q.ref_ids.contains_key(raw_name) {return Err(error(ErrorCode::InvalidRef,"Selected reference is no longer in this catalog"));}
-                                if seen.insert(raw_name.clone()) {raw.push(raw_name.clone());}
+                        if !saved_raw.is_empty() {
+                            PendingSelection::SavedBranches {raw:saved_raw.to_vec(),globs:globs.clone()}
+                        } else {
+                            if ref_ids.is_empty()&&retained_raw.is_empty()&&names.is_empty()&&globs.is_empty() {return Err(error(ErrorCode::InvalidRequest,"Branch selection must not be empty"));}
+                            let mut raw=Vec::new();let mut seen=HashSet::new();
+                            if !ref_ids.is_empty()||!retained_raw.is_empty() {
+                                let q=self.graph.query.as_ref().ok_or_else(||error(ErrorCode::InvalidRef,"No current graph reference catalog"))?;
+                                for raw_name in retained_raw {
+                                    if !q.ref_ids.contains_key(raw_name) {return Err(error(ErrorCode::InvalidRef,"Selected reference is no longer in this catalog"));}
+                                    if seen.insert(raw_name.clone()) {raw.push(raw_name.clone());}
+                                }
+                                for ref_id in ref_ids {
+                                    id(ref_id,128)?;
+                                    let (raw_name,_)=q.ref_ids.iter().find(|(_,value)|*value==ref_id).ok_or_else(||error(ErrorCode::InvalidRef,"Reference identifier is not in this catalog"))?;
+                                    if seen.insert(raw_name.clone()) {raw.push(raw_name.clone());}
+                                }
                             }
-                            for ref_id in ref_ids {
-                                id(ref_id,128)?;
-                                let (raw_name,_)=q.ref_ids.iter().find(|(_,value)|*value==ref_id).ok_or_else(||error(ErrorCode::InvalidRef,"Reference identifier is not in this catalog"))?;
-                                if seen.insert(raw_name.clone()) {raw.push(raw_name.clone());}
-                            }
+                            PendingSelection::Branches {raw,names:names.clone(),globs:globs.clone()}
                         }
-                        PendingSelection::Branches {raw,names:names.clone(),globs:globs.clone()}
                     },
                 };
                 let generation=next(self.graph.generation)?;

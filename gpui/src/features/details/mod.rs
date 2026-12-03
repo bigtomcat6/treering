@@ -397,6 +397,14 @@ impl DetailsPanel {
             FileView::Tree => FileView::List,
             FileView::List => FileView::Tree,
         };
+        let epoch = self.state.read_with(cx, |state, _| state.repo_epoch());
+        let file_view = match self.file_view {
+            FileView::Tree => treering_core::types::FileViewType::Tree,
+            FileView::List => treering_core::types::FileViewType::List,
+        };
+        self.state.update(cx, |state, cx| {
+            state.note_view_file_view(epoch, file_view, cx);
+        });
         self.queue_details_preferences(
             DetailsPatch {
                 file_view: Some(match self.file_view {
@@ -509,10 +517,18 @@ impl DetailsPanel {
         if self.preferences_busy || !details_patch_is_empty(&self.pending_preferences) {
             return;
         }
-        let details_preferences = self.state.read_with(cx, |state, _| state.preferences().details);
-        let file_view = match details_preferences.file_view {
-            treering_core::types::FileView::Tree => FileView::Tree,
-            treering_core::types::FileView::List => FileView::List,
+        let (details_preferences, repo_file_view) = self.state.read_with(cx, |state, _| {
+            (state.preferences().details, state.effective_file_view())
+        });
+        // The repository's saved file view wins; `Default` has already fallen
+        // back to the global preference in `effective_file_view`.
+        let file_view = match repo_file_view {
+            treering_core::types::FileViewType::Tree => FileView::Tree,
+            treering_core::types::FileViewType::List => FileView::List,
+            treering_core::types::FileViewType::Default => match details_preferences.file_view {
+                treering_core::types::FileView::Tree => FileView::Tree,
+                treering_core::types::FileView::List => FileView::List,
+            },
         };
         if file_view != self.file_view
             || details_preferences.compact_folders != self.compact_folders

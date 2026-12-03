@@ -61,6 +61,11 @@ impl GlobPattern {
     pub fn as_str(&self) -> &str {
         &self.text
     }
+
+    /// The exact `refs/`-qualified pattern sent to core.
+    pub fn wire(&self) -> &str {
+        &self.wire
+    }
 }
 
 /// Parse a user-entered glob. Empty and whitespace-only values are rejected so

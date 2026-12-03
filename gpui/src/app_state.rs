@@ -15,8 +15,9 @@ use treering_core::git::NativeRef;
 use treering_core::notice::Notice;
 use treering_core::service::PreparedProjectOpen;
 use treering_core::types::{
-    GraphOptions, GraphResult, GraphSelection, LoadGraphRequest, Preferences,
-    PreferencesPatch,
+    GetRepoStateRequest, GraphOptions, GraphResult, GraphSelection, LoadGraphRequest, Preferences,
+    PreferencesPatch, RepoViewResult, RepoViewSaveHandle, SavedBranchFilter, SavedFilterMode,
+    SavedRepoView, UpdateRepoViewRequest, ViewColumnWidths, ViewStatePatch, Warning,
 };
 
 use crate::data::{
@@ -226,8 +227,22 @@ pub struct AppState {
     graph_load_claim: Option<u64>,
     refresh_slot: JobSlot,
     refresh_task: Option<Task<()>>,
+    /// T16 per-repository view persistence. The slot map and its per-repo
+    /// debounce survive repository switches; only the active binding resets.
+    view_state: crate::view_state::ViewStateController,
+    /// The one serialized view save worker. A pending save for A can finish
+    /// through its captured handle after the page switches to B.
+    view_save_slot: JobSlot,
+    view_save_in_flight: Option<crate::view_state::ViewSaveJob>,
+    /// The effective view options a restore installed; used to keep preference
+    /// edits from silently dropping freshly restored repository overrides.
+    view_restored_options: Option<GraphOptions>,
     #[cfg(debug_assertions)]
     refresh_reads: u64,
+    #[cfg(debug_assertions)]
+    view_restores: u64,
+    #[cfg(debug_assertions)]
+    view_saves: u64,
     status: Option<StatusMessage>,
     status_epoch: u64,
     action_running: bool,
@@ -368,8 +383,16 @@ impl AppState {
             graph_load_claim: None,
             refresh_slot: JobSlot::default(),
             refresh_task: None,
+            view_state: crate::view_state::ViewStateController::default(),
+            view_save_slot: JobSlot::default(),
+            view_save_in_flight: None,
+            view_restored_options: None,
             #[cfg(debug_assertions)]
             refresh_reads: 0,
+            #[cfg(debug_assertions)]
+            view_restores: 0,
+            #[cfg(debug_assertions)]
+            view_saves: 0,
             status: None,
             status_epoch: 0,
             action_running: false,
@@ -391,6 +414,323 @@ impl AppState {
     /// owner.
     pub fn should_auto_load_projects(&self) -> bool {
         self.auto_load_projects
+    }
+
+    /// The effective T16 view for the current repository. Before the first
+    /// restore it is the defaults, never stale state from the previous repo.
+    pub fn repository_view(&self) -> SavedRepoView {
+        self.view_state.view()
+    }
+
+    pub fn view_epoch(&self) -> u64 {
+        self.view_state.view_epoch()
+    }
+
+    pub fn view_columns(&self) -> ViewColumnWidths {
+        self.view_state.columns()
+    }
+
+    /// A saved repository view has been adopted for the current binding.
+    pub fn has_restored_view(&self) -> bool {
+        self.view_state.is_restored()
+    }
+
+    /// Global preferences plus the current repository's restored overrides.
+    pub fn effective_graph_options(&self) -> GraphOptions {
+        if self.view_state.is_restored() {
+            self.view_state.view().graph_options(&self.preferences)
+        } else {
+            self.preferences.graph_options()
+        }
+    }
+
+    /// Per-repository file view wins over the global default; `Default` means
+    /// this repository has no override yet.
+    pub fn effective_file_view(&self) -> treering_core::types::FileViewType {
+        match self.view_state.file_view() {
+            treering_core::types::FileViewType::Default => match self.preferences.details.file_view {
+                treering_core::types::FileView::Tree => treering_core::types::FileViewType::Tree,
+                treering_core::types::FileView::List => treering_core::types::FileViewType::List,
+            },
+            value => value,
+        }
+    }
+
+    /// Whether the first read for this binding still must restore the saved
+    /// view. Only the graph view calls this, once per repository epoch.
+    pub(crate) fn begin_view_restore(&mut self) -> Option<ViewStatePatch> {
+        let patch = self.view_state.begin_restore(self.repo_epoch)?;
+        #[cfg(debug_assertions)]
+        {
+            self.view_restores = self.view_restores.wrapping_add(1);
+        }
+        Some(patch)
+    }
+
+    /// Publish one restored repository view and the page it produced only when
+    /// this is still the live repository epoch. The caller publishes the graph
+    /// page in the same `update`, so request, raw refs and page move together.
+    /// `filter` is the effective post-resolution filter: vanished refs have been
+    /// removed and an empty result has fallen back to all branches.
+    pub(crate) fn adopt_restored_view(
+        &mut self,
+        epoch: u64,
+        view: SavedRepoView,
+        handle: Option<RepoViewSaveHandle>,
+        options: GraphOptions,
+        filter: SavedBranchFilter,
+        warnings: Vec<Warning>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if epoch != self.repo_epoch {
+            return false;
+        }
+        let path = self.path.clone();
+        let label = self.repository_label();
+        let mut stored = view;
+        stored.branch_filter = filter.clone();
+        let Some(_) = self.view_state.adopt_restore(epoch, path, stored, handle, label) else {
+            return false;
+        };
+        let selection = match filter.mode {
+            SavedFilterMode::All => GraphSelectionRequest::All,
+            SavedFilterMode::Head => GraphSelectionRequest::Head,
+            SavedFilterMode::Branches => GraphSelectionRequest::Branches {
+                ref_ids: Vec::new(),
+                names: Vec::new(),
+                globs: filter.globs.clone(),
+            },
+        };
+        self.requested_raw_refs = if matches!(selection, GraphSelectionRequest::Branches { .. }) {
+            filter.refs.clone()
+        } else {
+            Vec::new()
+        };
+        self.graph_request = GraphRequest { selection, options: options.clone() };
+        self.graph_query.options = options.clone();
+        self.graph_query.branches = None;
+        self.view_restored_options = Some(options);
+        if !warnings.is_empty() {
+            let mut message = String::from("Saved repository view: ");
+            let mut first = true;
+            for warning in &warnings {
+                if !first {
+                    message.push(' ');
+                }
+                first = false;
+                message.push_str(&warning.message);
+            }
+            self.post_status(message, StatusTone::Info, cx);
+        }
+        // A pre-existing unsaved edit overlays the restore and still needs its
+        // one debounce; a clean restore never schedules a save.
+        if let Some((path, token)) = self.view_state.arm_active() {
+            self.schedule_view_debounce(path, token, cx);
+        }
+        cx.notify();
+        true
+    }
+
+    /// The first restore failed before any view was adopted. The one attempt is
+    /// still consumed for this binding, and the warning is attributed to it.
+    pub(crate) fn report_view_restore_failure(&mut self, epoch: u64, message: String, cx: &mut Context<Self>) {
+        if epoch != self.repo_epoch {
+            return;
+        }
+        self.post_status(
+            format!("Saved repository view could not be read: {message}. Using defaults."),
+            StatusTone::Info,
+            cx,
+        );
+    }
+
+    pub(crate) fn abandon_view_restore(&mut self, epoch: u64) {
+        self.view_state.abandon_restore(epoch);
+    }
+
+    /// A restore landed after the page moved away. Only the save capability
+    /// is retained with its own slot; no request, page or visible view changes.
+    pub(crate) fn capture_stale_view_restore(
+        &mut self,
+        _epoch: u64,
+        path: PathBuf,
+        _view: SavedRepoView,
+        handle: Option<RepoViewSaveHandle>,
+    ) {
+        self.view_state.capture_stale(path, handle);
+    }
+
+    /// Record one accepted branch filter change for the current repository.
+    pub fn note_view_filter(&mut self, filter: SavedBranchFilter, cx: &mut Context<Self>) {
+        self.note_view_patch(ViewStatePatch { branch_filter: Some(filter), ..ViewStatePatch::default() }, cx);
+    }
+
+    /// Record one accepted graph option field change and reload with the
+    /// effective options. The controller overlays the patch on the restored
+    /// view so a repository override is not lost to a global preference.
+    pub fn note_view_options(&mut self, patch: ViewStatePatch, cx: &mut Context<Self>) {
+        self.record_view_patch(patch, cx);
+        let options = self.effective_graph_options();
+        if options != self.graph_request.options {
+            self.graph_request.options = options.clone();
+            self.graph_query.options = options;
+            self.invalidate_request(cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    fn record_view_patch(&mut self, patch: ViewStatePatch, cx: &mut Context<Self>) -> bool {
+        let path = self.path.clone();
+        let label = self.repository_label();
+        let Some((token, has_handle)) =
+            self.view_state.note_edit(self.repo_epoch, path.clone(), label, patch)
+        else {
+            return false;
+        };
+        if has_handle {
+            self.schedule_view_debounce(path, token, cx);
+        } else {
+            // Read-only windows keep the in-memory value and never touch disk.
+            cx.notify();
+        }
+        true
+    }
+
+    /// Record one user column adjustment. `epoch` is captured by the graph
+    /// frame so a stale drag callback is refused before it can enqueue.
+    pub(crate) fn note_view_columns(&mut self, epoch: u64, columns: ViewColumnWidths, cx: &mut Context<Self>) -> bool {
+        if epoch != self.repo_epoch {
+            return false;
+        }
+        self.note_view_patch(ViewStatePatch { columns: Some(columns), ..ViewStatePatch::default() }, cx);
+        true
+    }
+
+    /// Record one user file-view change. Details keeps writing the legacy
+    /// global preference; the repository override is what a restart restores.
+    pub(crate) fn note_view_file_view(&mut self, epoch: u64, file_view: treering_core::types::FileViewType, cx: &mut Context<Self>) -> bool {
+        if epoch != self.repo_epoch {
+            return false;
+        }
+        self.note_view_patch(ViewStatePatch { file_view: Some(file_view), ..ViewStatePatch::default() }, cx);
+        true
+    }
+
+    fn note_view_patch(&mut self, patch: ViewStatePatch, cx: &mut Context<Self>) {
+        self.record_view_patch(patch, cx);
+    }
+
+    fn schedule_view_debounce(&mut self, path: PathBuf, token: u64, cx: &mut Context<Self>) {
+        let timer_path = path.clone();
+        let task = cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(crate::view_state::VIEW_SAVE_DEBOUNCE)
+                .await;
+            let _ = this.update(cx, |state, cx| {
+                state.view_debounce_fired(timer_path, token, cx)
+            });
+        });
+        self.view_state.set_timer_task(&path, task);
+    }
+
+    fn view_debounce_fired(&mut self, path: PathBuf, token: u64, cx: &mut Context<Self>) {
+        let fired = self.app_fired_token_matches(&path, token);
+        if !fired {
+            return;
+        }
+        let Some(job) = self.view_state.mark_timer_fired(path, token) else {
+            return;
+        };
+        if self.view_save_in_flight.is_some() {
+            self.view_state.queue_job(job);
+        } else {
+            self.start_view_save(job, cx);
+        }
+    }
+
+    fn app_fired_token_matches(&self, path: &Path, token: u64) -> bool {
+        // The controller is the source of truth: a timer whose token was
+        // replaced while it was waiting must not enqueue an older revision.
+        self.view_state.token_matches(path, token)
+    }
+
+    fn start_view_save(&mut self, job: crate::view_state::ViewSaveJob, cx: &mut Context<Self>) {
+        if self.view_save_in_flight.is_some() {
+            self.view_state.queue_job(job);
+            return;
+        }
+        let Some(session) = self.session.clone() else {
+            self.view_state.save_failed(&job);
+            return;
+        };
+        let service = session.service().clone();
+        let delivered = job.clone();
+        let request = UpdateRepoViewRequest {
+            request_id: "view-save".into(),
+            handle: job.handle.clone(),
+            patch: job.patch.clone(),
+        };
+        #[cfg(debug_assertions)]
+        {
+            self.view_saves = self.view_saves.wrapping_add(1);
+        }
+        self.view_save_in_flight = Some(job);
+        self.view_save_slot.start(
+            &self.jobs,
+            cx,
+            move |_| service.save_repo_view(request).map_err(|error| error.message),
+            move |state, result, cx| state.finish_view_save(delivered, result, cx),
+        );
+    }
+
+    fn finish_view_save(
+        &mut self,
+        job: crate::view_state::ViewSaveJob,
+        result: Result<Result<RepoViewResult, String>, JobError>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.view_save_in_flight.as_ref() != Some(&job) {
+            return;
+        }
+        self.view_save_in_flight = None;
+        match result {
+            Ok(Ok(saved)) => self.view_state.save_succeeded(&job, saved.view),
+            Ok(Err(message)) => {
+                self.view_state.save_failed(&job);
+                self.post_status(
+                    format!("View state for {} was not saved: {message}", job.label),
+                    StatusTone::Error,
+                    cx,
+                );
+            }
+            Err(JobError::Shutdown) => {}
+            Err(error) => {
+                let message = match error {
+                    JobError::Spawn(message) => message,
+                    JobError::Disconnected => "the background view worker disconnected".into(),
+                    JobError::Shutdown => unreachable!(),
+                };
+                self.view_state.save_failed(&job);
+                self.post_status(
+                    format!("View state for {} was not saved: {message}", job.label),
+                    StatusTone::Error,
+                    cx,
+                );
+            }
+        }
+        if let Some(next) = self.view_state.next_job() {
+            self.start_view_save(next, cx);
+        }
+        cx.notify();
+    }
+
+    fn repository_label(&self) -> String {
+        self.path
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| self.path.display().to_string())
     }
 
     /// The optional command-line project folder. The sidebar consumes it once.
@@ -631,7 +971,13 @@ impl AppState {
         });
         self.graph_revision = self.graph_revision.wrapping_add(1);
         self.graph_query.branches = None;
-        self.graph_request.selection = GraphSelectionRequest::All;
+        // A new repository starts from its own saved view; never carry the
+        // previous repository's filter, overrides or raw refs while loading.
+        self.graph_request = GraphRequest {
+            selection: GraphSelectionRequest::All,
+            options: self.preferences.graph_options(),
+        };
+        self.graph_query.options = self.graph_request.options.clone();
         self.requested_raw_refs.clear();
         self.graph = None;
         self.core_graph = None;
@@ -642,6 +988,10 @@ impl AppState {
         self.compare = None;
         self.more_slot.invalidate();
         self.reset_refresh_policy();
+        let path = self.path.clone();
+        let epoch = self.repo_epoch;
+        self.view_state.begin_repo(path, epoch);
+        self.view_restored_options = None;
         self.set_selected_target(None);
         cx.notify();
     }
@@ -659,7 +1009,11 @@ impl AppState {
         self.repo_epoch = self.repo_epoch.wrapping_add(1);
         self.graph_revision = self.graph_revision.wrapping_add(1);
         self.graph_query.branches = None;
-        self.graph_request.selection = GraphSelectionRequest::All;
+        self.graph_request = GraphRequest {
+            selection: GraphSelectionRequest::All,
+            options: self.preferences.graph_options(),
+        };
+        self.graph_query.options = self.graph_request.options.clone();
         self.requested_raw_refs.clear();
         self.graph = None;
         self.core_graph = None;
@@ -670,6 +1024,10 @@ impl AppState {
         self.compare = None;
         self.more_slot.invalidate();
         self.reset_refresh_policy();
+        let path = self.path.clone();
+        let epoch = self.repo_epoch;
+        self.view_state.begin_repo(path, epoch);
+        self.view_restored_options = None;
         self.set_selected_target(None);
         cx.notify();
     }
@@ -1475,7 +1833,8 @@ impl AppState {
         patch: PreferencesPatch,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
-        let before_options = self.preferences.graph_options();
+        let before_options = self.effective_graph_options();
+        let before_preferences = self.preferences.clone();
         let before_display = (
             self.preferences.rows.show_author,
             self.preferences.rows.show_date,
@@ -1497,9 +1856,13 @@ impl AppState {
         } else {
             self.preferences.apply_patch(&patch);
         }
-        let reload_graph = self.preferences.graph_options() != before_options;
+        if self.view_state.is_restored() {
+            let view_patch = preference_view_patch(&before_preferences, &self.preferences);
+            self.record_view_patch(view_patch, cx);
+        }
+        let reload_graph = self.effective_graph_options() != before_options;
         if reload_graph {
-            self.graph_request.options = self.preferences.graph_options();
+            self.graph_request.options = self.effective_graph_options();
             self.graph_query.options = self.graph_request.options.clone();
             self.preferences_epoch = self.preferences_epoch.wrapping_add(1);
             self.refresh_graph(cx);
@@ -1878,6 +2241,36 @@ impl AppState {
             });
         }));
     }
+}
+
+/// Translate the T16-owned preference fields that changed into one repository
+/// override patch. Only changed fields are included, so the latest stored
+/// record keeps every untouched owner's value.
+fn preference_view_patch(before: &Preferences, after: &Preferences) -> ViewStatePatch {
+    let mut patch = ViewStatePatch::default();
+    if before.timeline.commit_order != after.timeline.commit_order {
+        patch.commit_ordering = Some(match after.timeline.commit_order {
+            treering_core::types::CommitOrder::Date => treering_core::types::RepoCommitOrdering::Date,
+            treering_core::types::CommitOrder::AuthorDate => treering_core::types::RepoCommitOrdering::AuthorDate,
+            treering_core::types::CommitOrder::Topo => treering_core::types::RepoCommitOrdering::Topo,
+        });
+    }
+    let override_value = |enabled: bool| {
+        if enabled { treering_core::types::Override::Enabled } else { treering_core::types::Override::Disabled }
+    };
+    if before.rows.show_remote_branches != after.rows.show_remote_branches {
+        patch.show_remote_branches = Some(override_value(after.rows.show_remote_branches));
+    }
+    if before.rows.show_tags != after.rows.show_tags {
+        patch.show_tags = Some(override_value(after.rows.show_tags));
+    }
+    if before.rows.first_parent_only != after.rows.first_parent_only {
+        patch.only_follow_first_parent = Some(override_value(after.rows.first_parent_only));
+    }
+    if before.graph.show_stashes != after.graph.show_stashes {
+        patch.show_stashes = Some(override_value(after.graph.show_stashes));
+    }
+    patch
 }
 
 fn exact_ref_ids(

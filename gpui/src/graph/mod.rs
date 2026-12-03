@@ -30,9 +30,14 @@ use gpui::{
     rgb,
 };
 use treering_core::exec::CancelToken;
-use treering_core::types::{GraphResult, LoadGraphRequest};
+use treering_core::git::NativeRef;
+use treering_core::types::{
+    EffectiveSelection, GetRepoStateRequest, GraphOptions, GraphResult, LoadGraphRequest,
+    Preferences, RepoViewSaveHandle, SavedBranchFilter, SavedFilterMode, SavedRepoView,
+    ViewColumnWidths, Warning,
+};
 
-use crate::app_state::{AppState, RowTarget};
+use crate::app_state::{AppState, GraphRequest, GraphSelectionRequest, RowTarget};
 use crate::data::{
     DEFAULT_COMMIT_LIMIT, GraphQuery, LoadedGraph, RepoGraph, load_query_cancellable,
     repo_graph_from_result,
@@ -165,6 +170,65 @@ enum LoadState {
     Empty { message: String, is_error: bool },
 }
 
+/// One first-read restoration returned by the claimed session worker. The UI
+/// publishes this with the graph page so the effective request, raw refs and
+/// page all become visible under the same revision.
+struct RestoredView {
+    view: SavedRepoView,
+    handle: Option<RepoViewSaveHandle>,
+    options: GraphOptions,
+    filter: SavedBranchFilter,
+    warnings: Vec<Warning>,
+}
+
+struct LoadedPage {
+    loaded: LoadedGraph,
+    restored: Option<RestoredView>,
+}
+
+fn effective_filter(result: &GraphResult, refs: &[NativeRef]) -> SavedBranchFilter {
+    match &result.selection {
+        EffectiveSelection::All => SavedBranchFilter::default(),
+        EffectiveSelection::Head => SavedBranchFilter {
+            mode: SavedFilterMode::Head,
+            ..SavedBranchFilter::default()
+        },
+        EffectiveSelection::Branches { ref_ids, globs } => {
+            let mut raw = Vec::new();
+            for id in ref_ids {
+                if let Some((_, native)) = result
+                    .refs
+                    .iter()
+                    .zip(refs)
+                    .find(|(reference, _)| &reference.ref_id == id)
+                {
+                    raw.push(native.raw_name.clone());
+                }
+            }
+            SavedBranchFilter {
+                mode: SavedFilterMode::Branches,
+                refs: raw,
+                globs: globs.clone(),
+            }
+        }
+    }
+}
+
+fn request_filter(request: &GraphRequest, raw_refs: &[Vec<u8>]) -> SavedBranchFilter {
+    match &request.selection {
+        GraphSelectionRequest::All => SavedBranchFilter::default(),
+        GraphSelectionRequest::Head => SavedBranchFilter {
+            mode: SavedFilterMode::Head,
+            ..SavedBranchFilter::default()
+        },
+        GraphSelectionRequest::Branches { globs, .. } => SavedBranchFilter {
+            mode: SavedFilterMode::Branches,
+            refs: raw_refs.to_vec(),
+            globs: globs.clone(),
+        },
+    }
+}
+
 /// Widths of the right-aligned author, date and hash columns. They live in the
 /// graph view only; per-repository persistence is a later task.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -181,6 +245,26 @@ impl Default for ColumnWidths {
             date: 118.0,
             hash: 90.0,
         }
+    }
+}
+
+fn columns_from_saved(widths: ViewColumnWidths) -> ColumnWidths {
+    let width = |value: u16| f32::from(value);
+    ColumnWidths {
+        author: width(widths.author),
+        date: width(widths.date),
+        hash: width(widths.hash),
+    }
+}
+
+fn saved_columns(columns: ColumnWidths) -> ViewColumnWidths {
+    let width = |value: f32| {
+        value.round().clamp(ColumnWidths::MIN, ColumnWidths::MAX) as u16
+    };
+    ViewColumnWidths {
+        author: width(columns.author),
+        date: width(columns.date),
+        hash: width(columns.hash),
     }
 }
 
@@ -364,7 +448,7 @@ impl GraphView {
     fn start_load(&mut self, revision: u64, cx: &mut Context<Self>) {
         self.load.invalidate();
         self.load_generation = self.load_generation.wrapping_add(1);
-        let (path, query, label, session, repo, request, raw_refs, repo_epoch) =
+        let (path, query, label, session, repo, request, raw_refs, repo_epoch, preferences) =
             self.app.read_with(cx, |state, _| {
                 (
                     state.requested_path().to_path_buf(),
@@ -375,6 +459,7 @@ impl GraphView {
                     state.graph_request().clone(),
                     state.requested_raw_refs().to_vec(),
                     state.repo_epoch(),
+                    state.preferences(),
                 )
             });
         // Claim the read through the T6 owner. `None` means this revision has
@@ -398,31 +483,134 @@ impl GraphView {
         let state = self.app.clone();
         let jobs = self.app.read_with(cx, |state, _| state.jobs());
         if let (Some(session), Some(repo)) = (session, repo) {
-            let first_parent = request.options.first_parent;
+            // The first read for a repository binding restores the saved view
+            // in this claimed session slot, before the graph read. A clean
+            // restore schedules no save; only an overlay of older unsaved edits
+            // is rescheduled by AppState. This is not a seed read: exactly one
+            // graph read follows.
+            let restore = self
+                .app
+                .update(cx, |state, _| state.begin_view_restore());
+            let restoring = restore.is_some();
+            let restore_path = path.clone();
             let path_label = label.clone();
             let repo_id = repo.repo_id.clone();
+            let preferences = preferences.clone();
+            let request_first_parent = request.options.first_parent;
             self.load.start(
                 &jobs,
                 cx,
                 move |cancel| {
-                    let mut selection = request.selection.to_core();
-                    if !raw_refs.is_empty()
-                        && let treering_core::types::GraphSelection::Branches { ref_ids, .. } =
-                            &mut selection
-                    {
-                        ref_ids.clear(); // the worker rebinds exact retained bytes against the current catalog
-                    }
-                    let result = session.service().load_graph_for_retained_refs(
-                        LoadGraphRequest::Load {
-                            request_id: "graph-load".into(),
+                    let mut warnings = Vec::new();
+                    let mut restored: Option<RestoredView> = None;
+                    match restore {
+                        Some(overlay) => match session.service().restore_repo_view(GetRepoStateRequest {
+                            request_id: "graph-view-restore".into(),
                             repo_id: repo_id.clone(),
-                            selection,
-                            options: request.options,
-                            count,
+                        }) {
+                            Ok(result) => {
+                                let mut view = result.view;
+                                view.apply_patch(&overlay);
+                                let options = view.graph_options(&preferences);
+                                let filter = view.branch_filter.clone();
+                                warnings.extend(result.warnings);
+                                restored = Some(RestoredView {
+                                    view,
+                                    handle: result.handle,
+                                    options,
+                                    filter,
+                                    warnings: Vec::new(),
+                                });
+                            }
+                            Err(error) => warnings.push(Warning {
+                                code: "viewRestoreFailed".into(),
+                                message: format!(
+                                    "保存的仓库视图无法读取（{}），已使用默认值。",
+                                    error.message
+                                ),
+                            }),
                         },
-                        &raw_refs,
-                        cancel,
-                    )?;
+                        None => {}
+                    }
+                    let (selection, saved_raw, options, first_parent, restore_warnings) = match &restored {
+                        Some(restored) => {
+                            let filter = restored.filter.clone();
+                            let selection = if matches!(filter.mode, SavedFilterMode::Branches)
+                                && filter.refs.is_empty()
+                                && filter.globs.is_empty()
+                            {
+                                GraphSelectionRequest::All
+                            } else {
+                                match filter.mode {
+                                    SavedFilterMode::All => GraphSelectionRequest::All,
+                                    SavedFilterMode::Head => GraphSelectionRequest::Head,
+                                    SavedFilterMode::Branches => GraphSelectionRequest::Branches {
+                                        ref_ids: Vec::new(),
+                                        names: Vec::new(),
+                                        globs: filter.globs.clone(),
+                                    },
+                                }
+                            };
+                            let saved_raw = if matches!(filter.mode, SavedFilterMode::Branches) {
+                                filter.refs.clone()
+                            } else {
+                                Vec::new()
+                            };
+                            (
+                                selection.to_core(),
+                                saved_raw,
+                                restored.options.clone(),
+                                restored.options.first_parent,
+                                restored.warnings.clone(),
+                            )
+                        }
+                        None => {
+                            let mut selection = request.selection.to_core();
+                            if !raw_refs.is_empty()
+                                && let treering_core::types::GraphSelection::Branches { ref_ids, .. } =
+                                    &mut selection
+                            {
+                                ref_ids.clear(); // the worker rebinds exact retained bytes against the current catalog
+                            }
+                            (
+                                selection,
+                                raw_refs.clone(),
+                                request.options.clone(),
+                                request_first_parent,
+                                warnings,
+                            )
+                        }
+                    };
+                    // Never forward saved bytes as Git arguments: the selection
+                    // only carries bounded glob patterns and the exact raw
+                    // identities are resolved by core against the fresh catalog
+                    // in this same read.
+                    let selection = match selection {
+                        treering_core::types::GraphSelection::Branches { globs, .. } => {
+                            treering_core::types::GraphSelection::Branches {
+                                ref_ids: Vec::new(),
+                                names: Vec::new(),
+                                globs,
+                            }
+                        }
+                        other => other,
+                    };
+                    let request = LoadGraphRequest::Load {
+                        request_id: "graph-load".into(),
+                        repo_id: repo_id.clone(),
+                        selection,
+                        options,
+                        count,
+                    };
+                    let result = if restoring {
+                        session
+                            .service()
+                            .load_graph_for_saved_refs(request, &saved_raw, cancel)?
+                    } else {
+                        session
+                            .service()
+                            .load_graph_for_retained_refs(request, &raw_refs, cancel)?
+                    };
                     let refs = session.retained_native_refs(&repo_id, &result.query_id)?;
                     let view = repo_graph_from_result(&result, &refs, &path_label, first_parent)
                         .map_err(|error| {
@@ -433,28 +621,86 @@ impl GraphView {
                                 false,
                             )
                         })?;
-                    Ok::<_, treering_core::types::AppError>(LoadedGraph {
-                        view,
-                        result: Arc::new(result),
-                        native_refs: refs,
+                    let mut all_warnings = restore_warnings;
+                    all_warnings.extend(result.warnings.iter().filter(|warning| {
+                        warning.code == "viewBranchMissing" || warning.code == "viewFilterEmpty"
+                    }).cloned());
+                    let effective = restored.map(|restored| RestoredView {
+                        view: restored.view,
+                        handle: restored.handle,
+                        options: restored.options,
+                        filter: effective_filter(&result, &refs),
+                        warnings: all_warnings,
+                    });
+                    Ok::<_, treering_core::types::AppError>(LoadedPage {
+                        loaded: LoadedGraph {
+                            view,
+                            result: Arc::new(result),
+                            native_refs: refs,
+                        },
+                        restored: effective,
                     })
                 },
                 move |view, result, cx| {
                     let live = state
                         .read_with(cx, |state, _| (state.graph_revision(), state.repo_epoch()));
-                    if live != (revision, repo_epoch) {
-                        return;
-                    }
                     match result {
-                        Ok(Ok(loaded)) => {
-                            perf_trace::content_ready(loaded.view.commits.len());
+                        Ok(Ok(page)) => {
+                            if live != (revision, repo_epoch) {
+                                // A restore may have finished after the page
+                                // switched away. Keep its handle with the
+                                // original slot so pending saves can finish.
+                                if let Some(restored) = page.restored {
+                                    let path = restore_path.clone();
+                                    state.update(cx, |state, _| {
+                                        state.capture_stale_view_restore(
+                                            repo_epoch,
+                                            path,
+                                            restored.view,
+                                            restored.handle,
+                                        );
+                                    });
+                                }
+                                return;
+                            }
+                            let restored = page.restored;
+                            let mut adopted = false;
+                            if let Some(restored) = restored {
+                                adopted = state.update(cx, |state, cx| {
+                                    state.adopt_restored_view(
+                                        repo_epoch,
+                                        restored.view,
+                                        restored.handle,
+                                        restored.options,
+                                        restored.filter,
+                                        restored.warnings,
+                                        cx,
+                                    )
+                                });
+                                if !adopted {
+                                    return;
+                                }
+                            }
+                            perf_trace::content_ready(page.loaded.view.commits.len());
                             state.update(cx, |state, cx| {
-                                state.publish_session_graph(revision, loaded, cx);
+                                state.publish_session_graph(revision, page.loaded, cx);
                             });
                             view.sync_from_state(state.clone(), cx);
+                            if adopted {
+                                view.apply_view_columns(cx);
+                            }
                             view.start_perf_scroll_if_requested(cx);
                         }
-                        Ok(Err(error)) => view.fail_load(label.clone(), error.message, cx),
+                        Ok(Err(error)) => {
+                            if live == (revision, repo_epoch) && restoring {
+                                let message = error.message.clone();
+                                state.update(cx, |state, cx| {
+                                    state.report_view_restore_failure(repo_epoch, message.clone(), cx);
+                                    state.abandon_view_restore(repo_epoch);
+                                });
+                            }
+                            view.fail_load(label.clone(), error.message, cx)
+                        }
                         Err(JobError::Spawn(error)) => view.fail_load(label.clone(), error, cx),
                         Err(JobError::Disconnected) => view.fail_load(
                             label.clone(),
@@ -551,6 +797,7 @@ impl GraphView {
             loading_more,
             limit_reached,
             session_present,
+            saved_views,
         ) = state.read_with(cx, |state, _| {
             (
                 state.graph_revision(),
@@ -568,9 +815,16 @@ impl GraphView {
                 state.loading_more(),
                 state.limit_reached(),
                 state.session().is_some(),
+                state.view_columns(),
             )
         });
         let mut changed = false;
+        if repo_epoch != self.repo_epoch {
+            // A repository switch starts from its own (not the previous
+            // repository's) column widths. A restore adopts the saved widths
+            // when its first page lands.
+            self.columns = columns_from_saved(saved_views);
+        }
         let options = row_options(&preferences);
         if options != self.row_options || preferences.paging.auto_load != self.auto_load {
             self.row_options = options;
@@ -980,6 +1234,23 @@ impl GraphView {
         self.columns
     }
 
+    /// Adopt the restored per-repository column widths after a first read.
+    fn apply_view_columns(&mut self, cx: &mut Context<Self>) {
+        let widths = self.app.read_with(cx, |state, _| state.view_columns());
+        let columns = columns_from_saved(widths);
+        if columns != self.columns {
+            self.columns = columns;
+            cx.notify();
+        }
+    }
+
+    fn commit_columns(&mut self, cx: &mut Context<Self>) {
+        let epoch = self.repo_epoch;
+        let widths = saved_columns(self.columns);
+        self.app
+            .update(cx, |state, cx| state.note_view_columns(epoch, widths, cx));
+    }
+
     /// Select one display row through the same revision-stamped path as a
     /// click. Used by keyboard handling and tests.
     pub fn select_display_row(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -1337,11 +1608,13 @@ impl GraphView {
     /// adjustments: set one column's width within the same bounds as a drag.
     pub fn set_column_width(&mut self, column: Column, width: f32, cx: &mut Context<Self>) {
         self.columns.set(column, width);
+        self.commit_columns(cx);
         cx.notify();
     }
 
     fn on_mouse_up(&mut self, _event: &MouseUpEvent, _window: &mut Window, cx: &mut Context<Self>) {
         if self.drag.take().is_some() {
+            self.commit_columns(cx);
             cx.notify();
         }
     }
