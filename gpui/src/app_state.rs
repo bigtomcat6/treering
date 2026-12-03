@@ -495,6 +495,11 @@ impl AppState {
         let selection = match filter.mode {
             SavedFilterMode::All => GraphSelectionRequest::All,
             SavedFilterMode::Head => GraphSelectionRequest::Head,
+            SavedFilterMode::Branches if filter.refs.is_empty() && filter.globs.is_empty() => {
+                // A malformed record can carry a branch mode with no criteria.
+                // Never send that empty request to core.
+                GraphSelectionRequest::All
+            }
             SavedFilterMode::Branches => GraphSelectionRequest::Branches {
                 ref_ids: Vec::new(),
                 names: Vec::new(),

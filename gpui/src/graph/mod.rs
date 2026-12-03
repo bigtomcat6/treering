@@ -200,10 +200,14 @@ fn effective_filter(result: &GraphResult, refs: &[NativeRef]) -> SavedBranchFilt
                     raw.push(native.raw_name.clone());
                 }
             }
-            SavedBranchFilter {
-                mode: SavedFilterMode::Branches,
-                refs: raw,
-                globs: globs.clone(),
+            if raw.is_empty() && globs.is_empty() {
+                SavedBranchFilter::default()
+            } else {
+                SavedBranchFilter {
+                    mode: SavedFilterMode::Branches,
+                    refs: raw,
+                    globs: globs.clone(),
+                }
             }
         }
     }
