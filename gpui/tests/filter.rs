@@ -436,6 +436,8 @@ fn glob_validation_accepts_branch_patterns_and_rejects_malformed_input() {
         "/leading-slash",
         "trailing/",
         "double//slash",
+        "refs/heads/.",
+        "refs/remotes/..",
     ] {
         assert!(parse_glob(invalid).is_err(), "{invalid:?} must be rejected");
     }

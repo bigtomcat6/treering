@@ -130,20 +130,23 @@ pub fn parse_glob(input: &str) -> Result<GlobPattern, String> {
             _ => {}
         }
     }
-    if value.starts_with('/')
-        || value.ends_with('/')
-        || value.contains("//")
-        || matches!(value, "." | "..")
+    let without_refs = value.strip_prefix("refs/").unwrap_or(value);
+    let branch_relative = ["heads/", "remotes/", "tags/"]
+        .iter()
+        .find_map(|prefix| without_refs.strip_prefix(*prefix));
+    let branch = branch_relative.unwrap_or(value);
+    if branch.is_empty()
+        || branch.starts_with('/')
+        || branch.ends_with('/')
+        || branch.contains("//")
+        || matches!(branch, "." | "..")
     {
         return Err("Enter a branch name or a pattern such as release/*".into());
     }
     // Git's --glob adds only `refs/`; an unqualified picker pattern means local branches.
     let wire = if value.starts_with("refs/") {
         value.to_owned()
-    } else if ["heads/", "remotes/", "tags/"]
-        .iter()
-        .any(|prefix| value.starts_with(*prefix))
-    {
+    } else if branch_relative.is_some() {
         format!("refs/{value}")
     } else {
         format!("refs/heads/{value}")
