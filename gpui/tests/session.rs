@@ -348,19 +348,36 @@ fn t5_action_intents_reach_existing_dialog_without_implicit_consent(cx: &mut Tes
         cx.simulate_click(bounds.center(), Modifiers::none());
         cx.run_until_parked();
     };
-    for (needs_dialog, action) in [
-        (false, Action::ResetBranch { oid: parent.clone(), mode: ResetMode::Hard }),
-        (true, Action::CreateBranch { name: "prefilled".into(), target_oid: parent.clone(), checkout: false, force: false }),
+    // gpui's test-support `debug_bounds` map is append-only, so a dialog selector
+    // painted for an earlier intent stays visible after it closes. Gate each
+    // intent on the dialog title unique to it, then paint once so the clicks
+    // below use this dialog's hitboxes rather than the previous frame.
+    for (needs_dialog, action, dialog_selector) in [
+        (
+            false,
+            Action::ResetBranch { oid: parent.clone(), mode: ResetMode::Hard },
+            "treering-action-title-重置当前分支",
+        ),
+        (
+            true,
+            Action::CreateBranch { name: "prefilled".into(), target_oid: parent.clone(), checkout: false, force: false },
+            "treering-action-title-创建分支",
+        ),
     ] {
         let intent = state.read_with(cx, |s, _| request(s, needs_dialog, action));
         assert!(state.update(cx, |s, cx| s.request_action(intent, cx)));
         let deadline = Instant::now() + Duration::from_secs(3);
-        while cx.debug_bounds("treering-action-dialog").is_none() {
+        while cx.debug_bounds(dialog_selector).is_none() {
             assert!(Instant::now() < deadline, "the actions owner did not show the required dialog");
             cx.executor().advance_clock(Duration::from_millis(20));
             cx.run_until_parked();
             std::thread::sleep(Duration::from_millis(1));
         }
+        // One more paint cycle makes the title/hitbox frame current.
+        cx.executor().advance_clock(Duration::from_millis(20));
+        cx.run_until_parked();
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
         assert_eq!(git(&repo, &temp.0, &["rev-parse", "HEAD"]), head);
         assert_eq!(git(&repo, &temp.0, &["branch", "--list", "prefilled"]), "");
         click(cx, "treering-action-submit");

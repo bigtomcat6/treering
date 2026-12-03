@@ -560,11 +560,13 @@ fn reset_file_literal_pathspec() {
     assert_eq!(read(&t, b"a.txt"), b"dirty\n");
     assert_eq!(read(&t, b"*.txt"), b"committed\n");
     assert_eq!(plain.status, ChangeFileStatus::M);
-    let checkouts = recorded_argvs(&log).into_iter().filter(|argv| has_arg(argv, "checkout")).collect::<Vec<_>>();
-    assert_eq!(checkouts.len(), 2, "reset_file must run one checkout per action: {checkouts:?}");
+    let checkouts = recorded_argvs(&log).into_iter().filter(|argv| has_arg(argv, "restore")).collect::<Vec<_>>();
+    assert_eq!(checkouts.len(), 2, "reset_file must run one restore per action: {checkouts:?}");
     for argv in &checkouts {
         assert_eq!(argv[0].to_str(), Some("--no-pager"), "{argv:?}");
         assert_eq!(argv[1].to_str(), Some("--literal-pathspecs"), "reset_file must keep literal pathspecs: {argv:?}");
+        assert!(has_arg(argv, "--worktree"), "reset_file must be worktree-only: {argv:?}");
+        assert!(!has_arg(argv, "--index") && !has_arg(argv, "--staged"), "reset_file must never restore the index: {argv:?}");
         assert!(has_arg(argv, "--"), "reset_file must separate the pathspec: {argv:?}");
     }
 }
@@ -607,4 +609,306 @@ fn graph_query_supports_sp1_actions() {
     let checked = f.run_on_graph(Action::CheckoutBranch { ref_id: feature, pull_afterwards: None }).unwrap();
     assert_eq!(checked.status, ActionStatus::Succeeded);
     assert_eq!(t.git(&["symbolic-ref", "HEAD"]), "refs/heads/feature");
+}
+
+fn confirmed_request(f: &ActionFixture, action: Action) -> RunActionRequest {
+    RunActionRequest {
+        request_id: "confirmed".into(),
+        repo_id: f.repo.repo_id.clone(),
+        query_id: f.graph.as_ref().expect("graph query").query_id.clone(),
+        action,
+    }
+}
+
+#[test]
+fn confirmed_workspace_identity_refuses_a_post_consent_edit() {
+    let t = TestRepo::new(ObjectFormat::Sha1);
+    t.write(b"a", b"base\n");
+    t.commit("base");
+    t.write(b"a", b"staged\n");
+    t.git(&["add", "a"]);
+    let f = ActionFixture::open_graph(&t);
+    let workspace = f
+        .service
+        .capture_workspace_identity(&f.repo.repo_id, &f.graph.as_ref().unwrap().query_id, None)
+        .unwrap();
+    // An external writer changes the index after consent was captured.
+    t.write(b"a", b"outside\n");
+    t.git(&["add", "a"]);
+    let error = f
+        .service
+        .run_confirmed_action_workspace(
+            confirmed_request(&f, Action::ResetUncommitted { mode: UncommittedResetMode::Mixed }),
+            treering_core::exec::CancelToken::new(),
+            Some(workspace),
+        )
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::RepositoryChanged, "{}", error.message);
+    assert_eq!(t.git(&["show", ":a"]), "outside", "the refused reset must not touch the index");
+    assert_eq!(t.git(&["status", "--porcelain"]), "M  a");
+}
+
+#[test]
+fn confirmed_file_reset_refuses_a_changed_index_or_worktree() {
+    let t = TestRepo::new(ObjectFormat::Sha1);
+    t.write(b"m", b"one\n");
+    t.commit("base");
+    t.write(b"m", b"two\n");
+    let target = t.commit("change");
+    let f = ActionFixture::open_graph(&t);
+    let changes = details(&f, &f.graph.as_ref().unwrap().query_id, ChangeTarget::Commit { oid: target.clone() });
+    let file = find_file(&changes, "m");
+    let workspace = f
+        .service
+        .capture_workspace_identity(
+            &f.repo.repo_id,
+            &f.graph.as_ref().unwrap().query_id,
+            Some((&changes.details_id, &file.file_id)),
+        )
+        .unwrap();
+    let request = confirmed_request(
+        &f,
+        Action::ResetFileToRevision { details_id: changes.details_id.clone(), file_id: file.file_id.clone() },
+    );
+    // Staging a different version after consent must stop the reset; a
+    // worktree-only restore would otherwise look successful while the user's
+    // staged state changed underneath the confirmation.
+    t.write(b"m", b"staged-later\n");
+    t.git(&["add", "m"]);
+    let error = f
+        .service
+        .run_confirmed_action_workspace(
+            request.clone(),
+            treering_core::exec::CancelToken::new(),
+            Some(workspace),
+        )
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::RepositoryChanged, "{}", error.message);
+    assert_eq!(t.git(&["show", ":m"]), "staged-later", "the index must be untouched");
+
+    // A fresh capture succeeds and preserves the newly staged entry while
+    // restoring only the worktree to the commit version.
+    let workspace = f
+        .service
+        .capture_workspace_identity(
+            &f.repo.repo_id,
+            &f.graph.as_ref().unwrap().query_id,
+            Some((&changes.details_id, &file.file_id)),
+        )
+        .unwrap();
+    let result = f
+        .service
+        .run_confirmed_action_workspace(
+            request,
+            treering_core::exec::CancelToken::new(),
+            Some(workspace),
+        )
+        .unwrap();
+    assert_eq!(result.status, ActionStatus::Succeeded, "{:?}", result.steps);
+    assert_eq!(read(&t, b"m"), b"two\n");
+    assert_eq!(t.git(&["show", ":m"]), "staged-later", "staged entries survive a worktree-only restore");
+}
+
+#[test]
+fn confirmed_hard_reset_refuses_an_edit_with_the_same_status() {
+    let t = TestRepo::new(ObjectFormat::Sha1);
+    t.write(b"a", b"base\n");
+    t.commit("base");
+    t.write(b"a", b"first edit\n");
+    let f = ActionFixture::open_graph(&t);
+    let workspace = f
+        .service
+        .capture_workspace_identity(&f.repo.repo_id, &f.graph.as_ref().unwrap().query_id, None)
+        .unwrap();
+    // The file is already reported as modified; changing it again leaves the
+    // coarse porcelain status (` M a`) byte-for-byte identical.
+    t.write(b"a", b"second edit\n");
+    assert_eq!(t.git(&["status", "--porcelain"]), " M a");
+    let error = f
+        .service
+        .run_confirmed_action_workspace(
+            confirmed_request(&f, Action::ResetUncommitted { mode: UncommittedResetMode::Hard }),
+            treering_core::exec::CancelToken::new(),
+            Some(workspace),
+        )
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::RepositoryChanged, "{}", error.message);
+    assert_eq!(read(&t, b"a"), b"second edit\n", "the refused hard reset must not touch the worktree");
+}
+
+#[test]
+fn confirmed_hard_resets_leave_ignored_destination_obstructions_intact() {
+    for mode in ["branch", "uncommitted"] {
+        for obstruction in ["ignored", "parent", "parent/file/local"] {
+            let t = TestRepo::new(ObjectFormat::Sha1);
+            t.write(b".gitignore", b"/ignored\n/parent\n");
+            let base = t.commit("base");
+            t.write(b"ignored", b"tracked in target\n");
+            t.write(b"parent/file", b"tracked in target\n");
+            t.git(&["add", "--force", "ignored", "parent/file"]);
+            let target = t.commit("target");
+            let action = if mode == "branch" {
+                t.git(&["branch", "retain-target", &target]);
+                t.git(&["reset", "--hard", &base]);
+                Action::ResetBranch { oid: target, mode: ResetMode::Hard }
+            } else {
+                t.git(&["rm", "ignored", "parent/file"]);
+                Action::ResetUncommitted { mode: UncommittedResetMode::Hard }
+            };
+            let head = t.oid("HEAD");
+            let f = ActionFixture::open_graph(&t);
+            let workspace = f.service.capture_workspace_identity(&f.repo.repo_id, &f.graph.as_ref().unwrap().query_id, None).unwrap();
+            let status = t.git(&["status", "--porcelain"]);
+            let index = t.git(&["ls-files", "--stage"]);
+            // Introduce a file at a destination/ancestor, or a directory where
+            // Git needs to write a file. None are visible to ordinary status.
+            t.write(obstruction.as_bytes(), b"local bytes\n");
+            assert_eq!(t.git(&["status", "--porcelain"]), status);
+            let result = f.service.run_confirmed_action_workspace(
+                confirmed_request(&f, action), treering_core::exec::CancelToken::new(), Some(workspace),
+            );
+            assert_eq!(t.oid("HEAD"), head, "{mode}, {obstruction}");
+            assert_eq!(t.git(&["ls-files", "--stage"]), index, "{mode}, {obstruction}");
+            assert_eq!(read(&t, obstruction.as_bytes()), b"local bytes\n");
+            let error = result.unwrap_err();
+            // A branch reset has no status-visible path at these ignored
+            // destinations, so the destination check names the obstruction.
+            // An uncommitted reset already bound the deleted paths by content;
+            // recreating them under the same status is a workspace change.
+            let expected = match (mode, obstruction) {
+                ("uncommitted", "ignored" | "parent/file/local") => ErrorCode::RepositoryChanged,
+                _ => ErrorCode::InvalidFile,
+            };
+            assert_eq!(error.code, expected);
+        }
+    }
+}
+
+#[test]
+fn file_reset_refuses_an_ignored_directory_at_the_destination() {
+    let t = TestRepo::new(ObjectFormat::Sha1);
+    t.write(b".gitignore", b"/m/local\n");
+    t.write(b"m", b"base\n");
+    t.commit("base");
+    t.write(b"m", b"target\n");
+    let target = t.commit("change");
+    t.write(b"m", b"staged\n");
+    t.git(&["add", "m"]);
+    std::fs::remove_file(t.root.join("m")).unwrap();
+    t.write(b"m/local", b"local bytes\n");
+    let f = ActionFixture::open_graph(&t);
+    let query_id = &f.graph.as_ref().unwrap().query_id;
+    let changes = details(&f, query_id, ChangeTarget::Commit { oid: target });
+    let file = find_file(&changes, "m");
+    let capture = f.service.capture_workspace_identity(&f.repo.repo_id, query_id, Some((&changes.details_id, &file.file_id)));
+    let result = f.run_on_graph(Action::ResetFileToRevision { details_id: changes.details_id.clone(), file_id: file.file_id.clone() });
+    assert_eq!(t.git(&["show", ":m"]), "staged");
+    assert_eq!(read(&t, b"m/local"), b"local bytes\n");
+    assert_eq!(capture.unwrap_err().code, ErrorCode::InvalidFile);
+    assert_eq!(result.unwrap_err().code, ErrorCode::InvalidFile);
+}
+
+#[test]
+fn confirmed_clean_refuses_an_untracked_file_edit_with_the_same_status() {
+    let t = TestRepo::new(ObjectFormat::Sha1);
+    t.write(b"a", b"base\n");
+    t.commit("base");
+    t.write(b"u", b"first\n");
+    let f = ActionFixture::open_graph(&t);
+    let workspace = f
+        .service
+        .capture_workspace_identity(&f.repo.repo_id, &f.graph.as_ref().unwrap().query_id, None)
+        .unwrap();
+    // Still the same `?? u` record, but the bytes a clean would delete changed.
+    t.write(b"u", b"second\n");
+    assert_eq!(t.git(&["status", "--porcelain"]), "?? u");
+    let error = f
+        .service
+        .run_confirmed_action_workspace(
+            confirmed_request(&f, Action::CleanUntracked { directories: false }),
+            treering_core::exec::CancelToken::new(),
+            Some(workspace),
+        )
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::RepositoryChanged, "{}", error.message);
+    assert_eq!(read(&t, b"u"), b"second\n", "the refused clean must not delete the file");
+}
+
+#[test]
+fn confirmed_clean_refuses_a_removal_eligible_directory_edit_with_the_same_status() {
+    let t = TestRepo::new(ObjectFormat::Sha1);
+    t.write(b"a", b"base\n");
+    t.commit("base");
+    t.write(b"dir/file", b"first\n");
+    let f = ActionFixture::open_graph(&t);
+    let workspace = f
+        .service
+        .capture_workspace_identity(&f.repo.repo_id, &f.graph.as_ref().unwrap().query_id, None)
+        .unwrap();
+    // The collapsed `?? dir/` record does not change when a file inside it is
+    // edited; `clean -d` would delete the edited bytes.
+    t.write(b"dir/file", b"second\n");
+    assert_eq!(t.git(&["status", "--porcelain"]), "?? dir/");
+    let error = f
+        .service
+        .run_confirmed_action_workspace(
+            confirmed_request(&f, Action::CleanUntracked { directories: true }),
+            treering_core::exec::CancelToken::new(),
+            Some(workspace),
+        )
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::RepositoryChanged, "{}", error.message);
+    assert_eq!(read(&t, b"dir/file"), b"second\n", "the refused clean must not remove the directory");
+}
+
+#[test]
+fn confirmed_clean_refuses_a_new_empty_untracked_directory_with_the_same_status() {
+    let t = TestRepo::new(ObjectFormat::Sha1);
+    t.write(b"a", b"base\n");
+    t.commit("base");
+    let f = ActionFixture::open_graph(&t);
+    let workspace = f
+        .service
+        .capture_workspace_identity(&f.repo.repo_id, &f.graph.as_ref().unwrap().query_id, None)
+        .unwrap();
+    // `git status` never lists an empty untracked directory; `clean -d` still
+    // removes it, so the fingerprint must cover it.
+    std::fs::create_dir_all(t.root.join("empty")).unwrap();
+    assert_eq!(t.git(&["status", "--porcelain"]), "");
+    let error = f
+        .service
+        .run_confirmed_action_workspace(
+            confirmed_request(&f, Action::CleanUntracked { directories: true }),
+            treering_core::exec::CancelToken::new(),
+            Some(workspace),
+        )
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::RepositoryChanged, "{}", error.message);
+    assert!(t.root.join("empty").is_dir(), "the refused clean must not remove the directory");
+}
+
+#[test]
+fn confirmed_stash_selector_shift_is_rejected_before_git_runs() {
+    let t = TestRepo::new(ObjectFormat::Sha1);
+    t.write(b"a", b"base\n");
+    t.commit("base");
+    t.write(b"a", b"first\n");
+    t.git(&["stash", "push", "-m", "first"]);
+    let first_oid = t.oid("refs/stash@{0}");
+    let f = ActionFixture::open_graph(&t);
+    let stash = f.stash_id(0);
+    // Renumber the stored stash by pushing a new entry after the menu opened.
+    t.write(b"a", b"second\n");
+    t.git(&["stash", "push", "-m", "outside"]);
+    let error = f
+        .service
+        .run_confirmed_action_workspace(
+            confirmed_request(&f, Action::StashDrop { stash_id: stash }),
+            treering_core::exec::CancelToken::new(),
+            None,
+        )
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::RepositoryChanged, "{}", error.message);
+    assert_eq!(t.oid("refs/stash@{1}"), first_oid);
+    assert_eq!(stash_count(&t), 2);
 }

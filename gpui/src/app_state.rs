@@ -1965,6 +1965,7 @@ mod tests {
                 email: "fixture@example.invalid".into(),
                 date: 1_700_000_000 + index as i64,
                 message: format!("row {index}"),
+                subject_utf8: Some(format!("row {index}")),
                 labels: Vec::new(),
                 stash: None,
             })

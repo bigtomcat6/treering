@@ -154,7 +154,7 @@ pub fn read_graph_log(r:&Runner,g:&GitExec,repo:&Repo,roots:&[String],globs:&[St
     if ids.is_empty()&&globs.is_empty()&&!reflog {return Ok(HistoryPage{commits:Vec::new(),requested_count:n,more:false});}
     let max=format!("--max-count={}",n+1);
     let order=match options.order {GraphOrder::Date=>"--date-order",GraphOrder::AuthorDate=>"--author-date-order",GraphOrder::Topo=>"--topo-order"};
-    let mut values=vec!["log","--stdin","-z",max.as_str(),order];
+    let mut values=vec!["log","--encoding=UTF-8","--stdin","-z",max.as_str(),order];
     if options.first_parent {values.push("--first-parent");}
     if reflog {values.push("--reflog");}
     let glob_args=globs.iter().map(|glob|format!("--glob={glob}")).collect::<Vec<_>>();
