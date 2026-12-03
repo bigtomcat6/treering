@@ -521,7 +521,7 @@ impl PromptController {
             .text_sm()
             .occlude()
             .track_focus(&self.focus_handle)
-            .key_context("CredentialPrompt")
+            .key_context("ActionModal")
             .on_key_down(cx.listener(Self::on_key_down))
             .child(
                 div()

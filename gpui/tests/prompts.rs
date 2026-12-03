@@ -157,7 +157,11 @@ fn open_window(
         let state = cx.new(|cx| {
             AppState::new_launch_with_session(None, session.clone(), Jobs::default(), cx)
         });
-        let prompt = cx.new(|cx| PromptController::new(state.clone(), cx));
+        let prompt = match prompts::mount(state.clone(), _window, cx).downcast::<PromptController>()
+        {
+            Ok(prompt) => prompt,
+            Err(_) => panic!("the prompt mount must return the credential prompt overlay"),
+        };
         let _prompt_observer = cx.observe(&prompt, |_, _, cx| cx.notify());
         PromptHost {
             state,
