@@ -22,6 +22,7 @@ mod repo_names;
 mod settings;
 use crate::settings::SettingsState;
 use settings::UserEnvSource;
+pub use settings::SettingsWriteError;
 pub use project_tree::TreeScanLease;
 pub use actions::{ResetFilePreview, WorkspaceIdentity};
 #[cfg(debug_assertions)]

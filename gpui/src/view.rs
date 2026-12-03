@@ -37,7 +37,7 @@ pub struct WindowView {
     sidebar: Option<AnyView>,
     detail: Option<AnyView>,
     toolbar: Option<AnyView>,
-    overlay: Option<AnyView>,
+    overlays: Vec<AnyView>,
     startup_slot: JobSlot,
     mount_pending: bool,
     state_observer: Option<gpui::Subscription>,
@@ -157,7 +157,12 @@ impl WindowView {
     }
 
     fn compose(state: Entity<AppState>, jobs: Jobs, mounts: Option<Mounts>, window: &mut Window, cx: &mut App) -> Self {
-        let mounts = mounts.unwrap_or(Mounts { sidebar: None, detail: None, toolbar: None, overlay: None });
+        let mounts = mounts.unwrap_or(Mounts {
+            sidebar: None,
+            detail: None,
+            toolbar: None,
+            overlays: Vec::new(),
+        });
         let viewport_height = f32::from(window.viewport_size().height);
         let toolbar_height = if mounts.toolbar.is_some() {
             TOOLBAR_HEIGHT
@@ -174,7 +179,7 @@ impl WindowView {
             sidebar: mounts.sidebar,
             detail: mounts.detail,
             toolbar: mounts.toolbar,
-            overlay: mounts.overlay,
+            overlays: mounts.overlays,
             startup_slot: JobSlot::default(),
             mount_pending: false,
             state_observer: None,
@@ -207,7 +212,7 @@ impl Render for WindowView {
             self.sidebar = mounts.sidebar;
             self.detail = mounts.detail;
             self.toolbar = mounts.toolbar;
-            self.overlay = mounts.overlay;
+            self.overlays = mounts.overlays;
         }
         let toolbar_height = if self.toolbar.is_some() {
             TOOLBAR_HEIGHT
@@ -310,12 +315,17 @@ impl Render for WindowView {
             root = root.child(line);
         }
 
-        if let Some(overlay) = &self.overlay {
+        // Every overlay paints inside its own absolute full-window layer. The
+        // registered order is explicit stacking: each entry gets a higher
+        // deferred priority than the previous one, so later overlays paint
+        // on top of earlier ones. Closed overlays render nothing and their
+        // wrapper carries no hitbox, so they take no input or focus.
+        for (index, overlay) in self.overlays.iter().enumerate() {
             root = root.child(
                 div()
                     .absolute()
                     .inset_0()
-                    .child(deferred(overlay.clone()).with_priority(1)),
+                    .child(deferred(overlay.clone()).with_priority(index + 1)),
             );
         }
 

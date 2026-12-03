@@ -18,10 +18,13 @@ and then creates one `graph::GraphView`. The layout is:
 1. toolbar (top; an occupied toolbar reserves 36 px from the graph list and an
    empty one reserves 0),
 2. shrinkable sidebar / graph / detail row,
-3. overlay, painted last through GPUI `deferred`.
+3. overlay layers, painted last through GPUI `deferred` in registration order:
+   each later entry paints above the earlier ones.
 
 `src/mounts.rs` is the only registration table. It has separate sidebar,
-detail, toolbar and overlay blocks. A feature module exposes:
+detail, toolbar and overlay blocks. Overlays are an ordered collection rather
+than a single slot: a line registers below the lines after it, so a
+keyboard-owning modal registers last. A feature module exposes:
 
 ```rust
 pub(super) fn mount(state: Entity<AppState>, window: &mut Window, cx: &mut App) -> AnyView;
@@ -38,7 +41,8 @@ The private macro expands that line into a locally scoped
 own module scope: a feature needs only files in its directory and that one
 registration line. Do not add a second `mod`/export, edit a registry, load
 plugins dynamically, or insert an empty placeholder panel. An unoccupied mount
-is `None` and contributes no size, focus target or hit target. The test-only
+is `None` (or an empty overlay collection) and contributes no size, focus
+target or hit target. The test-only
 `features/sample_panel` is registered under `cfg(test)` with the same one-line
 detail entry and is never a production panel.
 
