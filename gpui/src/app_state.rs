@@ -200,6 +200,7 @@ pub struct AppState {
     core_graph: Option<Arc<GraphResult>>,
     native_refs: Vec<NativeRef>,
     graph_revision: u64,
+    published_graph_revision: Option<u64>,
     graph_query: GraphQuery,
     graph_request: GraphRequest,
     requested_raw_refs: Vec<Vec<u8>>,
@@ -286,12 +287,16 @@ impl AppState {
             .as_ref()
             .map(|session| session.preferences())
             .unwrap_or_default();
-        let mut graph_request = GraphRequest {
+        let graph_request = GraphRequest {
             selection: GraphSelectionRequest::All,
             options: preferences.graph_options(),
         };
         if session.is_some() {
-            force_session_graph_limits(&mut graph_request.options);
+            // T7: do not force session graph limits; let the session graph reflect
+            // the user's graph options (stashes, uncommitted, untracked). The
+            // core graph_options function already applies repository-level
+            // overrides, so the flags are wired correctly for initial load,
+            // refresh, and More paths.
         }
         let graph_query = GraphQuery {
             options: graph_request.options.clone(),
@@ -337,6 +342,7 @@ impl AppState {
             core_graph: None,
             native_refs: Vec::new(),
             graph_revision: 1,
+            published_graph_revision: None,
             graph_query,
             graph_request,
             requested_raw_refs: Vec::new(),
@@ -485,6 +491,21 @@ impl AppState {
     /// carries the query identity and the exact ref ids actions use.
     pub fn core_graph(&self) -> Option<Arc<GraphResult>> {
         self.core_graph.clone()
+    }
+
+    /// Query authority for new details reads. A visible retained page is not
+    /// necessarily the page for the live graph revision.
+    #[cfg_attr(test, allow(dead_code))] // unit tests substitute the production details mount
+    pub(crate) fn current_details_page(&self) -> Option<(u64, &str, &str)> {
+        let revision = self.published_graph_revision?;
+        if revision != self.graph_revision || self.graph_stale {
+            return None;
+        }
+        self.graph.as_ref()?;
+        let page = self.core_graph.as_ref()?;
+        let repo = self.repo_session.as_ref()?;
+        (repo.query_id.as_deref() == Some(page.query_id.as_str()))
+            .then_some((revision, repo.repo_id.as_str(), page.query_id.as_str()))
     }
 
     /// Exact native ref identities captured with the displayed graph.
@@ -687,6 +708,8 @@ impl AppState {
         self.refresh_failure = None;
         self.graph_load_claim = None;
         self.cancel_refresh_wait();
+        // The replacement has not retained either compare endpoint yet.
+        self.ensure_compare_retained(cx);
         cx.notify();
     }
 
@@ -1037,10 +1060,7 @@ impl AppState {
         } else {
             GraphSelectionRequest::All
         };
-        let mut options = query.options.clone();
-        if self.session.is_some() {
-            force_session_graph_limits(&mut options);
-        }
+        let options = query.options.clone();
         self.graph_query = GraphQuery {
             options: options.clone(),
             branches: query.branches.clone(),
@@ -1055,10 +1075,6 @@ impl AppState {
     pub fn set_graph_request(&mut self, request: GraphRequest, cx: &mut Context<Self>) {
         if !self.has_repo || request == self.graph_request {
             return;
-        }
-        let mut request = request;
-        if self.session.is_some() {
-            force_session_graph_limits(&mut request.options);
         }
         let mut raw = Vec::new();
         if let GraphSelectionRequest::Branches { ref_ids, .. } = &request.selection {
@@ -1102,6 +1118,9 @@ impl AppState {
         self.refresh_failure = None;
         self.graph_load_claim = None;
         self.cancel_refresh_wait();
+        // The replacement page is not yet retained, so neither comparison
+        // highlight can remain truthful.
+        self.compare = None;
         cx.notify();
     }
 
@@ -1127,8 +1146,10 @@ impl AppState {
         true
     }
 
-    /// Select one v2 target from a rendered snapshot. Only commit rows are
-    /// renderable in this wave; stash and uncommitted targets stay reserved.
+    /// Select one v2 target from a rendered snapshot. The target must be an
+    /// exact member of the retained page: a commit OID, a retained stash id, or
+    /// the retained uncommitted summary. A target from an older revision or a
+    /// stale synthetic id is refused rather than written to shared state.
     pub fn select_target(
         &mut self,
         graph_revision: u64,
@@ -1138,21 +1159,43 @@ impl AppState {
         if graph_revision != self.graph_revision {
             return false;
         }
-        let Some(graph) = &self.graph else {
+        if !self.target_is_retained(&target) {
             return false;
-        };
-        match &target {
-            RowTarget::Commit { oid } if !graph.commits.iter().any(|commit| &commit.hash == oid) => {
-                return false;
-            }
-            RowTarget::Stash { .. } | RowTarget::Uncommitted => return false,
-            RowTarget::Commit { .. } => {}
         }
         let changed = self.set_selected_target(Some(target));
         if changed {
             cx.notify();
         }
         true
+    }
+
+    /// Exact membership of a row target in the retained page: the commit must
+    /// still be loaded, a stash id must belong to a loaded commit's stash
+    /// summary, and the uncommitted target must be the retained summary. This
+    /// is the one membership rule selection and context targeting share.
+    pub fn target_is_retained(&self, target: &RowTarget) -> bool {
+        let Some(graph) = &self.graph else {
+            return false;
+        };
+        match target {
+            RowTarget::Commit { oid } => graph.commits.iter().any(|commit| &commit.hash == oid),
+            RowTarget::Stash { stash_id } => self
+                .core_graph
+                .as_ref()
+                .is_some_and(|core| {
+                    core.commits.iter().any(|commit| {
+                        commit
+                            .stash
+                            .as_ref()
+                            .is_some_and(|stash| &stash.stash_id == stash_id)
+                    })
+                }),
+            RowTarget::Uncommitted => self
+                .core_graph
+                .as_ref()
+                .and_then(|core| core.uncommitted.as_ref())
+                .is_some_and(|summary| summary.change_count != Some(0)),
+        }
     }
 
     /// Publish a graph produced for `graph_revision`, resolving the selection
@@ -1180,6 +1223,10 @@ impl AppState {
         self.resolve_selection(&graph);
         self.more_available = graph.more_commits_available;
         self.graph = Some(graph);
+        // A comparison survives only while both endpoint identities remain in
+        // the newly retained page. Dropping both highlights together avoids a
+        // half-painted pair after an append or a repository switch.
+        self.ensure_compare_retained(cx);
         if live {
             self.graph_load_claim = None;
             self.refresh_in_flight = false;
@@ -1246,6 +1293,7 @@ impl AppState {
         self.loading_more = false;
         self.native_refs = loaded.native_refs;
         self.core_graph = Some(loaded.result);
+        self.published_graph_revision = Some(graph_revision);
         self.publish_page(graph_revision, Arc::new(loaded.view), live, cx)
     }
 
@@ -1364,13 +1412,42 @@ impl AppState {
     }
 
     fn resolve_selection(&mut self, graph: &RepoGraph) {
+        // A stash or uncommitted row is reselected only when its exact identity
+        // is still unambiguous in the retained page: a stash id that belongs to
+        // exactly one loaded stash summary, or the retained uncommitted summary.
+        // Anything else falls back to the ordinary commit resolution below.
         let resolved = match self.selected_target.as_ref() {
             Some(RowTarget::Commit { oid }) => graph
                 .commits
                 .iter()
                 .any(|commit| &commit.hash == oid)
                 .then(|| RowTarget::Commit { oid: oid.clone() }),
-            Some(RowTarget::Stash { .. } | RowTarget::Uncommitted) => None,
+            Some(RowTarget::Stash { stash_id }) => {
+                let matches = self
+                    .core_graph
+                    .as_ref()
+                    .map(|core| {
+                        core.commits
+                            .iter()
+                            .filter(|commit| {
+                                commit
+                                    .stash
+                                    .as_ref()
+                                    .is_some_and(|stash| &stash.stash_id == stash_id)
+                            })
+                            .count()
+                    })
+                    .unwrap_or(0);
+                (matches == 1).then(|| RowTarget::Stash {
+                    stash_id: stash_id.clone(),
+                })
+            }
+            Some(RowTarget::Uncommitted) => self
+                .core_graph
+                .as_ref()
+                .and_then(|core| core.uncommitted.as_ref())
+                .filter(|summary| summary.change_count != Some(0))
+                .map(|_| RowTarget::Uncommitted),
             None => None,
         }
         .or_else(|| {
@@ -1423,9 +1500,6 @@ impl AppState {
         let reload_graph = self.preferences.graph_options() != before_options;
         if reload_graph {
             self.graph_request.options = self.preferences.graph_options();
-            if self.session.is_some() {
-                force_session_graph_limits(&mut self.graph_request.options);
-            }
             self.graph_query.options = self.graph_request.options.clone();
             self.preferences_epoch = self.preferences_epoch.wrapping_add(1);
             self.refresh_graph(cx);
@@ -1465,9 +1539,6 @@ impl AppState {
         let reload_graph = self.preferences.graph_options() != before_options;
         if reload_graph {
             self.graph_request.options = self.preferences.graph_options();
-            if self.session.is_some() {
-                force_session_graph_limits(&mut self.graph_request.options);
-            }
             self.graph_query.options = self.graph_request.options.clone();
             self.refresh_graph(cx);
         }
@@ -1539,12 +1610,17 @@ impl AppState {
         true
     }
 
-    /// Whether the exact repo epoch, graph revision and target commit still
-    /// match the displayed snapshot. This only reads state and never notifies.
+    /// Whether the exact repo epoch, graph revision and target identity still
+    /// match the displayed snapshot. A synthetic row has no action authority:
+    /// only a retained commit OID can authorize an action. This only reads
+    /// state and never notifies.
     pub fn action_target_is_current(&self, intent: &ActionIntent) -> bool {
-        self.repo_epoch == intent.repo_epoch && self.graph_revision == intent.graph_revision
-            && self.core_graph.as_ref().is_some_and(|graph| {
-                intent.target.commit_oid().is_some_and(|oid| graph.commits.iter().any(|c| c.hash == oid))
+        self.repo_epoch == intent.repo_epoch
+            && self.graph_revision == intent.graph_revision
+            && intent.target.commit_oid().is_some_and(|oid| {
+                self.graph
+                    .as_ref()
+                    .is_some_and(|graph| graph.commits.iter().any(|c| &c.hash == oid))
             })
     }
 
@@ -1567,22 +1643,58 @@ impl AppState {
         cx.emit(AppEvent::OpenPanel(kind));
     }
 
+    /// Set the two-row comparison. Core's compare contract supports a commit
+    /// endpoint and an uncommitted endpoint; two uncommitted rows or a stash
+    /// endpoint are not comparable. Both identities must be exact members of
+    /// the retained page.
     pub fn set_compare(&mut self, from: RowTarget, to: RowTarget, cx: &mut Context<Self>) -> bool {
-        let Some(graph) = &self.graph else {
+        if from == to {
             return false;
-        };
-        for target in [&from, &to] {
-            if let RowTarget::Commit { oid } = target {
-                if !graph.commits.iter().any(|commit| &commit.hash == oid) {
-                    return false;
-                }
-            } else {
-                return false;
-            }
         }
-        self.compare = Some((from, to));
+        let endpoints = [&from, &to];
+        if !endpoints
+            .iter()
+            .all(|target| self.target_is_retained(target))
+        {
+            return false;
+        }
+        // Core supports commit↔commit and commit↔uncommitted. A stash endpoint
+        // and two uncommitted endpoints are outside that contract.
+        if endpoints
+            .iter()
+            .any(|target| matches!(target, RowTarget::Stash { .. }))
+        {
+            return false;
+        }
+        let uncommitted = endpoints
+            .iter()
+            .filter(|target| matches!(target, RowTarget::Uncommitted))
+            .count();
+        if uncommitted > 1 {
+            return false;
+        }
+        // Both endpoint orders describe the same pair, but core's compare
+        // payload names the retained commit first and the uncommitted flag only;
+        // normalize so a commit↔uncommitted pair always keeps that shape.
+        let ordered = match (&from, &to) {
+            (RowTarget::Uncommitted, RowTarget::Commit { .. }) => (to, from),
+            _ => (from, to),
+        };
+        self.compare = Some(ordered);
         cx.notify();
         true
+    }
+
+    /// Drop the comparison when either endpoint is no longer an exact member
+    /// of the retained page. Clearing the whole pair keeps both highlights in
+    /// lockstep after an append, refresh or repository switch.
+    fn ensure_compare_retained(&mut self, cx: &mut Context<Self>) {
+        let retained = self.compare.as_ref().is_some_and(|(from, to)| {
+            self.target_is_retained(from) && self.target_is_retained(to)
+        });
+        if self.compare.is_some() && !retained {
+            self.clear_compare(cx);
+        }
     }
 
     pub fn clear_compare(&mut self, cx: &mut Context<Self>) {
@@ -1592,6 +1704,7 @@ impl AppState {
 
     /// Emit one context target if `graph_revision` and the commit/ref identity
     /// still match the live snapshot. This never changes selection or notifies.
+    /// Raw ref badges are commit-only: a synthetic row cannot supply one.
     pub fn emit_context_target(
         &mut self,
         graph_revision: u64,
@@ -1627,6 +1740,50 @@ impl AppState {
             position,
         };
         cx.emit(target);
+        true
+    }
+
+    /// Emit one row context target for a commit, stash or uncommitted row. The
+    /// row identity must be an exact member of the retained page at
+    /// `graph_revision`; a stale synthetic id fails closed and the target is
+    /// never substituted with a different row. Raw refs remain commit-only.
+    pub fn emit_row_context(
+        &mut self,
+        graph_revision: u64,
+        target: RowTarget,
+        raw_ref: Option<Vec<u8>>,
+        position: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if graph_revision != self.graph_revision {
+            return false;
+        }
+        if raw_ref.is_some() && !matches!(target, RowTarget::Commit { .. }) {
+            return false;
+        }
+        if !self.target_is_retained(&target) {
+            return false;
+        }
+        if let Some(raw) = &raw_ref {
+            let Some(graph) = &self.graph else {
+                return false;
+            };
+            let oid = target.commit_oid();
+            let known = graph.refs.iter().any(|reference| {
+                &reference.raw_name == raw && reference.commit_oid.as_deref() == oid
+            });
+            if !known {
+                return false;
+            }
+        }
+        let emitted = ContextTarget {
+            repo_epoch: self.repo_epoch,
+            graph_revision: self.graph_revision,
+            target,
+            raw_ref,
+            position,
+        };
+        cx.emit(emitted);
         true
     }
 
@@ -1723,14 +1880,6 @@ impl AppState {
     }
 }
 
-fn force_session_graph_limits(options: &mut GraphOptions) {
-    // T5 renders commit rows only; T7 turns these back on with the synthetic
-    // rows and their target identities.
-    options.show_stashes = false;
-    options.show_uncommitted = false;
-    options.show_untracked = false;
-}
-
 fn exact_ref_ids(
     graph: &GraphResult,
     native: &[NativeRef],
@@ -1752,9 +1901,12 @@ fn exact_ref_ids(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::data::{CommitRow, GraphLayout, GraphQuery, RefLabel};
+    use crate::data::{CommitRow, GraphLayout, GraphQuery, LoadedGraph, RefLabel};
     use crate::jobs::Jobs;
     use gpui::{AppContext as _, Entity, TestAppContext};
+    use treering_core::types::{
+        EffectiveSelection, GraphCommit, HeadKind, HeadState, HistoryState, UncommittedSummary,
+    };
 
     fn graph(label: &str, rows: &[&str]) -> RepoGraph {
         let hashes: Vec<String> = rows.iter().map(|row| (*row).to_string()).collect();
@@ -1796,6 +1948,151 @@ mod tests {
     fn new_state(cx: &mut TestAppContext, path: &str) -> Entity<AppState> {
         let jobs = Jobs::default();
         cx.new(|cx| AppState::new(path.into(), jobs, cx))
+    }
+
+    fn core_page(hashes: &[&str], uncommitted: bool) -> GraphResult {
+        let hashes = hashes
+            .iter()
+            .map(|hash| (*hash).to_string())
+            .collect::<Vec<_>>();
+        let commits = hashes
+            .iter()
+            .enumerate()
+            .map(|(index, hash)| GraphCommit {
+                hash: hash.clone(),
+                parents: hashes.get(index + 1).cloned().into_iter().collect(),
+                author: "Fixture".into(),
+                email: "fixture@example.invalid".into(),
+                date: 1_700_000_000 + index as i64,
+                message: format!("row {index}"),
+                labels: Vec::new(),
+                stash: None,
+            })
+            .collect();
+        GraphResult {
+            query_id: "query".into(),
+            head: HeadState {
+                kind: HeadKind::Attached,
+                oid: hashes.first().cloned(),
+                branch_name: Some("main".into()),
+            },
+            refs: Vec::new(),
+            branch_options: Vec::new(),
+            remotes: Vec::new(),
+            selection: EffectiveSelection::All,
+            commits,
+            uncommitted: uncommitted.then(|| UncommittedSummary {
+                parent_oid: hashes.first().cloned().unwrap_or_default(),
+                change_count: Some(1),
+            }),
+            requested_count: hashes.len(),
+            more_commits_available: false,
+            limit_reached: false,
+            warnings: Vec::new(),
+            state: HistoryState::Ready,
+        }
+    }
+
+    fn publish_core(
+        cx: &mut TestAppContext,
+        state: &Entity<AppState>,
+        revision: u64,
+        result: GraphResult,
+    ) {
+        let view =
+            repo_graph_from_result(&result, &[], "repo-a", false).expect("core page projection");
+        state.update(cx, |state, cx| {
+            assert!(state.publish_session_graph(
+                revision,
+                LoadedGraph {
+                    view,
+                    result: Arc::new(result),
+                    native_refs: Vec::new(),
+                },
+                cx,
+            ));
+        });
+    }
+
+    #[gpui::test]
+    fn compare_normalizes_and_drops_when_an_endpoint_leaves(cx: &mut TestAppContext) {
+        let state = new_state(cx, "repo-a");
+        publish_core(cx, &state, 1, core_page(&["a", "b"], true));
+
+        // Reverse order from the UI still stores the core contract's
+        // commit -> uncommitted pair.
+        assert!(state.update(cx, |state, cx| {
+            state.set_compare(
+                RowTarget::Uncommitted,
+                RowTarget::Commit {
+                    oid: "a".into(),
+                },
+                cx,
+            )
+        }));
+        assert_eq!(
+            state.read_with(cx, |state, _| state.compare().cloned()),
+            Some((
+                RowTarget::Commit {
+                    oid: "a".into()
+                },
+                RowTarget::Uncommitted
+            ))
+        );
+
+        // A valid commit/commit pair survives a replacement that still retains
+        // both identities.
+        assert!(state.update(cx, |state, cx| {
+            state.set_compare(
+                RowTarget::Commit {
+                    oid: "a".into(),
+                },
+                RowTarget::Commit {
+                    oid: "b".into(),
+                },
+                cx,
+            )
+        }));
+        publish_core(cx, &state, 1, core_page(&["a", "b"], true));
+        assert_eq!(
+            state.read_with(cx, |state, _| state.compare().cloned()),
+            Some((
+                RowTarget::Commit {
+                    oid: "a".into()
+                },
+                RowTarget::Commit {
+                    oid: "b".into()
+                }
+            )),
+            "both retained commit endpoints keep the comparison"
+        );
+
+        // Dropping either endpoint clears the whole pair, not just that
+        // highlight: `b` is no longer in the retained page.
+        publish_core(cx, &state, 1, core_page(&["a"], true));
+        assert_eq!(
+            state.read_with(cx, |state, _| state.compare().cloned()),
+            None,
+            "one missing endpoint clears both highlights"
+        );
+
+        // A retained commit -> uncommitted pair is cleared when the worktree
+        // summary disappears, even though the commit endpoint remains.
+        assert!(state.update(cx, |state, cx| {
+            state.set_compare(
+                RowTarget::Commit {
+                    oid: "a".into(),
+                },
+                RowTarget::Uncommitted,
+                cx,
+            )
+        }));
+        publish_core(cx, &state, 1, core_page(&["a"], false));
+        assert_eq!(
+            state.read_with(cx, |state, _| state.compare().cloned()),
+            None,
+            "a vanished uncommitted endpoint clears both highlights"
+        );
     }
 
     #[gpui::test]

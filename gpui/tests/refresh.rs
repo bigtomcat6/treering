@@ -698,6 +698,24 @@ fn notice_disables_mounted_menu_and_preexisting_confirmation(cx: &mut TestAppCon
 fn cancelling_stale_force_confirmation_drains_one_retained_refresh(cx: &mut TestAppContext) {
     let _lock = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let fixture = Fixture::new(cx, "stale-force-confirmation", 2);
+    // T7 auto-paging is a user-visible default: with two retained rows and a
+    // third commit on `unmerged`, the mounted view would append that commit
+    // before this action starts. This test pins the T6 refresh policy around a
+    // fixed two-row retained page, so keep paging manual for this fixture.
+    // The refresh assertions below are unchanged.
+    fixture
+        .session
+        .update_preferences(treering_core::types::PreferencesPatch {
+            paging: Some(treering_core::types::PagingPatch {
+                auto_load: Some(false),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .expect("paging preference");
+    fixture
+        .state
+        .update(cx, |state, cx| state.adopt_session_preferences(cx));
     fixture.session.service().set_user_env(treering_core::exec::UserEnv::for_test(
         &fixture.home, &fixture.home.join(".gitconfig"), &git_binary(),
     ));

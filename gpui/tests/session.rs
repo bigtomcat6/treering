@@ -10,7 +10,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gpui::{AppContext as _, Modifiers, MouseButton, TestAppContext, VisualTestContext, point, px};
-use treering::app_state::{AppEvent, AppState};
+use treering::app_state::{AppEvent, AppState, GraphSelectionRequest};
 use treering::data::{GraphLayout, RepoGraph, append_graph_page, load_repo, repo_graph_from_result};
 use treering::jobs::Jobs;
 use treering::session::{CoreSession, StorageMode};
@@ -183,21 +183,48 @@ fn t5_live_find_selects_exact_refs_and_rebinds_on_reload(cx: &mut TestAppContext
         cx.simulate_click(bounds.center(), Modifiers::none());
         cx.run_until_parked();
     };
-    for (selector, oid) in [
-        ("find-branch-option-refs/heads/feature/topic", &parent),
-        ("find-branch-option-refs/remotes/origin/feature/topic", &root),
-        ("find-branch-option-refs/tags/feature/topic", &tip),
+    // The picker lists only local and currently displayed remote branches; a
+    // tag with the very same short name is not a branch row. Selecting each
+    // row still binds its exact retained ref id, including the slash-named
+    // local branch and the slash-named remote that share the `feature/topic`
+    // tail. The assertions read the retained id back into the native raw name,
+    // so a same-name tag or same-name branch can never be confused.
+    click(cx, "find-branch-toggle");
+    assert!(
+        cx.debug_bounds("find-branch-option-refs/tags/feature/topic")
+            .is_none(),
+        "the branch picker must not offer tag rows"
+    );
+    click(cx, "find-branch-option-all");
+    settle_t5_graph(&window, &state, cx);
+    for (selector, raw, oid) in [
+        (
+            "find-branch-option-refs/heads/feature/topic",
+            "refs/heads/feature/topic",
+            &parent,
+        ),
+        (
+            "find-branch-option-refs/remotes/origin/feature/topic",
+            "refs/remotes/origin/feature/topic",
+            &root,
+        ),
     ] {
         click(cx, "find-branch-toggle");
+        click(cx, "find-branch-option-all");
+        settle_t5_graph(&window, &state, cx);
+        click(cx, "find-branch-toggle");
         click(cx, selector);
+        click(cx, "find-branch-done");
         settle_t5_graph(&window, &state, cx);
         let selected = state.read_with(cx, |s, _| {
             let graph = s.core_graph().unwrap();
             assert_eq!(&graph.commits[0].hash, oid);
             let treering_core::types::EffectiveSelection::Branches { ref_ids, .. } = &graph.selection else { panic!("not filtered") };
-            assert_eq!(ref_ids.len(), 1);
-            assert_eq!(&graph.refs.iter().find(|r| r.ref_id == ref_ids[0]).unwrap().r#type,
-                &s.native_refs().iter().find(|r| r.raw_name == selector.trim_start_matches("find-branch-option-").as_bytes()).unwrap().kind);
+            assert_eq!(ref_ids.len(), 1, "one exact row binds one exact ref id");
+            let selected_ref = graph.refs.iter().find(|r| r.ref_id == ref_ids[0]).unwrap();
+            let native = s.native_refs().iter().find(|r| r.raw_name == raw.as_bytes()).unwrap();
+            assert_eq!(&selected_ref.r#type, &native.kind);
+            assert_eq!(&selected_ref.name, &native.name);
             (graph.query_id.clone(), ref_ids[0].clone())
         });
         state.update(cx, |s, cx| s.refresh_graph(cx));
@@ -208,8 +235,72 @@ fn t5_live_find_selects_exact_refs_and_rebinds_on_reload(cx: &mut TestAppContext
             assert_eq!(&graph.commits[0].hash, oid);
             let treering_core::types::EffectiveSelection::Branches { ref_ids, .. } = &graph.selection else { panic!("not filtered") };
             assert_ne!(ref_ids, &[selected.1]);
+            let native = s.native_refs().iter().find(|r| r.raw_name == raw.as_bytes()).unwrap();
+            let rebound = graph.refs.iter().find(|r| r.ref_id == ref_ids[0]).unwrap();
+            assert_eq!(
+                (&rebound.name, &rebound.r#type),
+                (&native.name, &native.kind),
+                "a reload rebinds the same raw branch, never the same-name tag"
+            );
         });
     }
+    // The same-name tag stays externally selectable through the same AppState
+    // request authority, even though the mounted picker does not offer it.
+    let (tag_request, tag_label) = state.read_with(cx, |s, _| {
+        let tag = s
+            .native_refs()
+            .iter()
+            .find(|r| r.raw_name == b"refs/tags/feature/topic")
+            .unwrap();
+        let tag_id = s
+            .core_graph()
+            .unwrap()
+            .refs
+            .iter()
+            .find(|r| r.name == tag.name && r.r#type == tag.kind)
+            .unwrap()
+            .ref_id
+            .clone();
+        let branch = s
+            .native_refs()
+            .iter()
+            .find(|r| r.raw_name == b"refs/heads/feature/topic")
+            .unwrap();
+        assert_eq!(tag.name, branch.name, "the fixture shares one short name");
+        let mut request = s.graph_request().clone();
+        request.selection = GraphSelectionRequest::Branches {
+            ref_ids: vec![tag_id],
+            names: Vec::new(),
+            globs: Vec::new(),
+        };
+        (request, tag.name.clone())
+    });
+    state.update(cx, |s, cx| s.set_graph_request(tag_request, cx));
+    settle_t5_graph(&window, &state, cx);
+    let selected_tag = state.read_with(cx, |s, _| {
+        let graph = s.core_graph().unwrap();
+        assert_eq!(&graph.commits[0].hash, &tip);
+        let treering_core::types::EffectiveSelection::Branches { ref_ids, .. } = &graph.selection else { panic!("not filtered") };
+        assert_eq!(ref_ids.len(), 1);
+        let selected_ref = graph.refs.iter().find(|r| r.ref_id == ref_ids[0]).unwrap();
+        assert_eq!(selected_ref.name, tag_label.as_str());
+        assert_eq!(selected_ref.r#type, treering_core::types::RefType::Tag);
+        (graph.query_id.clone(), ref_ids[0].clone())
+    });
+    // Reload must retain the exact external tag selection even though a
+    // same-name branch exists in the same repository.
+    state.update(cx, |s, cx| s.refresh_graph(cx));
+    settle_t5_graph(&window, &state, cx);
+    state.read_with(cx, |s, _| {
+        let graph = s.core_graph().unwrap();
+        assert_ne!(graph.query_id, selected_tag.0);
+        assert_eq!(&graph.commits[0].hash, &tip);
+        let treering_core::types::EffectiveSelection::Branches { ref_ids, .. } = &graph.selection else { panic!("not filtered") };
+        assert_ne!(ref_ids, &[selected_tag.1]);
+        let selected_ref = graph.refs.iter().find(|r| r.ref_id == ref_ids[0]).unwrap();
+        assert_eq!(selected_ref.name, tag_label.as_str());
+        assert_eq!(selected_ref.r#type, treering_core::types::RefType::Tag);
+    });
     jobs.join_after_exit();
     session.shutdown();
 }
