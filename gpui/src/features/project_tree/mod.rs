@@ -290,7 +290,10 @@ static PROCESS_WRITER_LOCKS: LazyLock<Mutex<HashMap<PathBuf, Arc<AtomicBool>>>> 
 
 struct StoreLock {
     process_flag: Arc<AtomicBool>,
-    _file: File,
+    // Dropped explicitly before the process flag is cleared. Field order alone
+    // is not enough because `Drop::drop` runs first: a new attempt could see
+    // the flag free while this handle still held the OS lock.
+    file: Option<File>,
 }
 
 impl StoreLock {
@@ -342,7 +345,7 @@ impl StoreLock {
         match file.try_lock() {
             Ok(()) => Ok(Self {
                 process_flag,
-                _file: file,
+                file: Some(file),
             }),
             Err(TryLockError::WouldBlock) => {
                 process_flag.store(false, Ordering::SeqCst);
@@ -363,6 +366,8 @@ impl StoreLock {
 
 impl Drop for StoreLock {
     fn drop(&mut self) {
+        // Release the OS lease before publishing the in-process slot as free.
+        drop(self.file.take());
         self.process_flag.store(false, Ordering::SeqCst);
     }
 }
