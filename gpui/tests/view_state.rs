@@ -966,10 +966,11 @@ fn wait_selector(cx: &mut VisualTestContext, selector: &'static str) {
 }
 
 #[gpui::test]
-fn restore_keeps_an_option_edit_that_arrives_while_the_store_read_is_running(
+fn restore_keeps_a_toolbar_option_click_while_the_store_read_is_running(
     cx: &mut TestAppContext,
 ) {
     let fixture = RestoreFixture::new("restore-option-edit", "isolated");
+    git(&fixture.root, &fixture.home, &["tag", "isolated-tag", &fixture.orphan]);
     let (state, graph, cx) = mount(cx, fixture.session.clone(), fixture.jobs.clone());
     state.update(cx, |state, cx| {
         state.open_session_repo(fixture.root.clone(), fixture.repo_id.clone(), None, cx)
@@ -986,7 +987,7 @@ fn restore_keeps_an_option_edit_that_arrives_while_the_store_read_is_running(
         );
         state.note_view_options(
             ViewStatePatch {
-                show_tags: Some(Override::Disabled),
+                show_tags: Some(Override::Enabled),
                 ..ViewStatePatch::default()
             },
             cx,
@@ -997,6 +998,8 @@ fn restore_keeps_an_option_edit_that_arrives_while_the_store_read_is_running(
             && fixture.data.join("repo-states.json").exists()
     });
     let saves_before = state.read_with(cx, |state, _| state.view_save_count());
+    let reads_before = state.read_with(cx, |state, _| state.graph_read_count());
+    assert!(fixture.session.preferences().rows.show_tags);
 
     // Hold the next restore worker before its store read. The edit below lands
     // strictly after the read began and strictly before its result is adopted.
@@ -1010,23 +1013,22 @@ fn restore_keeps_an_option_edit_that_arrives_while_the_store_read_is_running(
         )
     });
     gate.wait_until_reached();
-    state.update(cx, |state, cx| {
-        state.note_view_options(
-            ViewStatePatch {
-                show_tags: Some(Override::Enabled),
-                ..ViewStatePatch::default()
-            },
-            cx,
-        );
-    });
+    click_selector(cx, "find-tags-on");
     gate.open();
     wait_graph(&state, cx);
+    assert!(
+        fixture.session.preferences().rows.show_tags,
+        "the toolbar click must not write global preferences"
+    );
     wait_until(cx, "option edit saved after restore", |cx| {
         state.read_with(cx, |state, _| state.view_save_count()) > saves_before
+            && fs::read_to_string(fixture.data.join("repo-states.json"))
+                .is_ok_and(|contents| contents.contains("\"showTags\":\"disabled\""))
     });
 
     state.read_with(cx, |state, _| {
         assert_eq!(state.view_restore_count(), 2);
+        assert_eq!(state.graph_read_count(), reads_before + 1);
         assert_eq!(
             state.repository_view().branch_filter.refs,
             vec![b"refs/heads/isolated".to_vec()],
@@ -1034,14 +1036,17 @@ fn restore_keeps_an_option_edit_that_arrives_while_the_store_read_is_running(
         );
         assert_eq!(
             state.repository_view().show_tags,
-            Override::Enabled,
+            Override::Disabled,
             "the edit made during restore is the newest value"
         );
         assert!(
-            state.graph_request().options.show_tags,
+            !state.graph_request().options.show_tags,
             "the read request must use the effective option, not the stale pre-restore copy"
         );
-        assert!(state.effective_graph_options().show_tags);
+        assert!(!state.effective_graph_options().show_tags);
+        assert!(!state.core_graph().unwrap().commits.iter()
+            .flat_map(|commit| &commit.labels)
+            .any(|label| label.name == "isolated-tag"));
         assert_eq!(
             state.graph().unwrap().commits.iter().map(|commit| commit.hash.as_str()).collect::<Vec<_>>(),
             vec![fixture.orphan.as_str()],
@@ -1049,7 +1054,6 @@ fn restore_keeps_an_option_edit_that_arrives_while_the_store_read_is_running(
         );
     });
     let contents = fs::read_to_string(fixture.data.join("repo-states.json")).unwrap();
-    assert!(contents.contains("\"showTags\":\"enabled\""), "{contents}");
     assert!(contents.contains(&raw_hex(b"refs/heads/isolated")), "{contents}");
     let columns = graph.read_with(cx, |graph, _| graph.column_widths());
     assert_eq!(columns.author, 150.0);
@@ -1239,6 +1243,71 @@ fn session_backed_file_view_toggle_does_not_change_the_global_default(
     );
     let contents = fs::read_to_string(fixture.data.join("repo-states.json")).unwrap();
     assert!(contents.contains("\"fileView\":\"list\""), "{contents}");
+}
+
+#[gpui::test]
+fn stale_details_file_view_click_after_rebinding_is_ignored(cx: &mut TestAppContext) {
+    use gpui::prelude::*;
+    use std::{cell::Cell, rc::Rc};
+
+    struct RebindOnRelease {
+        view: Entity<WindowView>,
+        next_repo_id: Rc<Cell<Option<String>>>,
+    }
+    impl Render for RebindOnRelease {
+        fn render(&mut self, _: &mut gpui::Window, cx: &mut gpui::Context<Self>) -> impl IntoElement {
+            let state = self.view.read(cx).state();
+            let next_repo_id = self.next_repo_id.clone();
+            gpui::div().size_full().child(self.view.clone()).child(
+                gpui::canvas(|_, _, _| (), move |_, (), window, _| {
+                    window.on_mouse_event(move |_: &gpui::MouseUpEvent, phase, _, cx| {
+                        if phase == gpui::DispatchPhase::Capture
+                            && let Some(repo_id) = next_repo_id.take()
+                        {
+                            state.update(cx, |state, cx| {
+                                let path = state.requested_path().to_path_buf();
+                                state.open_session_repo(path, repo_id, None, cx);
+                            });
+                        }
+                    });
+                }).absolute().size_full(),
+            )
+        }
+    }
+
+    let fixture = RestoreFixture::new("details-stale-file-view", "unused");
+    let next_repo_id = Rc::new(Cell::new(None));
+    let (window, cx) = cx.add_window_view(|window, cx| RebindOnRelease {
+        view: cx.new(|cx| WindowView::new_launch_with_session(
+            None, fixture.session.clone(), fixture.jobs.clone(), window, cx,
+        )),
+        next_repo_id: next_repo_id.clone(),
+    });
+    let state = window.read_with(cx, |root, cx| root.view.read(cx).state());
+    state.update(cx, |state, cx| {
+        state.open_session_repo(fixture.root.clone(), fixture.repo_id.clone(), None, cx)
+    });
+    wait_graph(&state, cx);
+    wait_selector(cx, "detail-view-toggle");
+    let gate = state.update(cx, |state, _| state.install_view_restore_gate());
+    let epoch = state.read_with(cx, |state, _| state.repo_epoch());
+    next_repo_id.set(Some(fixture.reopen()));
+    // Capture rebinds the repository; the old frame's click then bubbles in
+    // the same dispatch, before GPUI can replace the painted hit target.
+    click_selector(cx, "detail-view-toggle");
+    gate.open();
+    wait_graph(&state, cx);
+    wait_selector(cx, "detail-view-toggle");
+    state.read_with(cx, |state, _| {
+        assert_ne!(state.repo_epoch(), epoch, "the click rebinds before it bubbles");
+        assert_eq!(state.repository_view().file_view, FileViewType::Default);
+        assert_eq!(state.effective_file_view(), FileViewType::Tree);
+        assert_eq!(state.view_save_count(), 0);
+    });
+    assert_eq!(
+        fixture.session.preferences().details.file_view,
+        treering_core::types::FileView::Tree,
+    );
 }
 
 #[gpui::test]

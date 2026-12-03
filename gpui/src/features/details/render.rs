@@ -414,6 +414,7 @@ fn render_file_header(
     view_token: &str,
     cx: &mut Context<DetailsPanel>,
 ) -> Div {
+    let repo_epoch = panel.selection.as_ref().map(|key| key.repo_epoch);
     let view_key = match panel.file_view {
         FileView::Tree => "tree",
         FileView::List => "list",
@@ -477,8 +478,10 @@ fn render_file_header(
                         .rounded_sm()
                         .bg(rgb(0x2b3037))
                         .hover(|style| style.bg(rgb(0x343b45)))
-                        .on_click(cx.listener(|panel, _: &ClickEvent, _, cx| {
-                            panel.toggle_file_view(cx);
+                        .on_click(cx.listener(move |panel, _: &ClickEvent, _, cx| {
+                            if let Some(epoch) = repo_epoch {
+                                panel.toggle_file_view(epoch, cx);
+                            }
                         }))
                         .child(SharedString::from(match panel.file_view {
                             FileView::Tree => "Tree",

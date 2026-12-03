@@ -661,7 +661,12 @@ impl AppState {
         } else {
             self.requested_raw_refs.clear();
         }
-        self.view_state.set_effective_filter(filter);
+        if let Some((path, token)) = self
+            .view_state
+            .set_effective_filter(filter, !warnings.is_empty())
+        {
+            self.schedule_view_debounce(path, token, cx);
+        }
         self.graph_request.selection = selection;
         if !warnings.is_empty() {
             let mut message = String::from("Saved repository filter: ");
@@ -759,8 +764,7 @@ impl AppState {
         true
     }
 
-    /// Record one user file-view change. Details keeps writing the legacy
-    /// global preference; the repository override is what a restart restores.
+    /// Record one user file-view change for the repository that rendered it.
     pub fn note_view_file_view(&mut self, epoch: u64, file_view: treering_core::types::FileViewType, cx: &mut Context<Self>) -> bool {
         if epoch != self.repo_epoch {
             return false;

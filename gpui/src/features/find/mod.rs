@@ -907,7 +907,7 @@ impl FindBar {
         cx: &mut Context<Self>,
     ) {
         let session_backed = self.app.read_with(cx, |state, _| state.repo_session().is_some());
-        if session_backed && self.app.read_with(cx, |state, _| state.has_restored_view()) {
+        if session_backed {
             self.app
                 .update(cx, |state, cx| state.note_view_options(patch, cx));
             self.confirmed = Confirmed::from_preferences(

@@ -60,8 +60,11 @@ pub(crate) struct GraphSession {
 impl Default for GraphSession {
     fn default()->Self {Self{query:None,generation:0,pending:None,pending_more:false,pending_options:None,change:None,change_generation:0,change_pending:None,change_pending_target:None,change_pending_query:None}}
 }
+pub(crate) fn valid_graph_token(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 255 && !value.starts_with('-') && !value.chars().any(char::is_control)
+}
 fn validate_token(value:&str)->Result<(),AppError> {
-    if value.is_empty()||value.len()>255||value.starts_with('-')||value.chars().any(char::is_control) {
+    if !valid_graph_token(value) {
         return Err(error(ErrorCode::InvalidRequest,"Branch selection contains an invalid value"));
     }
     Ok(())

@@ -6,7 +6,7 @@ mod actions;
 mod graph;
 pub use actions::{ActionLease,ReplacementDestination,ResolvedAction,ResolvedPull,ResolvedRef,ResolvedStash,ResolvedTarget};
 pub use graph::GraphLease;
-pub(crate) use graph::{GraphWork,GraphCandidate,GraphFlags,PendingSelection,SelectionKind};
+pub(crate) use graph::{GraphWork,GraphCandidate,GraphFlags,PendingSelection,SelectionKind,valid_graph_token};
 #[allow(unused_imports)] // ChangeLease/BoundFile are consumed by SP2 task 6
 pub(crate) use graph::{ChangeLease,ChangeWork,ChangeCandidate,CandidateFile,BoundChange,BoundFile};
 #[allow(unused_imports)] // consumed by SP2 task 5 stash bindings

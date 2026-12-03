@@ -1,5 +1,5 @@
 use crate::{
-    session::error,
+    session::{error, valid_graph_token},
     store::JsonStore,
     types::{
         valid_repo_keys, AppError, ErrorCode, FileViewType, Override, RepoCommitOrdering, RepoKey,
@@ -250,20 +250,23 @@ fn read_view(map: &Map<String, Value>) -> (SavedRepoView, Vec<Warning>) {
         }
     }
     if let Some(value) = map.get(K_BRANCH_GLOBS) {
-        let globs = value.as_array().filter(|list| list.len() <= 16).and_then(|list| {
-            let mut globs = Vec::with_capacity(list.len());
+        let mut damaged = true;
+        if let Some(list) = value.as_array() {
             for item in list {
-                let text = item.as_str()?;
-                if text.len() > 255 || text.bytes().any(|b| b.is_ascii_control()) {
-                    return None;
+                if let Some(glob) = item.as_str().filter(|glob| valid_graph_token(glob)) {
+                    view.branch_filter.globs.push(glob.to_owned());
+                    if view.branch_filter.globs.len() == 16 {
+                        break;
+                    }
                 }
-                globs.push(text.to_owned());
             }
-            Some(globs)
-        });
-        match globs {
-            Some(globs) => view.branch_filter.globs = globs,
-            None => warnings.push(view_warning("invalidViewState", "保存的分支筛选模式串不合法，已使用默认值。")),
+            damaged = view.branch_filter.globs.len() != list.len();
+        }
+        if damaged {
+            warnings.push(view_warning(
+                "invalidViewState",
+                "部分保存的分支筛选模式串不合法，已忽略这些模式串。",
+            ));
         }
     }
     if let Some(value) = map.get(K_COLUMNS) {
@@ -380,9 +383,7 @@ fn validate_view(view: &SavedRepoView) -> Result<(), AppError> {
     if view.branch_filter.globs.len() > 16 {
         return Err(error(ErrorCode::InvalidRequest, "保存的分支筛选模式串过多"));
     }
-    if view.branch_filter.globs.iter().any(|glob| {
-        glob.is_empty() || glob.len() > 255 || glob.starts_with('-') || glob.bytes().any(|b| b.is_ascii_control())
-    }) {
+    if view.branch_filter.globs.iter().any(|glob| !valid_graph_token(glob)) {
         return Err(error(ErrorCode::InvalidRequest, "保存的分支筛选模式串不合法"));
     }
     if view.branch_filter.mode == SavedFilterMode::Branches
@@ -744,6 +745,57 @@ mod tests {
         assert_eq!(reread.columns, wanted);
         let (full, _) = store.get(&key).unwrap();
         assert_eq!(full.name.as_deref(), Some("Saved"));
+    }
+
+    #[test]
+    fn invalid_saved_globs_without_other_criteria_restore_all() {
+        let dir = TestRepo::empty();
+        let store = RepoStateStore::open(&dir.root);
+        let key = repo_key(Path::new("/a")).to_string();
+        for invalid in ["", "-topic*", "topic\u{0085}*"] {
+            let mut state = RepoState::default();
+            state.view.0.insert("branchMode".into(), serde_json::json!("branches"));
+            state.view.0.insert("branchGlobs".into(), serde_json::json!([invalid]));
+            store.put(&key, &state).unwrap();
+
+            let (view, warnings) = store.restore_view(&key).unwrap();
+            assert_eq!(view.branch_filter.mode, SavedFilterMode::All, "{invalid:?}");
+            assert!(view.branch_filter.globs.is_empty());
+            assert!(warnings.iter().any(|warning| warning.code == "invalidViewState"));
+            let (saved, _) = store
+                .save_view(&key, &ViewStatePatch {
+                    columns: Some(columns(170)),
+                    ..ViewStatePatch::default()
+                })
+                .expect("the damaged filter must not poison unrelated saves");
+            assert_eq!(saved.columns, columns(170));
+            assert_eq!(saved.branch_filter, view.branch_filter);
+        }
+    }
+
+    #[test]
+    fn invalid_saved_globs_keep_valid_patterns_and_exact_refs() {
+        let dir = TestRepo::empty();
+        let store = RepoStateStore::open(&dir.root);
+        let key = repo_key(Path::new("/a")).to_string();
+        let mut state = RepoState::default();
+        state.view.0.insert("branchMode".into(), serde_json::json!("branches"));
+        state.view.0.insert("branchRefs".into(), serde_json::json!(["726566732f68656164732f62ff"]));
+        state.view.0.insert("branchGlobs".into(), serde_json::json!(["release/é*", "", 42, "-topic*"]));
+        store.put(&key, &state).unwrap();
+
+        let (view, warnings) = store.restore_view(&key).unwrap();
+        assert_eq!(view.branch_filter.mode, SavedFilterMode::Branches);
+        assert_eq!(view.branch_filter.globs, ["release/é*"]);
+        assert_eq!(view.branch_filter.refs, [b"refs/heads/b\xff".to_vec()]);
+        assert!(warnings.iter().any(|warning| warning.code == "invalidViewState"));
+        let (saved, _) = store
+            .save_view(&key, &ViewStatePatch {
+                columns: Some(columns(170)),
+                ..ViewStatePatch::default()
+            })
+            .unwrap();
+        assert_eq!(saved.branch_filter, view.branch_filter);
     }
 
     fn custom_state() -> RepoState {

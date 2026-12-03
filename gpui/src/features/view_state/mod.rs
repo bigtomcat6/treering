@@ -126,19 +126,6 @@ impl RepoViewSlot {
         delta
     }
 
-    /// The pending value for a field wins over every older outstanding save.
-    fn apply_effective_filter(&mut self, filter: SavedBranchFilter) {
-        if self.dirty.branch_filter.is_some() {
-            self.dirty.branch_filter = Some(filter.clone());
-        }
-        for (_, patch) in &mut self.outstanding {
-            if patch.branch_filter.is_some() {
-                patch.branch_filter = Some(filter.clone());
-            }
-        }
-        self.view.branch_filter = filter;
-    }
-
     fn take_outstanding(&mut self, revision: u64) -> Option<(usize, ViewStatePatch)> {
         let index = self
             .outstanding
@@ -243,18 +230,7 @@ impl ViewStateController {
         slot.restore_base = None;
         let mut overlay = slot.overlay_patch();
         overlay.merge(delta);
-        let pending_filter = overlay.branch_filter.take();
         slot.view.apply_patch(&overlay);
-        // The first read already resolved the pending branch filter against the
-        // fresh catalog, so the effective (surviving) filter supersedes the
-        // pending copy in the dirty queue as well. Use the newest pending value:
-        // a filter edit that arrived while this restore was in flight is the
-        // latest user intent and must not be replaced by the copy captured by
-        // `begin_restore`.
-        if let Some(filter) = pending_filter {
-            slot.view.branch_filter = filter.clone();
-            slot.apply_effective_filter(filter);
-        }
         // A fresh restore is the current authority for this root, including
         // after a replaced directory identity. Keep the old handle only when
         // this window is read-only and the restore issued none.
@@ -409,13 +385,25 @@ impl ViewStateController {
         }
     }
 
-    /// Publish the effective post-resolution filter into the active slot without
-    /// scheduling a save. This is part of the same first-read restoration, not a
-    /// standalone mutation.
-    pub(crate) fn set_effective_filter(&mut self, filter: SavedBranchFilter) {
-        if let Some(slot) = self.active.as_ref().and_then(|path| self.slots.get_mut(path)) {
-            slot.apply_effective_filter(filter);
+    /// Keep a repair newer than any queued or running save. Those jobs carry
+    /// immutable patches, so only a new patch can correct what they write.
+    pub(crate) fn set_effective_filter(
+        &mut self,
+        filter: SavedBranchFilter,
+        repair_missing_refs: bool,
+    ) -> Option<(PathBuf, u64)> {
+        let slot = self.slots.get_mut(self.active.as_ref()?)?;
+        if slot.view.branch_filter == filter {
+            return None;
         }
+        slot.view.branch_filter = filter.clone();
+        if !repair_missing_refs {
+            return None;
+        }
+        slot.dirty.branch_filter = Some(filter);
+        slot.revision = slot.revision.wrapping_add(1);
+        slot.save_failed = false;
+        self.arm_active()
     }
 
     /// Whether the one restore for this binding was claimed but has not
@@ -454,7 +442,7 @@ mod tests {
     use super::{RepoViewSlot, ViewSaveJob, ViewStateController};
     use std::path::PathBuf;
     use treering_core::types::{
-        SavedRepoView, ViewColumnWidths, ViewStatePatch,
+        SavedBranchFilter, SavedFilterMode, SavedRepoView, ViewColumnWidths, ViewStatePatch,
     };
 
     fn path() -> PathBuf {
@@ -488,6 +476,86 @@ mod tests {
 
     fn columns(value: u16) -> ViewColumnWidths {
         ViewColumnWidths { author: value, date: 100, hash: 60 }
+    }
+
+    fn branches(refs: &[&[u8]]) -> SavedBranchFilter {
+        SavedBranchFilter {
+            mode: SavedFilterMode::Branches,
+            refs: refs.iter().map(|raw| raw.to_vec()).collect(),
+            globs: vec![],
+        }
+    }
+
+    #[test]
+    fn repaired_filter_stays_visible_and_saves_behind_older_jobs() {
+        let mut controller = controller_with_handle();
+        let exact = b"refs/heads/kept-\xff";
+        let original = branches(&[exact, b"refs/heads/vanished"]);
+        let repaired = branches(&[exact]);
+        let patch = ViewStatePatch {
+            branch_filter: Some(original.clone()),
+            ..Default::default()
+        };
+        let running = fire(&mut controller, patch.clone()).unwrap();
+        let queued = fire(&mut controller, patch).unwrap();
+        controller.queue_job(queued.clone());
+
+        controller.begin_repo(path(), 2);
+        controller.begin_restore(2).unwrap();
+        let saved = SavedRepoView { branch_filter: original, ..Default::default() };
+        controller
+            .adopt_restore(2, path(), saved.clone(), Some(running.handle.clone()), "fixture".into())
+            .unwrap();
+        let debounce = controller.set_effective_filter(repaired.clone(), true);
+        assert_eq!(controller.view().branch_filter, repaired);
+        let (path, token) = debounce.expect("the repair needs a corrective save");
+        let corrective = controller.mark_timer_fired(path, token).unwrap();
+        controller.queue_job(corrective.clone());
+
+        controller.save_succeeded(&running, saved.clone());
+        assert_eq!(controller.view().branch_filter, repaired);
+        let next = controller.next_job().unwrap();
+        assert!(next == queued, "the original queued job is unchanged");
+        controller.save_succeeded(&next, saved);
+        assert_eq!(
+            controller.view().branch_filter, repaired,
+            "the late stale success must not repaint"
+        );
+
+        let next = controller.next_job().unwrap();
+        assert!(next == corrective);
+        assert_eq!(next.patch.branch_filter, Some(repaired.clone()));
+        controller.save_succeeded(&next, SavedRepoView {
+            branch_filter: repaired.clone(),
+            ..Default::default()
+        });
+        assert_eq!(controller.view().branch_filter, repaired);
+        assert!(controller.arm_active().is_none());
+    }
+
+    #[test]
+    fn newer_filter_edit_supersedes_a_pending_repair() {
+        let mut controller = controller_with_handle();
+        let running = fire(&mut controller, ViewStatePatch {
+            branch_filter: Some(branches(&[b"refs/heads/vanished"])),
+            ..Default::default()
+        }).unwrap();
+        let (path, repair_timer) = controller
+            .set_effective_filter(SavedBranchFilter::default(), true)
+            .expect("pending repair");
+
+        let user_filter = branches(&[b"refs/heads/user-choice"]);
+        let (user_timer, _) = controller
+            .note_edit(1, path.clone(), "fixture".into(), ViewStatePatch {
+                branch_filter: Some(user_filter.clone()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(controller.mark_timer_fired(path.clone(), repair_timer).is_none());
+        controller.save_failed(&running);
+        assert_eq!(controller.view().branch_filter, user_filter);
+        let next = controller.mark_timer_fired(path, user_timer).unwrap();
+        assert_eq!(next.patch.branch_filter, Some(user_filter));
     }
 
     #[test]
