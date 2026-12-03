@@ -578,4 +578,3 @@ mod tests {
         assert!(slot.save_failed);
     }
 }
-
