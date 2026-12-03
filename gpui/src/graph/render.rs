@@ -5,6 +5,7 @@ use gpui::{
     ClickEvent, ContentMask, Context, Div, Hsla, MouseButton, MouseDownEvent, PathBuilder,
     SharedString, StyledText, TextStyle, canvas, div, point, prelude::*, px, quad, rgb, size,
 };
+use std::collections::HashSet;
 use treering_graph::SegmentPart;
 
 use super::rows::{DisplayRow, PagingRow};
@@ -242,6 +243,73 @@ struct DashedSegment {
     colour: Hsla,
 }
 
+/// Paint geometry for the synthetic uncommitted row inserted above its parent.
+#[derive(Clone, Debug, PartialEq)]
+struct UncommittedGeometry {
+    node: PaintedNode,
+    dashed: DashedSegment,
+    /// Active lanes that must continue visually across the inserted row. Without
+    /// them the synthetic row cuts every edge that passes through this span.
+    carried: Vec<(ProjectedSegment, Hsla)>,
+}
+
+/// Build the uncommitted row's node, dashed parent edge and carried lane lines.
+/// The dashed edge ends exactly where the parent node's own incoming edge
+/// begins (the parent centre minus one node radius), so the connection is
+/// geometrically continuous instead of stopping at a row boundary.
+fn uncommitted_geometry(
+    rows: &[DisplayRow],
+    graph: &RepoGraph,
+    row_index: usize,
+    offset: f32,
+) -> UncommittedGeometry {
+    let parent = rows
+        .get(row_index + 1)
+        .and_then(|next| next.commit_index())
+        .and_then(|index| graph.layout.rows.get(index));
+    let parent_column = parent.map_or(0, |row| row.node_column);
+    let top = row_index as f32 * ROW_HEIGHT - offset;
+    let centre = top + ROW_HEIGHT / 2.0;
+    let x = parent_column as f32 * ROW_STEP + GRID_OFFSET_X;
+    let colour = lane_colour(0);
+    let node = PaintedNode {
+        x,
+        y: centre,
+        colour,
+        square: false,
+        hollow: true,
+    };
+    let parent_centre = (row_index + 1) as f32 * ROW_HEIGHT - offset + ROW_HEIGHT / 2.0;
+    let dashed = DashedSegment {
+        start: (x, centre + NODE_SIZE / 2.0),
+        end: (x, parent_centre - NODE_SIZE / 2.0),
+        colour,
+    };
+    let mut seen = HashSet::new();
+    let carried = parent
+        .into_iter()
+        .flat_map(|parent| &parent.segments)
+        .filter(|segment| segment.part != SegmentPart::Outgoing)
+        .filter(|segment| segment.start_column != parent_column)
+        .filter(|segment| seen.insert(segment.start_column))
+        .map(|segment| {
+            let lane_x = GRID_OFFSET_X + segment.start_column as f32 * ROW_STEP;
+            (
+                ProjectedSegment {
+                    start: (lane_x, top),
+                    end: (lane_x, top + ROW_HEIGHT),
+                },
+                lane_colour(segment.color_index),
+            )
+        })
+        .collect();
+    UncommittedGeometry {
+        node,
+        dashed,
+        carried,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_ready(
     graph: &RepoGraph,
@@ -305,28 +373,11 @@ pub(super) fn render_ready(
             DisplayRow::Uncommitted { .. } => {
                 // The uncommitted row is inserted above its parent, so the
                 // parent is the next display row when it is loaded.
-                let parent_column = rows
-                    .get(row_index + 1)
-                    .and_then(|next| next.commit_index())
-                    .and_then(|index| graph.layout.rows.get(index))
-                    .map(|row| row.node_column)
-                    .unwrap_or(0);
-                if parent_column < visible_lanes {
-                    let x = parent_column as f32 * ROW_STEP + GRID_OFFSET_X;
-                    let top = row_index as f32 * ROW_HEIGHT - offset;
-                    let colour = lane_colour(0);
-                    nodes.push(PaintedNode {
-                        x,
-                        y: top + ROW_HEIGHT / 2.0,
-                        colour,
-                        square: false,
-                        hollow: true,
-                    });
-                    dashed.push(DashedSegment {
-                        start: (x, top + ROW_HEIGHT / 2.0 + NODE_SIZE / 2.0),
-                        end: (x, top + ROW_HEIGHT),
-                        colour,
-                    });
+                let geometry = uncommitted_geometry(rows, graph, row_index, offset);
+                if geometry.node.x <= graph_width(visible_lanes) {
+                    nodes.push(geometry.node);
+                    dashed.push(geometry.dashed);
+                    paths.extend(geometry.carried);
                 }
             }
         }
@@ -401,15 +452,30 @@ pub(super) fn render_ready(
             .flex()
             .items_center();
         if let Some(target) = target.clone() {
-            let compare_click = matches!(target, RowTarget::Commit { .. });
+            // Both a commit row and the retained uncommitted row are valid
+            // comparison endpoints; a stash row is not.
+            let compare_click = matches!(
+                target,
+                RowTarget::Commit { .. } | RowTarget::Uncommitted
+            );
             let emit_raw = None;
+            let click_target = target.clone();
             row_div = row_div
                 .on_click(cx.listener(
                     move |this: &mut super::GraphView, event: &ClickEvent, window, cx| {
                         this.focus.focus(window);
-                        // The row index belongs to the frame this hook was drawn in.
+                        // The painted identity and its index belong to the
+                        // frame this hook was drawn in. Selection resolves by
+                        // identity, so a same-revision append that shifted
+                        // rows cannot make this click land on another commit.
                         let secondary = event.modifiers().secondary();
-                        this.click_index(graph_revision, row_index, secondary && compare_click, cx);
+                        this.click_painted(
+                            graph_revision,
+                            click_target.clone(),
+                            row_index,
+                            secondary && compare_click,
+                            cx,
+                        );
                     },
                 ))
                 .on_mouse_down(

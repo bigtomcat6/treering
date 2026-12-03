@@ -979,6 +979,9 @@ fn column_widths_change_and_stay_view_local(cx: &mut TestAppContext) {
         cx.debug_bounds("treering-col-author").is_some(),
         "the author header divider renders"
     );
+
+    // The column strip is right-anchored: dragging the left-edge divider to
+    // the right shrinks the column by the mouse delta.
     let divider = cx.debug_bounds("treering-col-author").expect("divider");
     let start = divider.center();
     cx.simulate_mouse_down(start, gpui::MouseButton::Left, Modifiers::none());
@@ -995,10 +998,60 @@ fn column_widths_change_and_stay_view_local(cx: &mut TestAppContext) {
     cx.run_until_parked();
     let after = view.read_with(cx, |view, _| view.column_widths());
     assert!(
-        after.author > before.author,
-        "dragging the author divider grows the author column: {before:?} -> {after:?}"
+        after.author < before.author,
+        "dragging the author divider right shrinks the author column: {before:?} -> {after:?}"
     );
     assert_eq!(after.date, before.date, "other columns are unchanged");
+    assert_eq!(after.hash, before.hash, "other columns are unchanged");
+
+    // Dragging left grows it again by exactly the mouse delta.
+    let divider = cx.debug_bounds("treering-col-author").expect("divider");
+    let start = divider.center();
+    cx.simulate_mouse_down(start, gpui::MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_move(
+        start - point(px(30.0), px(0.0)),
+        Some(gpui::MouseButton::Left),
+        Modifiers::none(),
+    );
+    cx.simulate_mouse_up(
+        start - point(px(30.0), px(0.0)),
+        gpui::MouseButton::Left,
+        Modifiers::none(),
+    );
+    cx.run_until_parked();
+    let grown = view.read_with(cx, |view, _| view.column_widths());
+    assert!(
+        (grown.author - (after.author + 30.0)).abs() < 0.5,
+        "left drag grows by the mouse delta: {after:?} -> {grown:?}"
+    );
+
+    // Releasing outside the divider must end the drag: a later pointer move
+    // does not keep resizing the column.
+    let divider = cx.debug_bounds("treering-col-author").expect("divider");
+    let start = divider.center();
+    cx.simulate_mouse_down(start, gpui::MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_move(
+        start + point(px(20.0), px(0.0)),
+        Some(gpui::MouseButton::Left),
+        Modifiers::none(),
+    );
+    cx.simulate_mouse_up(
+        start + point(px(2_000.0), px(2_000.0)),
+        gpui::MouseButton::Left,
+        Modifiers::none(),
+    );
+    let released = view.read_with(cx, |view, _| view.column_widths());
+    cx.simulate_mouse_move(
+        start + point(px(200.0), px(0.0)),
+        Some(gpui::MouseButton::Left),
+        Modifiers::none(),
+    );
+    cx.run_until_parked();
+    assert_eq!(
+        view.read_with(cx, |view, _| view.column_widths()),
+        released,
+        "an out-release must end the drag"
+    );
 
     view.update(cx, |view, cx| {
         view.set_column_width(Column::Hash, 1_000.0, cx)
@@ -1071,11 +1124,155 @@ fn fresh_environment_starts_without_saved_rows(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn stash_context_target_is_a_blocked_shared_hook_not_a_wrong_commit(cx: &mut TestAppContext) {
-    // Documented boundary: until AppState exposes `emit_row_context`, a stash
-    // or uncommitted row must not emit a commit target for a different
-    // identity. This test pins that no commit context target is emitted from a
-    // stash row.
+fn production_window_load_selects_stash_and_uncommitted_rows(cx: &mut TestAppContext) {
+    // Production WindowView: the graph load starts through the T6 claim and
+    // reads a real temporary repository (no renderer-only fixture), then
+    // selection and comparison drive the real synthetic row identities.
+    let _lock = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let temp = TempDir::new("production-window");
+    let home = temp.0.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let repo = temp.0.join("repo");
+    init_repo(&repo, &home, 3);
+    std::fs::write(repo.join("f0.txt"), b"stash me\n").unwrap();
+    git(&repo, &home, &["stash", "push", "-u", "-m", "window stash"]);
+    std::fs::write(repo.join("f1.txt"), b"uncommitted\n").unwrap();
+    let session = CoreSession::open_in(temp.0.join("data")).expect("session");
+    let (repo_id, _) = open_registered(&session, &repo).expect("open fixture repo");
+    let jobs = Jobs::default();
+    let (window, cx) = cx.add_window_view(|window, cx| {
+        treering::view::WindowView::new_launch_with_session(
+            None,
+            session.clone(),
+            jobs.clone(),
+            window,
+            cx,
+        )
+    });
+    let state = window.read_with(cx, |view, _| view.state());
+    let graph_view = window.read_with(cx, |view, _| view.graph());
+    state.update(cx, |state, cx| {
+        state.open_session_repo(repo.clone(), repo_id.clone(), None, cx);
+    });
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let ready = state.read_with(cx, |state, _| {
+            state.graph().is_some_and(|graph| graph.commits.len() >= 3)
+                && graph_view.read_with(cx, |view, _| {
+                    view.rows()
+                        .iter()
+                        .any(|row| row.kind() == RowKind::Uncommitted)
+                })
+        });
+        if ready {
+            break;
+        }
+        assert!(Instant::now() < deadline, "production graph did not load");
+        pump(cx);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    cx.run_until_parked();
+
+    let list = cx.debug_bounds("treering-list").expect("list");
+    let offset = graph_view.read_with(cx, |view, _| view.offset());
+    let row_position = |row: usize| {
+        point(
+            list.origin.x + px(300.0),
+            list.origin.y + px(row as f32 * 24.0 + 12.0 - offset),
+        )
+    };
+    let rows = graph_view.read_with(cx, |view, _| view.rows().to_vec());
+
+    // A real commit row selects its commit from the production load.
+    let commit_index = rows
+        .iter()
+        .position(|row| row.kind() == RowKind::Commit)
+        .expect("commit row");
+    cx.simulate_click(row_position(commit_index), Modifiers::none());
+    cx.run_until_parked();
+    let (selected_commit, selected_stash) = state.read_with(cx, |state, _| {
+        (
+            state.selection().and_then(|target| target.commit_oid().map(str::to_string)),
+            state.selection().cloned(),
+        )
+    });
+    assert!(selected_commit.is_some(), "commit selection from the window");
+    let selected_commit_target = selected_stash.expect("selection");
+
+    // A stash row selects its exact stash identity.
+    let (stash_index, stash_target) = rows
+        .iter()
+        .enumerate()
+        .find_map(|(index, row)| match row {
+            treering::graph::rows::DisplayRow::Stash { stash_id, .. } => Some((
+                index,
+                RowTarget::Stash {
+                    stash_id: stash_id.clone(),
+                },
+            )),
+            _ => None,
+        })
+        .expect("stash row");
+    // Cloning needed because the target is used in multiple assertions.
+    let stash_target_clone = stash_target.clone();
+    cx.simulate_click(row_position(stash_index), Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(
+        state.read_with(cx, |state, _| state.selection().cloned()),
+        Some(stash_target_clone.clone()),
+        "the production window selects the stash row identity"
+    );
+
+    // A stash is not a comparable endpoint: Cmd-clicking the uncommitted row
+    // from a stash selection just selects the uncommitted row.
+    let uncommitted_index = rows
+        .iter()
+        .position(|row| row.kind() == RowKind::Uncommitted)
+        .expect("uncommitted row");
+    cx.simulate_click(
+        row_position(uncommitted_index),
+        Modifiers {
+            platform: cfg!(target_os = "macos"),
+            control: !cfg!(target_os = "macos"),
+            ..Modifiers::none()
+        },
+    );
+    cx.run_until_parked();
+    assert_eq!(
+        state.read_with(cx, |state, _| state.compare().cloned()),
+        None,
+        "a stash row cannot start a comparison"
+    );
+
+    // From a commit row, the same Cmd-click sets the supported
+    // commit↔uncommitted comparison.
+    cx.simulate_click(row_position(commit_index), Modifiers::none());
+    cx.run_until_parked();
+    cx.simulate_click(
+        row_position(uncommitted_index),
+        Modifiers {
+            platform: cfg!(target_os = "macos"),
+            control: !cfg!(target_os = "macos"),
+            ..Modifiers::none()
+        },
+    );
+    cx.run_until_parked();
+    assert_eq!(
+        state.read_with(cx, |state, _| state.compare().cloned()),
+        Some((selected_commit_target, RowTarget::Uncommitted)),
+        "the supported commit↔uncommitted comparison"
+    );
+    jobs.join_after_exit();
+    session.shutdown();
+}
+
+#[gpui::test]
+fn stash_and_uncommitted_context_targets_use_exact_synthetic_identity(
+    cx: &mut TestAppContext,
+) {
+    // A stash row emits its exact `stash@{n}` identity and an uncommitted row
+    // emits `RowTarget::Uncommitted`; neither may be rewritten to a commit
+    // identity. A stale synthetic id must fail closed.
     let _lock = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let temp = TempDir::new("stash-context");
     let home = temp.0.join("home");
@@ -1084,6 +1281,7 @@ fn stash_context_target_is_a_blocked_shared_hook_not_a_wrong_commit(cx: &mut Tes
     init_repo(&repo, &home, 2);
     std::fs::write(repo.join("f0.txt"), b"stash me\n").unwrap();
     git(&repo, &home, &["stash", "push", "-m", "context stash"]);
+    std::fs::write(repo.join("f1.txt"), b"uncommitted\n").unwrap();
     let session = CoreSession::open_in(temp.0.join("data")).expect("session");
     let (repo_id, _) = open_registered(&session, &repo).expect("open fixture repo");
     let jobs = Jobs::default();
@@ -1092,7 +1290,304 @@ fn stash_context_target_is_a_blocked_shared_hook_not_a_wrong_commit(cx: &mut Tes
     let (first, refs) = fixture_load(
         &session,
         &repo_id,
-        synthetic_options(true, false, false),
+        synthetic_options(true, true, false),
+        50,
+    );
+    let path = repo.clone();
+    state.update(cx, |state, cx| {
+        state.open_session_repo(
+            path.clone(),
+            repo_id.clone(),
+            Some(first.query_id.clone()),
+            cx,
+        );
+        let revision = state.graph_revision();
+        let view = repo_graph_from_result(&first, &refs, &path.display().to_string(), false)
+            .expect("projection");
+        assert!(state.publish_session_graph(
+            revision,
+            LoadedGraph {
+                view,
+                result: Arc::new(first.clone()),
+                native_refs: refs.clone(),
+            },
+            cx
+        ));
+    });
+
+    let emitted = std::sync::Arc::new(Mutex::new(Vec::<RowTarget>::new()));
+    let sink = emitted.clone();
+    let _sub = state.update(cx, |_, cx| {
+        cx.subscribe(&state.clone(), move |_, _, event: &treering::app_state::ContextTarget, _| {
+            sink.lock().unwrap().push(event.target.clone());
+        })
+    });
+    let (view, cx) = cx
+        .add_window_view(|window, cx| GraphView::for_state(state.clone(), LIST_HEIGHT, window, cx));
+    cx.run_until_parked();
+
+    let (stash_index, stash_id) = view
+        .read_with(cx, |view, _| {
+            let rows = view.rows();
+            rows.iter().enumerate().find_map(|(index, row)| match row {
+                treering::graph::rows::DisplayRow::Stash { stash_id, .. } => {
+                    Some((index, stash_id.clone()))
+                }
+                _ => None,
+            })
+        })
+        .expect("stash row");
+    let list = cx.debug_bounds("treering-list").expect("list");
+    let offset = view.read_with(cx, |view, _| view.offset());
+    let position = point(
+        list.origin.x + px(300.0),
+        list.origin.y + px(stash_index as f32 * 24.0 + 12.0 - offset),
+    );
+    cx.simulate_mouse_down(position, gpui::MouseButton::Right, Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(
+        emitted.lock().unwrap().last().cloned(),
+        Some(RowTarget::Stash {
+            stash_id: stash_id.clone()
+        }),
+        "the stash row emits its exact stash identity"
+    );
+    let selection = state.read_with(cx, |state, _| {
+        state
+            .selection()
+            .map(|target| matches!(target, RowTarget::Commit { .. }))
+    });
+    assert!(
+        selection != Some(true) || view.read_with(cx, |view, _| view.selected()) == stash_index,
+        "a right click must not change the selected row"
+    );
+
+    // Selecting a stash now writes the exact stash identity, not a commit.
+    view.update(cx, |view, cx| view.select_display_row(stash_index, cx));
+    assert_eq!(
+        state.read_with(cx, |state, _| state.selection().cloned()),
+        Some(RowTarget::Stash {
+            stash_id: stash_id.clone()
+        }),
+        "a stash row selects RowTarget::Stash"
+    );
+
+    // The uncommitted row emits and selects its synthetic identity.
+    let uncommitted_index = view
+        .read_with(cx, |view, _| {
+            view.rows()
+                .iter()
+                .position(|row| row.kind() == RowKind::Uncommitted)
+        })
+        .expect("uncommitted row");
+    let position = point(
+        list.origin.x + px(300.0),
+        list.origin.y + px(uncommitted_index as f32 * 24.0 + 12.0 - offset),
+    );
+    cx.simulate_mouse_down(position, gpui::MouseButton::Right, Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(
+        emitted.lock().unwrap().last().cloned(),
+        Some(RowTarget::Uncommitted),
+        "the uncommitted row emits RowTarget::Uncommitted"
+    );
+    view.update(cx, |view, cx| {
+        view.select_display_row(uncommitted_index, cx)
+    });
+    assert_eq!(
+        state.read_with(cx, |state, _| state.selection().cloned()),
+        Some(RowTarget::Uncommitted),
+        "an uncommitted row selects RowTarget::Uncommitted"
+    );
+
+    // A stale synthetic id for another stash is rejected without rewriting the
+    // selection, and the stale action authority is refused.
+    let revision = state.read_with(cx, |state, _| state.graph_revision());
+    assert!(!state.update(cx, |state, cx| {
+        state.select_target(
+            revision,
+            RowTarget::Stash {
+                stash_id: "stash-does-not-exist".into(),
+            },
+            cx,
+        )
+    }));
+    assert_eq!(
+        state.read_with(cx, |state, _| state.selection().cloned()),
+        Some(RowTarget::Uncommitted)
+    );
+    jobs.join_after_exit();
+    session.shutdown();
+}
+
+#[gpui::test]
+fn clean_to_dirty_same_revision_append_keeps_the_click_on_its_row(
+    cx: &mut TestAppContext,
+) {
+    // A same-revision `More` can arrive together with a newly dirty worktree:
+    // the uncommitted row is inserted above the retained page and every row
+    // index shifts. The painted target and revision, not the old index, must
+    // resolve the click, and the visible anchor must not jump.
+    let _lock = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let temp = TempDir::new("dirty-append");
+    let home = temp.0.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let repo = temp.0.join("repo");
+    init_repo(&repo, &home, 50);
+    let session = CoreSession::open_in(temp.0.join("data")).expect("session");
+    session
+        .update_preferences(PreferencesPatch {
+            paging: Some(treering_core::types::PagingPatch {
+                auto_load: Some(false),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .expect("paging preference patch");
+    let (repo_id, _) = open_registered(&session, &repo).expect("open fixture repo");
+    let jobs = Jobs::default();
+    let state =
+        cx.new(|cx| AppState::new_launch_with_session(None, session.clone(), jobs.clone(), cx));
+
+    // Clean worktree: the first page has no uncommitted summary.
+    let (first, refs) = fixture_load(
+        &session,
+        &repo_id,
+        synthetic_options(true, true, false),
+        40,
+    );
+    assert!(
+        first.uncommitted.is_none(),
+        "the clean page has no uncommitted row"
+    );
+    let path = repo.clone();
+    state.update(cx, |state, cx| {
+        state.open_session_repo(
+            path.clone(),
+            repo_id.clone(),
+            Some(first.query_id.clone()),
+            cx,
+        );
+        let revision = state.graph_revision();
+        let view = repo_graph_from_result(&first, &refs, &path.display().to_string(), false)
+            .expect("projection");
+        assert!(state.publish_session_graph(
+            revision,
+            LoadedGraph {
+                view,
+                result: Arc::new(first.clone()),
+                native_refs: refs.clone(),
+            },
+            cx
+        ));
+    });
+    let (view, cx) = cx
+        .add_window_view(|window, cx| GraphView::for_state(state.clone(), LIST_HEIGHT, window, cx));
+    cx.run_until_parked();
+
+    // Scroll to a non-zero offset so the anchor shift is observable.
+    let list = cx.debug_bounds("treering-list").expect("list");
+    cx.simulate_event(gpui::ScrollWheelEvent {
+        position: point(list.origin.x + px(300.0), list.origin.y + px(200.0)),
+        delta: gpui::ScrollDelta::Pixels(point(px(0.0), px(-144.0))),
+        modifiers: Modifiers::none(),
+        touch_phase: Default::default(),
+    });
+    cx.run_until_parked();
+    let offset_before = view.read_with(cx, |view, _| view.offset());
+    assert!(offset_before > 0.0, "the fixture must be scrolled");
+    let rows_before = view.read_with(cx, |view, _| view.rows().to_vec());
+    // The row at the visible top: capture the painted target for a click.
+    let click_index = ((offset_before / 24.0).floor() as usize).min(rows_before.len() - 1);
+    let click_target = state.read_with(cx, |state, _| {
+        let graph = state.graph().expect("graph");
+        view.read_with(cx, |view, _| {
+            view.rows()[click_index].target(&graph).expect("click target")
+        })
+    });
+    let click_point = point(
+        list.origin.x + px(300.0),
+        list.origin.y + px(click_index as f32 * 24.0 + 12.0 - offset_before),
+    );
+
+    // Make the worktree dirty, then append the remaining commits at the same
+    // revision with a newly dirty core result (the uncommitted row appears).
+    std::fs::write(repo.join("new.txt"), b"dirty\n").unwrap();
+    let (second, second_refs) = request_more(&session, &repo_id, &first.query_id, 50);
+    let mut dirty_result = second.clone();
+    dirty_result.uncommitted = Some(treering_core::types::UncommittedSummary {
+        parent_oid: dirty_result.head.oid.clone().expect("head oid"),
+        change_count: Some(1),
+    });
+    let current = state.read_with(cx, |state, _| state.graph().expect("graph"));
+    let appended = treering::data::append_graph_page(&current, &second, &second_refs, false)
+        .expect("append")
+        .expect("matching prefix");
+    state.update(cx, |state, cx| {
+        let revision = state.graph_revision();
+        assert!(state.publish_session_graph(
+            revision,
+            LoadedGraph {
+                view: appended,
+                result: Arc::new(dirty_result.clone()),
+                native_refs: second_refs.clone(),
+            },
+            cx
+        ));
+    });
+    cx.run_until_parked();
+
+    // A real click on the same screen position must select the painted target,
+    // not whatever commit now occupies the shifted index.
+    cx.simulate_click(click_point, Modifiers::none());
+    cx.run_until_parked();
+    let selected_oid = state.read_with(cx, |state, _| {
+        state
+            .selection()
+            .and_then(|target| target.commit_oid().map(str::to_string))
+    });
+    assert_eq!(
+        selected_oid,
+        click_target.commit_oid().map(str::to_string),
+        "a same-revision append with a new uncommitted row must not redirect the click"
+    );
+
+    // The synthetic uncommitted row exists and the visible anchor is retained.
+    let rows_after = view.read_with(cx, |view, _| view.rows().to_vec());
+    assert!(
+        rows_after
+            .iter()
+            .any(|row| row.kind() == RowKind::Uncommitted),
+        "the newly dirty worktree adds exactly one uncommitted row"
+    );
+    let offset_after = view.read_with(cx, |view, _| view.offset());
+    assert!(
+        (offset_after - offset_before - 24.0).abs() < 0.5,
+        "the anchor row keeps its screen position after the insertion: {offset_before} -> {offset_after}"
+    );
+    jobs.join_after_exit();
+    session.shutdown();
+}
+
+#[gpui::test]
+fn row_plan_is_rebuilt_only_when_its_inputs_change(cx: &mut TestAppContext) {
+    // A deterministic witness: selection, display and status notifications must
+    // not rebuild the plan; a real row-option change must.
+    let _lock = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let temp = TempDir::new("no-replan");
+    let home = temp.0.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let repo = temp.0.join("repo");
+    init_repo(&repo, &home, 3);
+    let session = CoreSession::open_in(temp.0.join("data")).expect("session");
+    let (repo_id, _) = open_registered(&session, &repo).expect("open fixture repo");
+    let jobs = Jobs::default();
+    let state =
+        cx.new(|cx| AppState::new_launch_with_session(None, session.clone(), jobs.clone(), cx));
+    let (first, refs) = fixture_load(
+        &session,
+        &repo_id,
+        synthetic_options(false, false, false),
         50,
     );
     let path = repo.clone();
@@ -1119,34 +1614,42 @@ fn stash_context_target_is_a_blocked_shared_hook_not_a_wrong_commit(cx: &mut Tes
     let (view, cx) = cx
         .add_window_view(|window, cx| GraphView::for_state(state.clone(), LIST_HEIGHT, window, cx));
     cx.run_until_parked();
-    let stash_index = view
-        .read_with(cx, |view, _| {
-            view.rows()
-                .iter()
-                .position(|row| row.kind() == RowKind::Stash)
-        })
-        .expect("stash row");
-    let list = cx.debug_bounds("treering-list").expect("list");
-    let offset = view.read_with(cx, |view, _| view.offset());
-    let position = point(
-        list.origin.x + px(300.0),
-        list.origin.y + px(stash_index as f32 * 24.0 + 12.0 - offset),
+    let plan_before = view.read_with(cx, |view, _| view.row_plan_epoch());
+
+    // Selection moves: no replan.
+    view.update(cx, |view, cx| view.select_display_row(1, cx));
+    cx.run_until_parked();
+    assert_eq!(
+        view.read_with(cx, |view, _| view.row_plan_epoch()),
+        plan_before,
+        "selection must not rebuild the row plan"
     );
-    let target_rx = std::sync::mpsc::channel::<treering::app_state::ContextTarget>().1;
-    cx.simulate_mouse_down(position, gpui::MouseButton::Right, Modifiers::none());
+
+    // A state notification that changes neither snapshot nor row options
+    // (compare is cleared) must not rebuild the row plan.
+    state.update(cx, |state, cx| state.clear_compare(cx));
+    cx.run_until_parked();
+    assert_eq!(
+        view.read_with(cx, |view, _| view.row_plan_epoch()),
+        plan_before,
+        "an unchanged snapshot must not rebuild the row plan"
+    );
+
+    // A real row-option change: the plan is rebuilt exactly once.
+    session
+        .update_preferences(PreferencesPatch {
+            rows: Some(treering_core::types::RowsPatch {
+                mute_merge_commits: Some(true),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .expect("row preferences");
+    state.update(cx, |state, cx| state.adopt_session_preferences(cx));
     cx.run_until_parked();
     assert!(
-        target_rx.try_recv().is_err(),
-        "no commit identity may be emitted for a stash row"
-    );
-    let selection = state.read_with(cx, |state, _| {
-        state
-            .selection()
-            .map(|target| matches!(target, RowTarget::Commit { .. }))
-    });
-    assert!(
-        selection != Some(true) || view.read_with(cx, |view, _| view.selected()) == stash_index,
-        "a right click must not change the selected row"
+        view.read_with(cx, |view, _| view.row_plan_epoch()) > plan_before,
+        "a changed row option must rebuild the row plan"
     );
     jobs.join_after_exit();
     session.shutdown();

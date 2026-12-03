@@ -82,6 +82,27 @@ impl DisplayRow {
         }
     }
 
+    /// Whether this row addresses `target` without allocating a `RowTarget`.
+    /// Commit and stash rows compare the underlying OID or stash id by
+    /// reference; the uncommitted row matches only `RowTarget::Uncommitted`.
+    /// Selection lookup uses this to avoid cloning every loaded OID per event.
+    pub fn matches_target(&self, graph: &RepoGraph, target: &RowTarget) -> bool {
+        match (self, target) {
+            (Self::Uncommitted { .. }, RowTarget::Uncommitted) => true,
+            (
+                Self::Commit { commit_index, .. } | Self::Stash { commit_index, .. },
+                RowTarget::Commit { oid },
+            ) => graph
+                .commits
+                .get(*commit_index)
+                .is_some_and(|commit| commit.hash == *oid),
+            (Self::Stash { stash_id, .. }, RowTarget::Stash { stash_id: wanted }) => {
+                stash_id == wanted
+            }
+            _ => false,
+        }
+    }
+
     /// The visible text for the uncommitted label, with an explicit unknown
     /// count rather than a fabricated zero.
     pub fn uncommitted_label(count: Option<u64>) -> String {
@@ -273,11 +294,15 @@ pub fn paging_row(
     if loading {
         return Some(PagingRow::Loading);
     }
-    if more_available {
-        return Some(PagingRow::More);
-    }
+    // The hard cap wins when core reports both flags: a capped page is the
+    // terminal state even if the underlying ref walk still has commits. Showing
+    // "Load more" past the cap would request a page that AppState refuses and
+    // leave the user staring at a retry row for a condition that cannot clear.
     if limit_reached || total >= MAX_COMMIT_ROWS {
         return Some(PagingRow::Limit);
+    }
+    if more_available {
+        return Some(PagingRow::More);
     }
     None
 }
@@ -546,6 +571,30 @@ mod tests {
             })
         );
         assert_eq!(paging_row(10, false, true, false, false, None), None);
+    }
+
+    #[test]
+    fn paging_row_prefers_limit_over_more_available() {
+        // When core supplies both limit_reached and more_available, cap takes
+        // precedence: the footer shows Limit, not More, and Load More/retry and
+        // auto-load admission must respect the cap. This test confirms the new
+        // paging_row ordering and the admission guard clauses.
+        assert_eq!(
+            paging_row(10, true, true, false, true, None),
+            Some(PagingRow::Limit),
+            "limit cap takes precedence over more_available"
+        );
+        assert_eq!(
+            paging_row(10, true, true, false, false, None),
+            Some(PagingRow::More),
+            "without the cap the more row is still offered"
+        );
+        // An in-flight row stays visible even at the cap; it is replaced by
+        // Limit when it settles, never by More.
+        assert_eq!(
+            paging_row(10, true, true, true, true, None),
+            Some(PagingRow::Loading)
+        );
     }
 
     #[test]

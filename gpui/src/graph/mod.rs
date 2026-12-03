@@ -1,33 +1,23 @@
 //! The commit graph view. It owns scrolling, focus, loading/error presentation
 //! and bounded painting, and reads/writes selection only through `AppState`.
 //!
-//! T6-owned integration point (pending lands): do not call AppState methods that
-//! do not exist yet. When T6 lands, `GraphView` entrypoints claim/release
-//! around the real worker as follows:
-//!   * `start_load(revision)` first reads AppState revision and calls
-//!     `AppState::begin_graph_load(revision)` in the same read; a `None` return
-//!     means there is no retained load for this view to own and `start_load`
-//     must not start a worker itself. A `Some(count)` return claims the load:
-//!     use that count as the `LoadGraphRequest::Load` count (a refresh retains
-//!     the requested count instead of recomputing `preferences.paging.initial_count`).
-//!   * On a current terminal success, publish through the retained AppState
-//!     methods (`publish_session_graph`/`publish_graph`); T6 settles one deferred
-//!     notification afterward. The view observer adopts the new graph `Arc` even
-//!     at the same revision (`Arc::ptr_eq` branch below) so matching-prefix
-//!     appends preserve offset/selection without a revision bump.
-//!   * On a current failure, call `AppState::fail_graph_load(revision, reason,
-//!     cx)`; if it returns true the visible page stays and the failure is shown
-//!     as the retry row; if false, fall back to `LoadState::Failed`. The view
-//!     must never clear its rows before calling it.
-//!   * Release is handled by invalidating/dropping the `JobSlot`; no additional
-//!     claim-release call is taken unless the final T6 contract specifies one.
-//!   * `finish_action(repo_epoch, refresh_needed, cx)` is owned by AppState/actions
-//!     and is never called from `graph/**`; when it triggers a refresh revision,
-//!     the existing same-repository retention path below handles it.
+//! T6 integration (landed):
+//!   * `start_load(revision)` calls `AppState::begin_graph_load(revision)` and
+//!     starts a worker only when it returns `Some(count)`. That count is the
+//!     `LoadGraphRequest::Load` count, so a refresh retains the requested count.
+//!   * On a current terminal success the view publishes through
+//!     `publish_session_graph`/`publish_graph`; T6 clears its claim and settles
+//!     one deferred notification. The observer adopts a changed graph `Arc` even
+//!     at the same revision so a matching-prefix append preserves the rows.
+//!   * On a current failure it calls `AppState::fail_graph_load(revision,
+//!     reason, cx)`. `true` keeps the visible page and presents the failure as
+//!     the retry row; `false` falls back to `LoadState::Failed`.
+//!   * `finish_action(repo_epoch, refresh_needed, cx)` is owned by
+//!     AppState/actions and is never called from `graph/**`; when it triggers a
+//!     refresh revision, the same-repository retention path below handles it.
 //!   * `emit_row_context(revision, RowTarget, raw_ref, position)` and exact
-//!     retained synthetic-target membership in `select_target` remain pending
-//!     shared followups; until they land, stash/uncommitted rows emit no commit
-//!     identity and a stash row selects its stable underlying commit OID.
+//!     retained synthetic-target membership in `select_target` are the shared
+//!     contract; stash and uncommitted rows use them instead of a commit id.
 
 mod render;
 pub mod rows;
@@ -262,6 +252,13 @@ pub struct GraphView {
     display_epoch: u64,
     preferences_epoch: u64,
     load_generation: u64,
+    /// The exact snapshot and row inputs that produced `rows`. A state event
+    /// that leaves these unchanged must not rebuild the row plan.
+    planned_graph: Option<Arc<RepoGraph>>,
+    planned_core: Option<Arc<GraphResult>>,
+    planned_options: RowOptions,
+    /// Deterministic witness for tests: how many times the row plan was built.
+    row_plan_epoch: u64,
     loader: GraphLoader,
     _state_observer: Option<gpui::Subscription>,
 }
@@ -338,6 +335,10 @@ impl GraphView {
             display_epoch,
             preferences_epoch: state.read_with(cx, |state, _| state.preferences_epoch()),
             load_generation: 0,
+            planned_graph: None,
+            planned_core: None,
+            planned_options: row_options(&preferences),
+            row_plan_epoch: 0,
             loader,
             _state_observer: None,
         };
@@ -359,7 +360,7 @@ impl GraphView {
     fn start_load(&mut self, revision: u64, cx: &mut Context<Self>) {
         self.load.invalidate();
         self.load_generation = self.load_generation.wrapping_add(1);
-        let (path, query, label, session, repo, request, raw_refs, preferences, repo_epoch) =
+        let (path, query, label, session, repo, request, raw_refs, repo_epoch) =
             self.app.read_with(cx, |state, _| {
                 (
                     state.requested_path().to_path_buf(),
@@ -369,21 +370,30 @@ impl GraphView {
                     state.repo_session().cloned(),
                     state.graph_request().clone(),
                     state.requested_raw_refs().to_vec(),
-                    state.preferences(),
                     state.repo_epoch(),
                 )
             });
-        // Claim point for the pending T6 hook: once
-        // `AppState::begin_graph_load(revision) -> Option<usize>` lands, this
-        // read returns the retained requested count (refresh) or `None` when
-        // no worker should start. Today the view owns the count itself.
-        self.state = LoadState::Loading {
-            path: label.clone(),
+        // Claim the read through the T6 owner. `None` means this revision has
+        // no retained load for this view to own (a refresh or more read already
+        // claimed it), so no worker starts here.
+        let Some(count) = self
+            .app
+            .update(cx, |state, _| state.begin_graph_load(revision))
+        else {
+            return;
         };
+        // A first load or a replacement shows the loading state. A
+        // same-repository refresh retains the visible page and its rows until
+        // T6 publishes or fails the claim.
+        if !matches!(self.state, LoadState::Ready(_)) {
+            self.state = LoadState::Loading {
+                path: label.clone(),
+            };
+            self.rows.clear();
+        }
         let state = self.app.clone();
         let jobs = self.app.read_with(cx, |state, _| state.jobs());
         if let (Some(session), Some(repo)) = (session, repo) {
-            let count = preferences.paging.initial_count.max(1);
             let first_parent = request.options.first_parent;
             let path_label = label.clone();
             let repo_id = repo.repo_id.clone();
@@ -490,14 +500,24 @@ impl GraphView {
     }
 
     fn fail_load(&mut self, path: String, error: String, cx: &mut Context<Self>) {
-        // Failure-release point for the pending T6 hook: once
-        // `AppState::fail_graph_load(revision, reason, cx) -> bool` lands, a
-        // current failure calls it first. `true` means the visible page and its
-        // rows stay, so this view must not replace them with
-        // `LoadState::Failed`; `false` keeps today's whole-view failure. Until
-        // the hook exists there is no retained-page failure source, so the
-        // whole-view path is the only truthful presentation.
+        // Release through the T6 owner first. `true` means the retained page
+        // and rows stay, so the failure is presented in place (the end row)
+        // instead of replacing the view. `false` (or a stale revision) keeps
+        // the whole-view failure path, which is the only truthful presentation
+        // when there is no retained page.
+        let revision = self.graph_revision;
+        let had_page = matches!(self.state, LoadState::Ready(_));
+        let kept = self.app.update(cx, |state, cx| {
+            state.fail_graph_load(revision, error.clone(), cx)
+        });
+        // T6 releases the claim either way. Only a retained page can be shown
+        // in place; a first load or a replacement still has no rows to keep.
+        if kept && had_page {
+            cx.notify();
+            return;
+        }
         self.state = LoadState::Failed { path, error };
+        self.rows.clear();
         cx.notify();
     }
 
@@ -637,11 +657,27 @@ impl GraphView {
             }
         }
 
+        // Replan only when the snapshot identity, its captured core result or
+        // the row-relevant preferences changed. Selection, display and status
+        // notifications must not rebuild (or re-walk ancestry for) the plan.
         if let LoadState::Ready(graph) = &self.state {
-            let rows = plan_rows(graph, core.as_deref(), self.row_options);
-            if rows != self.rows {
-                self.rows = rows;
-                changed = true;
+            let snapshot_changed =
+                !self.planned_graph.as_ref().is_some_and(|p| Arc::ptr_eq(p, graph))
+                    || match (&self.planned_core, &core) {
+                        (None, None) => false,
+                        (Some(a), Some(b)) => !Arc::ptr_eq(a, b),
+                        _ => true,
+                    };
+            if snapshot_changed || self.planned_options != self.row_options {
+                let rows = plan_rows(graph, core.as_deref(), self.row_options);
+                self.row_plan_epoch = self.row_plan_epoch.wrapping_add(1);
+                if rows != self.rows {
+                    self.rows = rows;
+                    changed = true;
+                }
+                self.planned_graph = Some(graph.clone());
+                self.planned_core = core.clone();
+                self.planned_options = self.row_options;
             }
         }
         if self.selection_epoch != selection_epoch
@@ -670,15 +706,17 @@ impl GraphView {
         let target = target?;
         self.rows
             .iter()
-            .position(|row| row.target(graph).as_ref() == Some(target))
+            .position(|row| row.matches_target(graph, target))
             .or_else(|| match target {
+                // The pending `RowTarget::Stash` membership hook means AppState
+                // currently holds the stash's stable base OID. Keep the visible
+                // stash row selected by resolving that OID to the stash row.
                 RowTarget::Commit { oid } => self.rows.iter().position(|row| match row {
-                    DisplayRow::Commit { commit_index, .. }
-                    | DisplayRow::Stash { commit_index, .. } => graph
+                    DisplayRow::Stash { commit_index, .. } => graph
                         .commits
                         .get(*commit_index)
-                        .is_some_and(|c| &c.hash == oid),
-                    DisplayRow::Uncommitted { .. } => false,
+                        .is_some_and(|commit| &commit.hash == oid),
+                    _ => false,
                 }),
                 RowTarget::Stash { .. } | RowTarget::Uncommitted => None,
             })
@@ -693,21 +731,53 @@ impl GraphView {
         let was_ready = matches!(self.state, LoadState::Ready(_));
         let prefix_extension =
             matches!(&self.state, LoadState::Ready(current) if extends_prefix(current, &graph));
+        // Preserve the *visible* anchor, not the numeric offset: an append can
+        // insert the uncommitted row above the retained page and shift every
+        // row down. Remember the exact identity at the viewport top so the
+        // same row keeps its screen position.
+        let anchor = match &self.state {
+            LoadState::Ready(current) => {
+                let first = (self.offset / ROW_HEIGHT).floor().max(0.0) as usize;
+                self.rows
+                    .get(first)
+                    .and_then(|row| row.target(current))
+                    .map(|target| (first, target))
+            }
+            _ => None,
+        };
         let selection = self
             .app
             .read_with(cx, |state, _| state.selection().cloned());
         let rows = plan_rows(&graph, core.as_deref(), self.row_options);
+        self.row_plan_epoch = self.row_plan_epoch.wrapping_add(1);
+        self.planned_graph = Some(graph.clone());
+        self.planned_core = core.clone();
+        self.planned_options = self.row_options;
         self.selected = selection
             .as_ref()
             .and_then(|target| {
                 rows.iter()
-                    .position(|row| row.target(&graph).as_ref() == Some(target))
+                    .position(|row| row.matches_target(&graph, target))
             })
             .unwrap_or(0);
         self.rows = rows;
         self.state = LoadState::Ready(graph);
         if !was_ready {
             self.offset = 0.0;
+        } else if prefix_extension {
+            // Shift only when the anchored identity actually moved. A click
+            // painted before this append still resolves through its captured
+            // target, so the amount of shift only affects the visual anchor.
+            if let Some((old_index, anchor)) = anchor {
+                if let LoadState::Ready(next) = &self.state
+                    && let Some(new_index) = self
+                        .rows
+                        .iter()
+                        .position(|row| row.matches_target(next, &anchor))
+                {
+                    self.offset += (new_index as f32 - old_index as f32) * ROW_HEIGHT;
+                }
+            }
         }
         if !prefix_extension && self.total_rows() > 0 {
             self.ensure_visible(self.selected);
@@ -752,6 +822,13 @@ impl GraphView {
         &self.rows
     }
 
+    /// Deterministic witness that the row plan was rebuilt. Tests assert it
+    /// does not move on selection/display/status notifications and does move
+    /// when the snapshot identity or row options change.
+    pub fn row_plan_epoch(&self) -> u64 {
+        self.row_plan_epoch
+    }
+
     /// The current end-of-list paging row, if one is drawn.
     pub fn paging_row(&self) -> Option<PagingRow> {
         if !matches!(self.state, LoadState::Ready(_)) {
@@ -780,11 +857,16 @@ impl GraphView {
     }
 
     /// Request one more page through `AppState`. The end row is the retry
-    /// target after a failed attempt.
+    /// target after a failed attempt. A capped snapshot refuses the request in
+    /// this view even if core still reports `more_available`, so Load More,
+    /// retry and auto-load all agree with the Limit footer.
     pub fn request_more(&mut self, cx: &mut Context<Self>) -> bool {
         self.more_error = None;
         let before = self.app.read_with(cx, |state, _| state.graph_revision());
         if before != self.graph_revision {
+            return false;
+        }
+        if self.limit_reached || self.commit_rows() >= crate::data::MAX_COMMIT_ROWS {
             return false;
         }
         let accepted = self.app.update(cx, |state, cx| state.request_more(cx));
@@ -813,7 +895,7 @@ impl GraphView {
         if !self.auto_load || !self.session_present || self.more_pending || self.loading_more {
             return;
         }
-        if self.more_error.is_some() || !self.more_available {
+        if self.more_error.is_some() || !self.more_available || self.limit_reached {
             return;
         }
         if should_auto_load(
@@ -837,6 +919,27 @@ impl GraphView {
         self.select_index(self.graph_revision, index, cx);
     }
 
+    /// Index-addressed selection for keyboard handling. It resolves the live
+    /// row to its identity and then uses the same fail-closed path as render
+    /// clicks, so a stale index after an append cannot select a different row.
+    fn select_index(&mut self, drawn_revision: u64, index: usize, cx: &mut Context<Self>) {
+        let Some(target) = self
+            .rows
+            .get(index)
+            .and_then(|row| self.row_target_of(row))
+        else {
+            return;
+        };
+        self.select_painted(drawn_revision, target, index, cx);
+    }
+
+    fn row_target_of(&self, row: &DisplayRow) -> Option<RowTarget> {
+        let LoadState::Ready(graph) = &self.state else {
+            return None;
+        };
+        row.target(graph)
+    }
+
     /// Move the selection by `delta` display rows.
     pub fn move_display_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
         self.move_selection(delta, cx);
@@ -845,7 +948,14 @@ impl GraphView {
     /// Cmd-click equivalent used by tests: start a comparison when `compare`
     /// is set, otherwise select the row.
     pub fn click_display_row(&mut self, index: usize, compare: bool, cx: &mut Context<Self>) {
-        self.click_index(self.graph_revision, index, compare, cx);
+        let Some(target) = self
+            .rows
+            .get(index)
+            .and_then(|row| self.row_target_of(row))
+        else {
+            return;
+        };
+        self.click_painted(self.graph_revision, target, index, compare, cx);
     }
 
     /// Called by WindowView on every render to adjust the available graph height
@@ -898,42 +1008,28 @@ impl GraphView {
         self.offset = self.offset.clamp(0.0, self.max_offset());
     }
 
-    /// Select a row from a frame drawn at `drawn_revision`. A row index and its
-    /// revision travel together: if the live graph has moved on, shared state
-    /// rejects the click instead of resolving the old index against new rows.
-    fn select_index(&mut self, drawn_revision: u64, index: usize, cx: &mut Context<Self>) {
-        if index >= self.rows.len() {
-            return;
-        }
-        let LoadState::Ready(graph) = &self.state else {
+    /// Select the row painted for `painted_target` in a frame drawn at
+    /// `drawn_revision`. The identity, not the old numeric index, resolves the
+    /// live row: a same-revision append can insert the uncommitted row above
+    /// this row and shift every index. If the painted target no longer exists,
+    /// the click fails closed instead of selecting a different row.
+    fn select_painted(
+        &mut self,
+        drawn_revision: u64,
+        painted_target: RowTarget,
+        painted_index: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(index) = self.painted_row_index(&painted_target, painted_index) else {
             return;
         };
-        let Some(target) = self.rows[index].target(graph) else {
-            return;
-        };
-        let mut accepted = self.app.update(cx, |state, cx| {
-            state.select_target(drawn_revision, target.clone(), cx)
+        let accepted = self.app.update(cx, |state, cx| {
+            state.select_target(drawn_revision, painted_target, cx)
         });
         if !accepted {
-            // The shared `RowTarget::Stash` membership check is a pending
-            // AppState hook. Until it lands, a stash row selects its stable
-            // underlying commit OID: that identity survives a refresh and is
-            // already accepted by the current contract. The row stays the
-            // stash row through the commit-index fallback in
-            // `row_target_index`. Uncommitted rows have no commit identity and
-            // stay unselectable until the same hook lands.
-            if let DisplayRow::Stash { commit_index, .. } = self.rows[index] {
-                if let Some(commit) = graph.commits.get(commit_index) {
-                    let fallback = RowTarget::Commit {
-                        oid: commit.hash.clone(),
-                    };
-                    accepted = self.app.update(cx, |state, cx| {
-                        state.select_target(drawn_revision, fallback, cx)
-                    });
-                }
-            }
-        }
-        if !accepted {
+            // A stale revision, a synthetic id no longer in the retained page,
+            // or an unsupported target fails closed. It is never rewritten to a
+            // different row identity.
             return;
         }
         self.selected = index;
@@ -944,39 +1040,67 @@ impl GraphView {
         cx.notify();
     }
 
+    /// Resolve a painted target to the live row that still carries it. A stale
+    /// target fails closed: it is never silently resolved to whatever row now
+    /// occupies the old index.
+    fn painted_row_index(&self, painted_target: &RowTarget, painted_index: usize) -> Option<usize> {
+        let LoadState::Ready(graph) = &self.state else {
+            return None;
+        };
+        if self
+            .rows
+            .get(painted_index)
+            .is_some_and(|row| row.matches_target(graph, painted_target))
+        {
+            return Some(painted_index);
+        }
+        self.rows
+            .iter()
+            .position(|row| row.matches_target(graph, painted_target))
+    }
+
     /// Cmd-click on a second commit row starts a comparison with the current
     /// selection. Any other click is ordinary selection.
-    fn click_index(
+    fn click_painted(
         &mut self,
         drawn_revision: u64,
-        index: usize,
+        painted_target: RowTarget,
+        painted_index: usize,
         compare: bool,
         cx: &mut Context<Self>,
     ) {
         if !compare {
-            self.select_index(drawn_revision, index, cx);
+            self.select_painted(drawn_revision, painted_target, painted_index, cx);
             return;
         }
-        let LoadState::Ready(graph) = &self.state else {
+        // A frame from an older revision is stale for the unversioned compare
+        // path: fail closed rather than comparing against a live graph the
+        // painted row no longer describes.
+        if drawn_revision != self.graph_revision {
+            return;
+        }
+        let Some(index) = self.painted_row_index(&painted_target, painted_index) else {
             return;
         };
-        let Some(target) = self.rows.get(index).and_then(|row| row.target(graph)) else {
+        // The comparison target must be a commit or the retained uncommitted
+        // row; a stash row is not a comparable endpoint.
+        if !matches!(
+            painted_target,
+            RowTarget::Commit { .. } | RowTarget::Uncommitted
+        ) {
+            self.select_painted(drawn_revision, painted_target, painted_index, cx);
             return;
-        };
+        }
         let current = self
             .app
             .read_with(cx, |state, _| state.selection().cloned());
-        let Some(current @ RowTarget::Commit { .. }) = current else {
-            self.select_index(drawn_revision, index, cx);
+        let Some(current @ (RowTarget::Commit { .. } | RowTarget::Uncommitted)) = current else {
+            self.select_painted(drawn_revision, painted_target, painted_index, cx);
             return;
         };
-        if !matches!(target, RowTarget::Commit { .. }) {
-            self.select_index(drawn_revision, index, cx);
-            return;
-        }
         let accepted = self
             .app
-            .update(cx, |state, cx| state.set_compare(current, target, cx));
+            .update(cx, |state, cx| state.set_compare(current, painted_target, cx));
         if accepted {
             self.selected = index;
             self.selection_epoch = self.app.read_with(cx, |state, _| state.selection_epoch());
@@ -1136,8 +1260,9 @@ impl GraphView {
             return;
         };
         let delta = f32::from(event.position.x) - drag.start_x;
-        // Dragging the author/date divider grows the column to the right.
-        self.columns.set(drag.column, drag.start_width + delta);
+        // The column strip is right-anchored: dragging the left-edge divider
+        // to the right *shrinks* the column, so subtract the mouse delta.
+        self.columns.set(drag.column, drag.start_width - delta);
         cx.notify();
     }
 
@@ -1154,14 +1279,26 @@ impl GraphView {
         }
     }
 
+    /// Release outside the divider ends the drag without applying further
+    /// width changes. Without this handler, releasing outside keeps the drag
+    /// state alive until the next in-bounds move or up.
+    fn on_mouse_up_out(
+        &mut self,
+        _event: &MouseUpEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.drag.take().is_some() {
+            cx.notify();
+        }
+    }
+
     /// Forward one row context target through `AppState` only.
     ///
-    /// Commit rows use the existing commit-only hook. Stash and uncommitted
-    /// rows need the shared `emit_row_context(revision, RowTarget, …)` hook
-    /// that lands with the AppState owner (T6); until that interface exists
-    /// this view does not invent a second AppState contract, so a synthetic
-    /// row's menu request is reported as a blocked integration instead of
-    /// being emitted against the wrong identity.
+    /// Commit rows keep the exact commit/ref contract (raw badges stay
+    /// commit-only). Stash and uncommitted rows use the shared
+    /// `emit_row_context(revision, RowTarget, …)` hook, which checks the exact
+    /// retained membership and refuses a stale synthetic id.
     fn emit_context(
         &mut self,
         target: RowTarget,
@@ -1171,6 +1308,11 @@ impl GraphView {
         cx: &mut Context<Self>,
     ) {
         let RowTarget::Commit { oid } = target else {
+            // Stash/uncommitted rows: no raw ref and no commit identity.
+            let target_for_hook = target.clone();
+            self.app.update(cx, |state, cx| {
+                state.emit_row_context(revision, target_for_hook, raw_ref, position, cx);
+            });
             return;
         };
         self.app.update(cx, |state, cx| {
@@ -1364,6 +1506,7 @@ impl Render for GraphView {
             && self.auto_load
             && self.session_present
             && self.more_available
+            && !self.limit_reached
             && !self.loading_more
             && !self.more_pending
             && self.more_error.is_none()
@@ -1401,6 +1544,7 @@ impl Render for GraphView {
             )
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up_out))
             .on_scroll_wheel(cx.listener(Self::on_scroll_wheel))
             .w_full()
             .size_full()
