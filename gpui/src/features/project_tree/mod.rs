@@ -6818,42 +6818,115 @@ mod tests {
         let temp = TempDir::new("cli-reuse");
         let data = temp.path.join("data");
         let project_root = temp.path.join("project");
-        let repo = project_root.join("repo");
-        init_repo(&repo);
-        {
-            let seed = Arc::new(CoreBackend::new(data.clone()));
-            seed.initialize().unwrap();
-            let lease = seed.begin_picker().unwrap();
-            assert!(matches!(
-                lease.add_selected(project_root.clone()).unwrap(),
-                AddProjectResult::Added { .. }
-            ));
-        }
+        init_repo(&project_root);
+        let expected_root = fs::canonicalize(&project_root).unwrap();
 
-        let backend = Arc::new(CoreBackend::new(data));
+        // One backend instance seeds and then serves the panel: project ids are
+        // recomputed by the store loader on every `CoreBackend::new`, so only
+        // the same store instance keeps a comparable registered id.
+        let backend: Arc<CoreBackend> = Arc::new(CoreBackend::new(data.clone()));
+        let seed_backend = backend.clone();
+        backend.initialize().expect("seed writer must load");
+        let registered_id = {
+            let lease = seed_backend.begin_picker().expect("seed picker lease");
+            match lease
+                .add_selected(project_root.clone())
+                .expect("seed registration")
+            {
+                AddProjectResult::Added {
+                    project_id,
+                    existing,
+                    ..
+                } => {
+                    assert!(!existing, "the fixture must seed a new registration");
+                    project_id
+                }
+                AddProjectResult::Cancelled {} => {
+                    panic!("the fixture picker selection must not be cancelled")
+                }
+            }
+        };
         let state =
             cx.new(|cx| AppState::new_launch(Some(project_root.clone()), Jobs::default(), cx));
-        let (panel, cx) = mount_panel(cx, state.clone(), backend);
+        let panel_backend = backend.clone();
+        let (panel, cx) = mount_panel(cx, state.clone(), panel_backend);
 
+        // Wait for the whole startup callback chain: the startup add, its scan
+        // and the follow-up repository open must all settle before judging.
         wait_for(cx, &panel, |panel| {
             !panel.action_busy
                 && panel.initialized
                 && panel.projects.len() == 1
+                && panel.pending_open_project.is_none()
+                && panel.pending_open_repository.is_none()
                 && panel.active_scan.is_none()
                 && !panel.name_inflight
                 && panel.projects[0].scan.state == ScanState::Complete
+                && panel
+                    .trees
+                    .get(&panel.projects[0].project_id)
+                    .is_some_and(|tree| {
+                        tree.repositories.len() == 1 && tree.repositories[0].relative_path == "."
+                    })
         });
-        assert!(
-            panel.read_with(cx, |panel, _| panel
-                .notice
-                .as_ref()
-                .is_some_and(|notice| notice.text.contains("already added"))),
-            "an existing project folder must be reused rather than duplicated"
-        );
+
+        // Settled inventory: exactly one project, reused original id and path.
+        let panel_project = panel.read_with(cx, |panel, _| panel.projects[0].clone());
         assert_eq!(
             panel.read_with(cx, |panel, _| panel.projects.len()),
             1,
-            "the path must not be registered twice"
+            "the startup path must reuse one project, not register a duplicate"
+        );
+        assert_eq!(
+            panel_project.project_id, registered_id,
+            "the startup path must reuse the original registered project id"
+        );
+        assert_eq!(
+            panel_project.display_path,
+            expected_root.to_string_lossy(),
+            "the reused project must keep the originally registered path"
+        );
+        assert_eq!(
+            state.read_with(cx, |state, _| state.startup_error().map(str::to_string)),
+            None,
+            "the settled startup callback must not report an error"
+        );
+        assert!(
+            state.read_with(cx, |state, _| state.requested_path()
+                == expected_root.as_path()),
+            "the settled startup callback must open the reused project's root repository"
+        );
+
+        // Independent registry inventory through the core's own lease: exactly
+        // the seed registration survives, same id and same path.
+        let service = backend.service_for_test();
+        let lease = service.begin_project_operation().unwrap();
+        let snapshot = service.list_projects(&lease, None).unwrap();
+        assert_eq!(
+            snapshot.list.projects.len(),
+            1,
+            "the registry must contain exactly the one seeded project"
+        );
+        assert_eq!(
+            snapshot.list.projects[0].project_id, registered_id,
+            "the registry must keep the original project id"
+        );
+        assert_eq!(
+            snapshot.list.projects[0].display_path,
+            expected_root.to_string_lossy(),
+            "the registry must keep the original project path"
+        );
+
+        // Browsing a settled existing project may persist the scan's discovered
+        // repository order, so the file is not expected to stay byte-identical.
+        // It must still hold exactly one registration: a reuse must never append
+        // a second project entry for the same path.
+        let store_text = String::from_utf8(fs::read(data.join("project-tree.json")).unwrap())
+            .expect("project store must be UTF-8 JSON");
+        assert_eq!(
+            store_text.matches("\"root\":").count(),
+            1,
+            "the store must keep exactly one persisted project after reuse"
         );
     }
 
