@@ -673,6 +673,36 @@ fn right_click(cx: &mut VisualTestContext, selector: &'static str) {
     redraw(cx);
 }
 
+/// Move a left-button drag from one row's hitbox to another. GPUI starts a
+/// drag after a pointer move beyond its threshold, then resolves the drop on
+/// mouse-up over a hovered drop target.
+fn drag(
+    cx: &mut VisualTestContext,
+    from: gpui::Bounds<gpui::Pixels>,
+    to: gpui::Bounds<gpui::Pixels>,
+) {
+    cx.simulate_mouse_down(
+        point(from.origin.x + px(8.0), from.origin.y + px(8.0)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    cx.simulate_mouse_move(
+        point(from.origin.x + px(8.0), from.origin.y + px(16.0)),
+        Some(MouseButton::Left),
+        Modifiers::none(),
+    );
+    cx.simulate_mouse_move(
+        point(to.origin.x + px(8.0), to.origin.y + px(8.0)),
+        Some(MouseButton::Left),
+        Modifiers::none(),
+    );
+    cx.simulate_mouse_up(
+        point(to.origin.x + px(8.0), to.origin.y + px(8.0)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+}
+
 fn body_focused(cx: &mut VisualTestContext, panel: &Entity<ProjectTreePanel>) -> bool {
     let focus = panel.read_with(cx, |panel, _| panel.body_focus_handle());
     cx.update(|window, _| focus.is_focused(window))
@@ -681,6 +711,16 @@ fn body_focused(cx: &mut VisualTestContext, panel: &Entity<ProjectTreePanel>) ->
 fn wait_for(
     cx: &mut VisualTestContext,
     panel: &Entity<ProjectTreePanel>,
+    predicate: impl FnMut(&ProjectTreePanel) -> bool,
+) {
+    wait_for_stage(cx, panel, "unspecified", predicate);
+}
+
+/// `wait_for` names the stage so a hosted failure identifies the exact gate.
+fn wait_for_stage(
+    cx: &mut VisualTestContext,
+    panel: &Entity<ProjectTreePanel>,
+    stage: &'static str,
     mut predicate: impl FnMut(&ProjectTreePanel) -> bool,
 ) {
     for _ in 0..6000 {
@@ -693,7 +733,7 @@ fn wait_for(
         redraw(cx);
         std::thread::sleep(Duration::from_millis(1));
     }
-    panic!("panel condition was not reached");
+    panic!("panel condition was not reached: {stage}");
 }
 
 fn load(cx: &mut VisualTestContext, panel: &Entity<ProjectTreePanel>) {
@@ -899,6 +939,12 @@ fn dragged_repository_orders_manual_and_survives_restart(cx: &mut TestAppContext
     let state = state_for(cx);
     let (panel, cx) = mount_panel(cx, state, backend);
     load(cx, &panel);
+    // Drag handlers only mount after the sidebar has read the sort file and
+    // can render the Manual repository rows. Drag on the init signal alone
+    // races that delivery.
+    wait_for_stage(cx, &panel, "repository drag readiness", |panel| {
+        panel.repository_drag_ready("project_b")
+    });
 
     let from = cx
         .debug_bounds("treering-project-tree-repo-project_b-repo_b2")
@@ -906,27 +952,8 @@ fn dragged_repository_orders_manual_and_survives_restart(cx: &mut TestAppContext
     let to = cx
         .debug_bounds("treering-project-tree-repo-project_b-repo_b1")
         .expect("target repository");
-    cx.simulate_mouse_down(
-        point(from.origin.x + px(8.0), from.origin.y + px(8.0)),
-        MouseButton::Left,
-        Modifiers::none(),
-    );
-    cx.simulate_mouse_move(
-        point(from.origin.x + px(8.0), from.origin.y + px(16.0)),
-        Some(MouseButton::Left),
-        Modifiers::none(),
-    );
-    cx.simulate_mouse_move(
-        point(to.origin.x + px(8.0), to.origin.y + px(8.0)),
-        Some(MouseButton::Left),
-        Modifiers::none(),
-    );
-    cx.simulate_mouse_up(
-        point(to.origin.x + px(8.0), to.origin.y + px(8.0)),
-        MouseButton::Left,
-        Modifiers::none(),
-    );
-    wait_for(cx, &panel, |panel| {
+    drag(cx, from, to);
+    wait_for_stage(cx, &panel, "dragged repository order settled", |panel| {
         panel.state_settled()
             && panel
                 .visible_repository_ids("project_b")
@@ -947,7 +974,7 @@ fn dragged_repository_orders_manual_and_survives_restart(cx: &mut TestAppContext
     let state = state_for(cx);
     let (panel, cx) = mount_panel(cx, state, backend);
     load(cx, &panel);
-    wait_for(cx, &panel, |panel| {
+    wait_for_stage(cx, &panel, "restarted repository rows", |panel| {
         !panel.visible_repository_ids("project_b").is_empty()
     });
     assert_eq!(
@@ -958,6 +985,71 @@ fn dragged_repository_orders_manual_and_survives_restart(cx: &mut TestAppContext
             "repo_b4".to_string()
         ],
         "the manual repository order must survive a restart"
+    );
+}
+
+/// Regression: a drag that starts before the sidebar has delivered the sort
+/// file used to be a silent no-op, and the test then waited for an order that
+/// never arrived. Only the readiness gate that mirrors the render-time
+/// `sorting == Manual` condition may arm the drag.
+#[gpui::test]
+fn dragged_repository_waits_for_a_loaded_manual_mode_before_it_can_start(cx: &mut TestAppContext) {
+    let store = Fake::store();
+    let backend = Fake::instance(store.clone());
+    let (reading, release) = hold_gate(&backend.sort_read_gate);
+    let state = state_for(cx);
+    let (panel, cx) = mount_panel(cx, state, backend.clone());
+    load(cx, &panel);
+    reading.recv_timeout(Duration::from_secs(3)).unwrap();
+
+    assert!(
+        !panel.read_with(cx, |panel, _| panel.repository_drag_ready("project_b")),
+        "rows must not be draggable while the sort mode is still unknown"
+    );
+    let from = cx
+        .debug_bounds("treering-project-tree-repo-project_b-repo_b2")
+        .expect("source repository");
+    let to = cx
+        .debug_bounds("treering-project-tree-repo-project_b-repo_b1")
+        .expect("target repository");
+    drag(cx, from, to);
+    wait_for(cx, &panel, |panel| panel.state_settled());
+    assert_eq!(
+        backend.reorders.load(Ordering::SeqCst),
+        0,
+        "a drag before the sort mode arrives must not reorder repositories"
+    );
+    assert!(
+        panel.read_with(cx, |panel, _| !panel.sorts_loaded()),
+        "the refused drag must not invent a Manual mode"
+    );
+
+    release.send(()).unwrap();
+    wait_for_stage(cx, &panel, "sort mode delivered", |panel| {
+        panel.repository_drag_ready("project_b")
+    });
+    let from = cx
+        .debug_bounds("treering-project-tree-repo-project_b-repo_b2")
+        .expect("source repository");
+    let to = cx
+        .debug_bounds("treering-project-tree-repo-project_b-repo_b1")
+        .expect("target repository");
+    drag(cx, from, to);
+    wait_for_stage(cx, &panel, "regression drag settled", |panel| {
+        panel.state_settled()
+            && panel
+                .visible_repository_ids("project_b")
+                .first()
+                .is_some_and(|id| id == "repo_b2")
+    });
+    assert_eq!(backend.reorders.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        panel.read_with(cx, |panel, _| panel.visible_repository_ids("project_b")),
+        vec![
+            "repo_b2".to_string(),
+            "repo_b1".to_string(),
+            "repo_b4".to_string()
+        ]
     );
 }
 

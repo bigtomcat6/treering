@@ -4282,6 +4282,35 @@ impl ProjectTreePanel {
             .unwrap_or_default()
     }
 
+    /// Mirrors the render-time gate that installs repository drag/drop
+    /// handlers. `repository_sort` alone cannot tell a loaded Manual mode from
+    /// a sort file that has not been delivered yet; the project must also be
+    /// expanded with a visible repository row.
+    pub(super) fn repository_drag_ready(&self, project_id: &str) -> bool {
+        let Some(project) = self
+            .projects
+            .iter()
+            .find(|project| project.project_id == project_id)
+        else {
+            return false;
+        };
+        self.sorts.is_some()
+            && self.repository_sort_for(project) == Some(RepoSort::Manual)
+            && self.is_expanded(project)
+            && !self.read_only
+            && !self.state_inflight
+            && self.query.is_empty()
+            && self.trees.get(project_id).is_some_and(|tree| {
+                tree.repositories
+                    .iter()
+                    .any(|repository| !repository.hidden)
+            })
+    }
+
+    pub(super) fn sorts_loaded(&self) -> bool {
+        self.sorts.is_some()
+    }
+
     pub(super) fn alias_editor_open(&self) -> bool {
         self.alias_editor.is_some()
     }
