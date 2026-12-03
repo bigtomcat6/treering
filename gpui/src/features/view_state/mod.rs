@@ -128,10 +128,10 @@ impl ViewStateController {
     /// repository slot so a pending view-only save for that repository can
     /// still finish through the captured authority; never publish its page.
     pub(crate) fn capture_stale(&mut self, path: PathBuf, handle: Option<RepoViewSaveHandle>) {
-        if let Some(slot) = self.slots.get_mut(&path) {
-            if slot.handle.is_none() {
-                slot.handle = handle;
-            }
+        if let Some(slot) = self.slots.get_mut(&path)
+            && handle.is_some()
+        {
+            slot.handle = handle;
         }
     }
 
@@ -184,7 +184,10 @@ impl ViewStateController {
                 patch.branch_filter = Some(resolved);
             }
         }
-        if slot.handle.is_none() {
+        // A fresh restore is the current authority for this root, including
+        // after a replaced directory identity. Keep the old handle only when
+        // this window is read-only and the restore issued none.
+        if handle.is_some() {
             slot.handle = handle;
         }
         slot.timer_fired = false;
