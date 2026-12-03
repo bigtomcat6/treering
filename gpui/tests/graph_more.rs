@@ -1313,48 +1313,72 @@ fn production_window_load_selects_stash_and_uncommitted_rows(cx: &mut TestAppCon
         "the supported commit↔uncommitted comparison"
     );
 
-    // T7 keeps emitting the synthetic context target for T10, but the baseline
-    // T5 preview is commit-only. Right-clicking a synthetic row must not start
-    // its stale dialog/error overlay; a commit row still opens the menu.
-    let assert_no_commit_only_preview = |cx: &mut VisualTestContext| {
-        let deadline = Instant::now() + Duration::from_secs(2);
-        loop {
+    // T7 emits the exact synthetic context target; T10's actions owner answers
+    // it with that row's explicit menu. gpui's test-support `debug_bounds` map
+    // is append-only, so each assertion waits for a selector painted for the
+    // first time in this test (never an entry from the previous frame).
+    let click_right = |cx: &mut VisualTestContext, row: usize| {
+        cx.simulate_mouse_down(row_position(row), gpui::MouseButton::Right, Modifiers::none());
+        cx.run_until_parked();
+    };
+    let paint = |cx: &mut VisualTestContext| {
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+    };
+    let wait_painted = |cx: &mut VisualTestContext, selector: &'static str, what: &str| {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while cx.debug_bounds(selector).is_none() {
+            assert!(Instant::now() < deadline, "{what}");
             pump(cx);
-            if cx.debug_bounds("treering-action-menu").is_some()
-                || cx.debug_bounds("treering-action-dialog").is_some()
-                || cx.debug_bounds("treering-action-error").is_some()
-            {
-                panic!("a non-commit row started the commit-only T5 preview");
-            }
-            if Instant::now() >= deadline {
-                break;
-            }
             std::thread::sleep(Duration::from_millis(5));
         }
     };
-    cx.simulate_mouse_down(row_position(stash_index), gpui::MouseButton::Right, Modifiers::none());
-    assert_no_commit_only_preview(cx);
-    cx.simulate_mouse_down(
-        row_position(uncommitted_index),
-        gpui::MouseButton::Right,
-        Modifiers::none(),
-    );
-    assert_no_commit_only_preview(cx);
 
-    cx.simulate_mouse_down(
-        row_position(commit_index),
-        gpui::MouseButton::Right,
-        Modifiers::none(),
+    // The stash menu has six entries; its last entry is new here.
+    click_right(cx, stash_index);
+    wait_painted(cx, "treering-action-item-5", "a stash row must open the stash menu");
+    assert!(
+        cx.debug_bounds("treering-action-dialog").is_none(),
+        "a synthetic row never starts the commit dialog"
     );
+    // Copying the selector through the real click proves the stash menu carries
+    // the exact retained stash identity, not a commit approximation.
+    let copy = cx.debug_bounds("treering-action-item-4").expect("stash copy selector entry");
+    cx.simulate_click(copy.center(), Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|item| item.text()).as_deref(),
+        Some("refs/stash@{0}"),
+        "the stash menu must copy its exact retained selector"
+    );
+    paint(cx);
+
+    // The uncommitted menu's first entry opens the stash confirmation. Wait for
+    // the painted menu to move to this row (the selector persists across menus),
+    // then dispatch through the real entry.
+    let stash_menu_bounds = cx.debug_bounds("treering-action-menu");
+    click_right(cx, uncommitted_index);
     let deadline = Instant::now() + Duration::from_secs(15);
-    while cx.debug_bounds("treering-action-menu").is_none() {
+    while cx.debug_bounds("treering-action-menu") == stash_menu_bounds {
         assert!(
             Instant::now() < deadline,
-            "a commit row must still open the actions menu"
+            "the uncommitted row must open its menu"
         );
         pump(cx);
         std::thread::sleep(Duration::from_millis(5));
     }
+    let first = cx.debug_bounds("treering-action-item-0").expect("uncommitted menu entry");
+    cx.simulate_click(first.center(), Modifiers::none());
+    cx.run_until_parked();
+    wait_painted(cx, "treering-action-title-暂存改动…", "the uncommitted row must dispatch to the stash confirmation");
+    let cancel = cx.debug_bounds("treering-action-cancel").expect("dialog cancel");
+    cx.simulate_click(cancel.center(), Modifiers::none());
+    cx.run_until_parked();
+    paint(cx);
+
+    // A commit row still opens the twelve-entry commit menu; item 11 is new.
+    click_right(cx, commit_index);
+    wait_painted(cx, "treering-action-item-11", "a commit row must still open the actions menu");
 
     jobs.join_after_exit();
     session.shutdown();
