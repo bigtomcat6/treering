@@ -184,10 +184,9 @@ pub(crate) const STASH_DROP_WARNING: &str = "丢弃 stash 不可撤回。";
 pub(crate) const STASH_EMPTY_NOTE: &str = "工作区没有可暂存的改动时，Git 会成功但不创建 stash。";
 pub(crate) const DROP_COMMIT_WARNING: &str =
     "丢弃提交会改写历史；core 会拒绝根提交、合并提交和非 HEAD 祖先。";
-pub(crate) const RESET_FILE_PREFIX: &str = "将工作区中的 ";
-pub(crate) const RESET_FILE_MIDDLE: &str = " 覆盖为 ";
-pub(crate) const RESET_FILE_SUFFIX: &str =
-    " 中的版本？该文件的本地改动会丢失；已暂存的内容会保留。";
+pub(crate) const RESET_FILE_PREFIX: &str = "Overwrite ";
+pub(crate) const RESET_FILE_MIDDLE: &str = " in the working tree with the version from ";
+pub(crate) const RESET_FILE_SUFFIX: &str = "? Local changes to this file will be lost.";
 
 pub(crate) const CREATE_CHECKOUT: &str = "创建后检出";
 pub(crate) const CREATE_FORCE: &str = "我确认强制替换同名分支";
@@ -368,6 +367,17 @@ mod tests {
         assert_eq!(step_status(StepStatus::Succeeded), "成功");
         assert_eq!(reset_mode_label(ResetMode::Hard), "Hard（丢弃改动）");
         assert_eq!(CANCEL_NOT_MATCHED, "取消请求未匹配当前动作，动作仍在执行。");
+    }
+
+    #[test]
+    fn reset_file_confirmation_is_the_approved_sentence() {
+        assert_eq!(
+            format!(
+                "{}README.md{}abc1234{}",
+                RESET_FILE_PREFIX, RESET_FILE_MIDDLE, RESET_FILE_SUFFIX
+            ),
+            "Overwrite README.md in the working tree with the version from abc1234? Local changes to this file will be lost."
+        );
     }
 
     fn failed_with_success() -> treering_core::types::ActionResult {
