@@ -248,6 +248,9 @@ pub struct GraphView {
     load: JobSlot,
     list_height: f32,
     graph_revision: u64,
+    /// The repository binding this local page belongs to. A Ready page must
+    /// never be retained across a different repo epoch.
+    repo_epoch: u64,
     selection_epoch: u64,
     display_epoch: u64,
     preferences_epoch: u64,
@@ -340,6 +343,7 @@ impl GraphView {
             planned_options: row_options(&preferences),
             row_plan_epoch: 0,
             loader,
+            repo_epoch: state.read_with(cx, |state, _| state.repo_epoch()),
             _state_observer: None,
         };
         view._state_observer = Some(cx.observe(&state, |view, state, cx| {
@@ -506,13 +510,22 @@ impl GraphView {
         // the whole-view failure path, which is the only truthful presentation
         // when there is no retained page.
         let revision = self.graph_revision;
+        let repo_epoch = self.repo_epoch;
         let had_page = matches!(self.state, LoadState::Ready(_));
         let kept = self.app.update(cx, |state, cx| {
             state.fail_graph_load(revision, error.clone(), cx)
         });
-        // T6 releases the claim either way. Only a retained page can be shown
-        // in place; a first load or a replacement still has no rows to keep.
-        if kept && had_page {
+        // T6 releases the claim either way. Only a retained page for the *same*
+        // repository epoch can be shown in place; a failed switch or a first
+        // load has no truthful rows to keep, even if the previous binding left
+        // a Ready page behind.
+        let same_binding = self.repo_epoch == repo_epoch
+            && self.app.read_with(cx, |state, _| {
+                state.graph_revision() == revision
+                    && state.repo_epoch() == repo_epoch
+                    && state.graph().is_some()
+            });
+        if kept && had_page && same_binding {
             cx.notify();
             return;
         }
@@ -524,6 +537,7 @@ impl GraphView {
     fn sync_from_state(&mut self, state: Entity<AppState>, cx: &mut Context<Self>) {
         let (
             revision,
+            repo_epoch,
             selection_epoch,
             display_epoch,
             preferences_epoch,
@@ -540,6 +554,7 @@ impl GraphView {
         ) = state.read_with(cx, |state, _| {
             (
                 state.graph_revision(),
+                state.repo_epoch(),
                 state.selection_epoch(),
                 state.display_epoch(),
                 state.preferences_epoch(),
@@ -624,23 +639,47 @@ impl GraphView {
                 }
             }
         } else if revision != self.graph_revision {
+            let same_repo = repo_epoch == self.repo_epoch;
             self.graph_revision = revision;
+            self.repo_epoch = repo_epoch;
+            self.load.invalidate();
+            self.more_pending = false;
+            self.more_error = None;
+            if let Some(graph) = snapshot {
+                // A retained-page refresh bumps the revision while keeping the
+                // exact graph and core result. When every plan input is still
+                // identical, do not rebuild rows for the same retained page.
+                if !same_repo || !self.snapshot_matches_plan(&graph, &core) {
+                    self.adopt_snapshot(graph, core.clone(), cx);
+                }
+            } else {
+                // Retain a visible page only when shared state still supplies
+                // the retained snapshot for this revision. A repository switch
+                // or an explicit replacement clears AppState's graph, so the
+                // old local rows must not be painted under the new revision.
+                self.state = LoadState::Loading {
+                    path: state
+                        .read_with(cx, |state, _| state.requested_path().display().to_string()),
+                };
+                self.rows.clear();
+                self.start_load(revision, cx);
+            }
+            changed = true;
+        } else if repo_epoch != self.repo_epoch {
+            // Even a same numeric revision is a different binding; never paint
+            // the old rows under it.
+            self.repo_epoch = repo_epoch;
             self.load.invalidate();
             self.more_pending = false;
             self.more_error = None;
             if let Some(graph) = snapshot {
                 self.adopt_snapshot(graph, core.clone(), cx);
             } else {
-                // Retain the visible page while a same-repository refresh is in
-                // flight; an empty-selection or replacement load still shows
-                // the loading state.
-                if !matches!(self.state, LoadState::Ready(_)) {
-                    self.state = LoadState::Loading {
-                        path: state
-                            .read_with(cx, |state, _| state.requested_path().display().to_string()),
-                    };
-                    self.rows.clear();
-                }
+                self.state = LoadState::Loading {
+                    path: state
+                        .read_with(cx, |state, _| state.requested_path().display().to_string()),
+                };
+                self.rows.clear();
                 self.start_load(revision, cx);
             }
             changed = true;
@@ -720,6 +759,29 @@ impl GraphView {
                 }),
                 RowTarget::Stash { .. } | RowTarget::Uncommitted => None,
             })
+    }
+
+    /// True when this Ready page was planned from the exact graph/core/options
+    /// AppState still supplies. Used to skip a redundant refresh replan.
+    fn snapshot_matches_plan(
+        &self,
+        graph: &Arc<RepoGraph>,
+        core: &Option<Arc<GraphResult>>,
+    ) -> bool {
+        let LoadState::Ready(current) = &self.state else {
+            return false;
+        };
+        Arc::ptr_eq(current, graph)
+            && self
+                .planned_graph
+                .as_ref()
+                .is_some_and(|planned| Arc::ptr_eq(planned, graph))
+            && match (&self.planned_core, core) {
+                (None, None) => true,
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                _ => false,
+            }
+            && self.planned_options == self.row_options
     }
 
     fn adopt_snapshot(
@@ -838,7 +900,10 @@ impl GraphView {
             .more_error
             .as_ref()
             .map(|(message, _)| message.as_str());
-        let limit = self.limit_reached || self.commit_rows() >= crate::data::MAX_COMMIT_ROWS;
+        // Use only core's authoritative cap flag. The rendered row count can be
+        // one higher than committed rows when a synthetic uncommitted row is included,
+        // so it must not make 99,999 commits plus one synthetic row look capped.
+        let limit = self.limit_reached;
         paging_row(
             self.rows.len(),
             self.session_present,
@@ -866,7 +931,9 @@ impl GraphView {
         if before != self.graph_revision {
             return false;
         }
-        if self.limit_reached || self.commit_rows() >= crate::data::MAX_COMMIT_ROWS {
+        // Only core's authoritative cap may stop paging. A retained page with
+        // 99,999 commits and a synthetic uncommitted row is still pageable.
+        if self.limit_reached {
             return false;
         }
         let accepted = self.app.update(cx, |state, cx| state.request_more(cx));
@@ -2032,6 +2099,70 @@ mod tests {
             state.read_with(cx, |state, _| state.selected_oid().map(str::to_string)),
             Some("n1".to_string())
         );
+    }
+
+    #[gpui::test]
+    fn failed_repository_switch_does_not_retain_the_old_rows(cx: &mut TestAppContext) {
+        let (loader, requests) = controlled_loader();
+        let jobs = Jobs::default();
+        let state = cx.new(|cx| AppState::new("repo-a".into(), jobs.clone(), cx));
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            GraphView::for_state_with_loader(state.clone(), LIST_HEIGHT, window, cx, loader.clone())
+        });
+
+        let a = requests
+            .recv_timeout(Duration::from_secs(2))
+            .expect("initial load A must start");
+        a.reply
+            .send(Ok(fixture_graph(
+                "repo-a",
+                &[("a", "first"), ("a2", "second")],
+            )))
+            .unwrap();
+        pump_until(cx, |cx| {
+            state.read_with(cx, |state, _| {
+                state.graph().is_some_and(|graph| graph.commits.len() == 2)
+            })
+        });
+        assert_eq!(
+            view.read_with(cx, |view, _| view.total_rows()),
+            2,
+            "the old repository's real page is visible before the switch"
+        );
+        let revision_before = state.read_with(cx, |state, _| state.graph_revision());
+
+        state.update(cx, |state, cx| state.open_repo("repo-b".into(), cx));
+        let b = requests
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the switch must start a load for the new binding");
+        assert_eq!(b.path, "repo-b");
+        pump_until(cx, |cx| view.read_with(cx, |view, _| view.total_rows()) == 0);
+        assert!(
+            state.read_with(cx, |state, _| state.graph()).is_none(),
+            "the new binding does not supply the old snapshot"
+        );
+
+        // The new binding fails. The old page must not be painted under its
+        // revision, and the failure must replace the list.
+        b.reply.send(Err("repo-b failed".into())).unwrap();
+        pump_until(cx, |cx| {
+            view.read_with(cx, |view, _| view.load_error().is_some())
+        });
+        assert_eq!(
+            view.read_with(cx, |view, _| view.load_error().map(str::to_string)),
+            Some("repo-b failed".to_string())
+        );
+        assert_eq!(
+            view.read_with(cx, |view, _| view.total_rows()),
+            0,
+            "no old rows may survive a failed repository switch"
+        );
+        assert!(view.read_with(cx, |view, _| view.rows().is_empty()));
+        assert_eq!(
+            state.read_with(cx, |state, _| state.graph_revision()),
+            revision_before + 1
+        );
+        drain_workers(cx, &jobs);
     }
 
     #[gpui::test]

@@ -257,6 +257,12 @@ struct UncommittedGeometry {
 /// The dashed edge ends exactly where the parent node's own incoming edge
 /// begins (the parent centre minus one node radius), so the connection is
 /// geometrically continuous instead of stopping at a row boundary.
+///
+/// Carried lanes include every non-outgoing segment that crosses this span,
+/// including the parent column's own through/incoming leg when it exists. This
+/// keeps stash-to-HEAD (or any other solid edge on the parent column) visually
+/// continuous through the inserted dirty row, independent of the dashed
+/// connector that links the uncommitted node to its parent.
 fn uncommitted_geometry(
     rows: &[DisplayRow],
     graph: &RepoGraph,
@@ -289,8 +295,11 @@ fn uncommitted_geometry(
     let carried = parent
         .into_iter()
         .flat_map(|parent| &parent.segments)
+        // Outgoing segments originate at the parent node itself and are drawn
+        // by the parent row; carrying them here would double-paint that leg.
+        // Every other segment (through, incoming) must continue across the
+        // synthetic row so solid edges like stash→HEAD stay connected.
         .filter(|segment| segment.part != SegmentPart::Outgoing)
-        .filter(|segment| segment.start_column != parent_column)
         .filter(|segment| seen.insert(segment.start_column))
         .map(|segment| {
             let lane_x = GRID_OFFSET_X + segment.start_column as f32 * ROW_STEP;
@@ -919,5 +928,112 @@ mod tests {
             graph_width(MAX_VISIBLE_LANES),
             graph_width(MAX_VISIBLE_LANES + 20)
         );
+    }
+
+    #[test]
+    fn stash_edge_continues_through_the_inserted_dirty_row() {
+        use crate::data::{CommitRow, GraphLayout, RefLabel};
+
+        // A stash commit `s` sits above HEAD `a`; the synthetic dirty row is
+        // inserted between them. The solid stash→HEAD lane must continue
+        // through that row independently of the dashed uncommitted connector.
+        let layout = GraphLayout::from_commits(
+            [
+                ("s".to_string(), vec!["a".to_string()]),
+                ("a".to_string(), vec!["b".to_string()]),
+                ("b".to_string(), Vec::new()),
+            ],
+            false,
+        )
+        .unwrap();
+        let graph = RepoGraph {
+            repo_label: "stash".into(),
+            path: "stash".into(),
+            head: Some("a".into()),
+            commits: vec![
+                CommitRow {
+                    hash: "s".into(),
+                    parents: vec!["a".into()],
+                    subject: "stash".into(),
+                    author: "Fixture".into(),
+                    date: 1,
+                    refs: Vec::<RefLabel>::new(),
+                },
+                CommitRow {
+                    hash: "a".into(),
+                    parents: vec!["b".into()],
+                    subject: "head".into(),
+                    author: "Fixture".into(),
+                    date: 2,
+                    refs: Vec::<RefLabel>::new(),
+                },
+                CommitRow {
+                    hash: "b".into(),
+                    parents: Vec::new(),
+                    subject: "base".into(),
+                    author: "Fixture".into(),
+                    date: 3,
+                    refs: Vec::<RefLabel>::new(),
+                },
+            ],
+            layout,
+            more_commits_available: false,
+            refs: Vec::new(),
+        };
+        let rows = vec![
+            DisplayRow::Stash {
+                stash_id: "stash-0".into(),
+                commit_index: 0,
+                label: "stash@{0} stash".into(),
+            },
+            DisplayRow::Uncommitted { count: Some(1) },
+            DisplayRow::Commit {
+                commit_index: 1,
+                muted: false,
+            },
+            DisplayRow::Commit {
+                commit_index: 2,
+                muted: false,
+            },
+        ];
+
+        let geometry = uncommitted_geometry(&rows, &graph, 1, 0.0);
+        let x = GRID_OFFSET_X;
+        let carried = geometry
+            .carried
+            .iter()
+            .find(|(segment, _)| segment.start == (x, ROW_HEIGHT))
+            .map(|pair| pair.0)
+            .expect("the parent lane must not be dropped through the inserted row");
+        assert_eq!(carried.end, (x, ROW_HEIGHT * 2.0));
+
+        let stash_edge = graph.layout.rows[0]
+            .segments
+            .iter()
+            .find(|segment| segment.part == SegmentPart::Outgoing)
+            .map(|segment| project_segment(segment, 0, 0.0))
+            .expect("stash→HEAD outgoing edge");
+        let head_edge = graph.layout.rows[1]
+            .segments
+            .iter()
+            .find(|segment| segment.part == SegmentPart::Incoming)
+            .map(|segment| project_segment(segment, 2, 0.0))
+            .expect("HEAD incoming edge");
+        assert_eq!(
+            stash_edge.end.1, carried.start.1,
+            "no gap below the stash row"
+        );
+        assert_eq!(
+            carried.end.1, head_edge.start.1,
+            "no gap above the HEAD row"
+        );
+        assert_eq!(stash_edge.end.0, carried.start.0);
+        assert_eq!(carried.end.0, head_edge.start.0);
+
+        // The dashed connector remains a separate visual for the uncommitted
+        // node; it is not what carries the solid stash lane.
+        assert_eq!(geometry.dashed.start.0, x);
+        assert_eq!(geometry.dashed.end.0, x);
+        assert!(geometry.dashed.start.1 > carried.start.1);
     }
 }

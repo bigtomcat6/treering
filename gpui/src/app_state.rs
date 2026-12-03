@@ -691,6 +691,8 @@ impl AppState {
         self.refresh_failure = None;
         self.graph_load_claim = None;
         self.cancel_refresh_wait();
+        // The replacement has not retained either compare endpoint yet.
+        self.ensure_compare_retained(cx);
         cx.notify();
     }
 
@@ -1099,6 +1101,9 @@ impl AppState {
         self.refresh_failure = None;
         self.graph_load_claim = None;
         self.cancel_refresh_wait();
+        // The replacement page is not yet retained, so neither comparison
+        // highlight can remain truthful.
+        self.compare = None;
         cx.notify();
     }
 
@@ -1201,6 +1206,10 @@ impl AppState {
         self.resolve_selection(&graph);
         self.more_available = graph.more_commits_available;
         self.graph = Some(graph);
+        // A comparison survives only while both endpoint identities remain in
+        // the newly retained page. Dropping both highlights together avoids a
+        // half-painted pair after an append or a repository switch.
+        self.ensure_compare_retained(cx);
         if live {
             self.graph_load_claim = None;
             self.refresh_in_flight = false;
@@ -1646,9 +1655,28 @@ impl AppState {
         if uncommitted > 1 {
             return false;
         }
-        self.compare = Some((from, to));
+        // Both endpoint orders describe the same pair, but core's compare
+        // payload names the retained commit first and the uncommitted flag only;
+        // normalize so a commit↔uncommitted pair always keeps that shape.
+        let ordered = match (&from, &to) {
+            (RowTarget::Uncommitted, RowTarget::Commit { .. }) => (to, from),
+            _ => (from, to),
+        };
+        self.compare = Some(ordered);
         cx.notify();
         true
+    }
+
+    /// Drop the comparison when either endpoint is no longer an exact member
+    /// of the retained page. Clearing the whole pair keeps both highlights in
+    /// lockstep after an append, refresh or repository switch.
+    fn ensure_compare_retained(&mut self, cx: &mut Context<Self>) {
+        let retained = self.compare.as_ref().is_some_and(|(from, to)| {
+            self.target_is_retained(from) && self.target_is_retained(to)
+        });
+        if self.compare.is_some() && !retained {
+            self.clear_compare(cx);
+        }
     }
 
     pub fn clear_compare(&mut self, cx: &mut Context<Self>) {
@@ -1855,9 +1883,12 @@ fn exact_ref_ids(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::data::{CommitRow, GraphLayout, GraphQuery, RefLabel};
+    use crate::data::{CommitRow, GraphLayout, GraphQuery, LoadedGraph, RefLabel};
     use crate::jobs::Jobs;
     use gpui::{AppContext as _, Entity, TestAppContext};
+    use treering_core::types::{
+        EffectiveSelection, GraphCommit, HeadKind, HeadState, HistoryState, UncommittedSummary,
+    };
 
     fn graph(label: &str, rows: &[&str]) -> RepoGraph {
         let hashes: Vec<String> = rows.iter().map(|row| (*row).to_string()).collect();
@@ -1899,6 +1930,151 @@ mod tests {
     fn new_state(cx: &mut TestAppContext, path: &str) -> Entity<AppState> {
         let jobs = Jobs::default();
         cx.new(|cx| AppState::new(path.into(), jobs, cx))
+    }
+
+    fn core_page(hashes: &[&str], uncommitted: bool) -> GraphResult {
+        let hashes = hashes
+            .iter()
+            .map(|hash| (*hash).to_string())
+            .collect::<Vec<_>>();
+        let commits = hashes
+            .iter()
+            .enumerate()
+            .map(|(index, hash)| GraphCommit {
+                hash: hash.clone(),
+                parents: hashes.get(index + 1).cloned().into_iter().collect(),
+                author: "Fixture".into(),
+                email: "fixture@example.invalid".into(),
+                date: 1_700_000_000 + index as i64,
+                message: format!("row {index}"),
+                labels: Vec::new(),
+                stash: None,
+            })
+            .collect();
+        GraphResult {
+            query_id: "query".into(),
+            head: HeadState {
+                kind: HeadKind::Attached,
+                oid: hashes.first().cloned(),
+                branch_name: Some("main".into()),
+            },
+            refs: Vec::new(),
+            branch_options: Vec::new(),
+            remotes: Vec::new(),
+            selection: EffectiveSelection::All,
+            commits,
+            uncommitted: uncommitted.then(|| UncommittedSummary {
+                parent_oid: hashes.first().cloned().unwrap_or_default(),
+                change_count: Some(1),
+            }),
+            requested_count: hashes.len(),
+            more_commits_available: false,
+            limit_reached: false,
+            warnings: Vec::new(),
+            state: HistoryState::Ready,
+        }
+    }
+
+    fn publish_core(
+        cx: &mut TestAppContext,
+        state: &Entity<AppState>,
+        revision: u64,
+        result: GraphResult,
+    ) {
+        let view =
+            repo_graph_from_result(&result, &[], "repo-a", false).expect("core page projection");
+        state.update(cx, |state, cx| {
+            assert!(state.publish_session_graph(
+                revision,
+                LoadedGraph {
+                    view,
+                    result: Arc::new(result),
+                    native_refs: Vec::new(),
+                },
+                cx,
+            ));
+        });
+    }
+
+    #[gpui::test]
+    fn compare_normalizes_and_drops_when_an_endpoint_leaves(cx: &mut TestAppContext) {
+        let state = new_state(cx, "repo-a");
+        publish_core(cx, &state, 1, core_page(&["a", "b"], true));
+
+        // Reverse order from the UI still stores the core contract's
+        // commit -> uncommitted pair.
+        assert!(state.update(cx, |state, cx| {
+            state.set_compare(
+                RowTarget::Uncommitted,
+                RowTarget::Commit {
+                    oid: "a".into(),
+                },
+                cx,
+            )
+        }));
+        assert_eq!(
+            state.read_with(cx, |state, _| state.compare().cloned()),
+            Some((
+                RowTarget::Commit {
+                    oid: "a".into()
+                },
+                RowTarget::Uncommitted
+            ))
+        );
+
+        // A valid commit/commit pair survives a replacement that still retains
+        // both identities.
+        assert!(state.update(cx, |state, cx| {
+            state.set_compare(
+                RowTarget::Commit {
+                    oid: "a".into(),
+                },
+                RowTarget::Commit {
+                    oid: "b".into(),
+                },
+                cx,
+            )
+        }));
+        publish_core(cx, &state, 1, core_page(&["a", "b"], true));
+        assert_eq!(
+            state.read_with(cx, |state, _| state.compare().cloned()),
+            Some((
+                RowTarget::Commit {
+                    oid: "a".into()
+                },
+                RowTarget::Commit {
+                    oid: "b".into()
+                }
+            )),
+            "both retained commit endpoints keep the comparison"
+        );
+
+        // Dropping either endpoint clears the whole pair, not just that
+        // highlight: `b` is no longer in the retained page.
+        publish_core(cx, &state, 1, core_page(&["a"], true));
+        assert_eq!(
+            state.read_with(cx, |state, _| state.compare().cloned()),
+            None,
+            "one missing endpoint clears both highlights"
+        );
+
+        // A retained commit -> uncommitted pair is cleared when the worktree
+        // summary disappears, even though the commit endpoint remains.
+        assert!(state.update(cx, |state, cx| {
+            state.set_compare(
+                RowTarget::Commit {
+                    oid: "a".into(),
+                },
+                RowTarget::Uncommitted,
+                cx,
+            )
+        }));
+        publish_core(cx, &state, 1, core_page(&["a"], false));
+        assert_eq!(
+            state.read_with(cx, |state, _| state.compare().cloned()),
+            None,
+            "a vanished uncommitted endpoint clears both highlights"
+        );
     }
 
     #[gpui::test]

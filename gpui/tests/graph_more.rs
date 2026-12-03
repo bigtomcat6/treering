@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use gpui::{AppContext as _, Modifiers, TestAppContext, VisualTestContext, point, px};
 use treering::app_state::{AppState, RowTarget};
-use treering::data::{GraphLayout, LoadedGraph, RepoGraph, repo_graph_from_result};
+use treering::data::{GraphLayout, LoadedGraph, RepoGraph, load_repo, repo_graph_from_result};
 use treering::graph::rows::{PagingRow, RowKind};
 use treering::graph::{Column, GraphView, LIST_HEIGHT};
 use treering::jobs::Jobs;
@@ -674,6 +674,56 @@ fn clean_worktree_has_no_uncommitted_row(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn failed_switch_from_a_real_graph_clears_old_rows(cx: &mut TestAppContext) {
+    // The old page comes from a real temporary repository. Switching to a
+    // missing path fails on the real loader; the old rows must not survive
+    // under the new repository epoch/revision.
+    let _lock = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let temp = TempDir::new("failed-switch");
+    let home = temp.0.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let repo = temp.0.join("repo");
+    init_repo(&repo, &home, 3);
+    let graph = load_repo(&repo, 50).expect("real graph");
+    assert_eq!(graph.commits.len(), 3);
+    let jobs = Jobs::default();
+    let state = cx.new(|cx| AppState::new(repo.clone(), jobs.clone(), cx));
+    state.update(cx, |state, cx| {
+        state.publish_graph(state.graph_revision(), Arc::new(graph), cx);
+    });
+    let (view, cx) = cx
+        .add_window_view(|window, cx| GraphView::for_state(state.clone(), LIST_HEIGHT, window, cx));
+    cx.run_until_parked();
+    assert_eq!(view.read_with(cx, |view, _| view.total_rows()), 3);
+
+    let missing = temp.0.join("missing-repo");
+    state.update(cx, |state, cx| state.open_repo(missing, cx));
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        pump(cx);
+        if view.read_with(cx, |view, _| view.load_error().is_some()) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the failed switch did not settle"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(
+        state.read_with(cx, |state, _| state.graph()).is_none(),
+        "the failed binding supplies no snapshot"
+    );
+    assert_eq!(
+        view.read_with(cx, |view, _| view.total_rows()),
+        0,
+        "the real old rows must not be painted after the failed switch"
+    );
+    assert!(view.read_with(cx, |view, _| view.rows().is_empty()));
+    jobs.join_after_exit();
+}
+
+#[gpui::test]
 fn empty_repository_shows_no_synthetic_rows(cx: &mut TestAppContext) {
     let _lock = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let temp = TempDir::new("empty-repo");
@@ -1262,6 +1312,50 @@ fn production_window_load_selects_stash_and_uncommitted_rows(cx: &mut TestAppCon
         Some((selected_commit_target, RowTarget::Uncommitted)),
         "the supported commit↔uncommitted comparison"
     );
+
+    // T7 keeps emitting the synthetic context target for T10, but the baseline
+    // T5 preview is commit-only. Right-clicking a synthetic row must not start
+    // its stale dialog/error overlay; a commit row still opens the menu.
+    let assert_no_commit_only_preview = |cx: &mut VisualTestContext| {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            pump(cx);
+            if cx.debug_bounds("treering-action-menu").is_some()
+                || cx.debug_bounds("treering-action-dialog").is_some()
+                || cx.debug_bounds("treering-action-error").is_some()
+            {
+                panic!("a non-commit row started the commit-only T5 preview");
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    cx.simulate_mouse_down(row_position(stash_index), gpui::MouseButton::Right, Modifiers::none());
+    assert_no_commit_only_preview(cx);
+    cx.simulate_mouse_down(
+        row_position(uncommitted_index),
+        gpui::MouseButton::Right,
+        Modifiers::none(),
+    );
+    assert_no_commit_only_preview(cx);
+
+    cx.simulate_mouse_down(
+        row_position(commit_index),
+        gpui::MouseButton::Right,
+        Modifiers::none(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while cx.debug_bounds("treering-action-menu").is_none() {
+        assert!(
+            Instant::now() < deadline,
+            "a commit row must still open the actions menu"
+        );
+        pump(cx);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
     jobs.join_after_exit();
     session.shutdown();
 }

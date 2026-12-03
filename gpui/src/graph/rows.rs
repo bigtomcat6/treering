@@ -275,31 +275,40 @@ impl PagingRow {
 
 /// Choose the end row. Session-restricted path loads cannot page, so they show
 /// no row even when the legacy page reader reports more commits.
+///
+/// Paging authority is the core result: only `limit_reached` makes the page
+/// terminal. `rendered_rows` is accepted for diagnostics and the regression
+/// witness only; it never decides the row, so 99,999 loaded commits plus a
+/// synthetic uncommitted/stash row still offer the next page. When core reports
+/// the cap, the Limit row wins even over a stored retry message: no manual
+/// load, auto-load or Retry may be offered past it.
 pub fn paging_row(
-    total: usize,
+    _total: usize,
     session: bool,
     more_available: bool,
     loading: bool,
     limit_reached: bool,
     error: Option<&str>,
 ) -> Option<PagingRow> {
+    // `_total` is deliberately not used for the decision. It includes synthetic
+    // rows and can reach MAX_COMMIT_ROWS one row before core's retained commit
+    // page does. Core's requested/loaded history result is the sole paging
+    // authority; keep the argument as the regression witness for that rule.
     if !session {
         return None;
+    }
+    if loading {
+        return Some(PagingRow::Loading);
+    }
+    // The core cap wins over everything, including a stored retry message:
+    // past the cap no manual load, auto-load or Retry may be offered.
+    if limit_reached {
+        return Some(PagingRow::Limit);
     }
     if let Some(message) = error {
         return Some(PagingRow::Failed {
             message: message.to_string(),
         });
-    }
-    if loading {
-        return Some(PagingRow::Loading);
-    }
-    // The hard cap wins when core reports both flags: a capped page is the
-    // terminal state even if the underlying ref walk still has commits. Showing
-    // "Load more" past the cap would request a page that AppState refuses and
-    // leave the user staring at a retry row for a condition that cannot clear.
-    if limit_reached || total >= MAX_COMMIT_ROWS {
-        return Some(PagingRow::Limit);
     }
     if more_available {
         return Some(PagingRow::More);
@@ -577,12 +586,17 @@ mod tests {
     fn paging_row_prefers_limit_over_more_available() {
         // When core supplies both limit_reached and more_available, cap takes
         // precedence: the footer shows Limit, not More, and Load More/retry and
-        // auto-load admission must respect the cap. This test confirms the new
-        // paging_row ordering and the admission guard clauses.
+        // auto-load admission must respect the cap. It also suppresses a stale
+        // stored retry message: after the cap, no Retry row may be offered.
         assert_eq!(
             paging_row(10, true, true, false, true, None),
             Some(PagingRow::Limit),
             "limit cap takes precedence over more_available"
+        );
+        assert_eq!(
+            paging_row(10, true, true, false, true, Some("offline")),
+            Some(PagingRow::Limit),
+            "the cap is terminal even with an old retry message"
         );
         assert_eq!(
             paging_row(10, true, true, false, false, None),
@@ -594,6 +608,28 @@ mod tests {
         assert_eq!(
             paging_row(10, true, true, true, true, None),
             Some(PagingRow::Loading)
+        );
+    }
+
+    #[test]
+    fn paging_row_uses_core_limit_not_a_synthetic_row_count() {
+        // Core could retain 99,999 commits; one synthetic uncommitted row
+        // pushes the rendered count to 100,000 but must not be mistaken for the
+        // core cap. Only core's limit_reached flag may close paging.
+        assert_eq!(
+            paging_row(99_999, true, true, false, false, None),
+            Some(PagingRow::More),
+            "99,999 commits plus a synthetic row still offers the next page"
+        );
+        assert_eq!(
+            paging_row(100_000, true, true, false, false, None),
+            Some(PagingRow::More),
+            "the rendered synthetic count alone is not the cap"
+        );
+        assert_eq!(
+            paging_row(99_999, true, true, false, true, None),
+            Some(PagingRow::Limit),
+            "the core cap is authoritative"
         );
     }
 
