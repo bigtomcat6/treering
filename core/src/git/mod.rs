@@ -27,7 +27,8 @@ pub(crate) use compare::{WorkingPath,find_working_path,read_blob_text,read_compa
 pub use diff::{read_file_diff,verify_selected_change};
 pub use details::{RawSide,NativeChange,DetailData,read_details,parse_raw};
 pub(crate) use details::{CommitExtra,read_details_with_extra,read_mailmap_identity};
-pub(crate) use worktree::{UncommittedData,existing_reset_destination,read_head_commit,read_index_bytes,read_index_record,read_status_bytes,read_uncommitted,read_worktree_diff,read_worktree_file_state,read_workspace_affected,untracked_mode,verify_hard_reset_destination,WorktreeEntryState,WorkspaceEntry,WorkspaceKind};
+pub(crate) use worktree::{UncommittedData,existing_reset_destination,read_head_commit,read_index_bytes,read_index_record,read_status_bytes,read_uncommitted,read_worktree_diff,read_worktree_file_state,read_workspace_affected,verify_hard_reset_destination,WorktreeEntryState,WorkspaceEntry,WorkspaceKind};
+pub(crate) use worktree::{read_recreated_diff,read_recreated_bytes,verify_untracked};
 pub(crate) use untracked::{WorktreeBytes,read_worktree_bytes,untracked_patch,validate_worktree_path};
 pub use tags::read_tag_details;
 pub(crate) use tags::read_tag_details_with_sig;
