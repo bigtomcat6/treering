@@ -145,7 +145,20 @@ fn view_graph(refs: &[NativeRef], commits: &[&str]) -> treering::data::RepoGraph
 }
 
 fn publish(state: &Entity<AppState>, refs: &[NativeRef], cx: &mut VisualTestContext) {
-    let result = Arc::new(core_result(refs, &[FIRST, SECOND, THIRD]));
+    publish_scoped(state, refs, "ref", cx);
+}
+
+fn publish_scoped(
+    state: &Entity<AppState>,
+    refs: &[NativeRef],
+    scope: &str,
+    cx: &mut VisualTestContext,
+) {
+    let mut result = core_result(refs, &[FIRST, SECOND, THIRD]);
+    for (index, reference) in result.refs.iter_mut().enumerate() {
+        reference.ref_id = format!("{scope}_{index}");
+    }
+    let result = Arc::new(result);
     let revision = state.read_with(cx, |state, _| state.graph_revision());
     state.update(cx, |state, cx| {
         let loaded = treering::data::LoadedGraph {
@@ -340,9 +353,8 @@ fn mount_real_fixture<'a>(
     let session = CoreSession::open_in(temp.0.join("data")).expect("session");
     let (repo_id, _) = open_registered(&session, &repo).expect("open fixture repo");
     let jobs = Jobs::default();
-    let state = cx.new(|cx| {
-        AppState::new_launch_with_session(None, session.clone(), jobs.clone(), cx)
-    });
+    let state =
+        cx.new(|cx| AppState::new_launch_with_session(None, session.clone(), jobs.clone(), cx));
     state.update(cx, |state, cx| {
         state.open_session_repo(repo.clone(), repo_id.clone(), None, cx);
     });
@@ -402,6 +414,9 @@ fn glob_validation_accepts_branch_patterns_and_rejects_malformed_input() {
         "refs/heads/release/*",
         "feature/?",
         "release/[0-9]*",
+        "release/[[:digit:]]*",
+        "refs/remotes/origin/[a[:digit:]]*",
+        "release/[[]*",
         "exact/name",
     ] {
         assert!(parse_glob(valid).is_ok(), "{valid} must be accepted");
@@ -413,6 +428,9 @@ fn glob_validation_accepts_branch_patterns_and_rejects_malformed_input() {
         "release/[",
         "release/]",
         "release/[]",
+        "release/[[:digit:]",
+        "release/[[:notaclass:]]",
+        "release/[[:digit]]",
         "trailing\\",
         "line\nbreak",
         "/leading-slash",
@@ -681,11 +699,11 @@ fn multi_select_keeps_the_menu_open_and_accumulates_exact_ids(cx: &mut TestAppCo
     );
     // The page that publishes the first request is also when the second queued
     // checkbox binds; the combined selection is applied exactly once.
-    publish(&state, &fixture_refs(), cx);
+    publish_scoped(&state, &fixture_refs(), "next", cx);
     assert_eq!(
         selection(&state, cx),
-        branch_ids(&["ref_0", "ref_1"]),
-        "both checked branches accumulate in one exact request"
+        branch_ids(&["next_0", "next_1"]),
+        "both checked branches bind to IDs from the replacement page"
     );
     click(cx, "find-branch-option-refs/heads/main");
     publish(&state, &fixture_refs(), cx);
@@ -702,42 +720,78 @@ fn multi_select_keeps_the_menu_open_and_accumulates_exact_ids(cx: &mut TestAppCo
 fn valid_glob_is_added_and_invalid_glob_reports_inline(cx: &mut TestAppContext) {
     let (state, _find, cx) = mount_fixture(cx, &fixture_refs());
     click(cx, "find-branch-toggle");
-
-    let input = cx
-        .debug_bounds("find-branch-glob-input")
-        .expect("glob input");
-    cx.simulate_click(
-        point(input.origin.x + px(6.0), input.origin.y + px(10.0)),
-        Modifiers::none(),
-    );
-    cx.simulate_input("release/*");
-    click(cx, "find-branch-glob-add");
+    enter_glob(cx, "release/*");
     assert_eq!(
         selection(&state, cx),
-        GraphSelectionRequest::Branches {
-            ref_ids: Vec::new(),
-            names: Vec::new(),
-            globs: vec!["release/*".to_string()],
-        },
+        local_release_glob(),
         "a valid pattern is sent to core"
     );
     assert!(cx.debug_bounds("find-branch-glob-0").is_some());
 
-    cx.simulate_input("[");
-    click(cx, "find-branch-glob-add");
+    enter_glob(cx, "[");
     assert!(
         cx.debug_bounds("find-branch-glob-error").is_some(),
         "an invalid pattern reports in place"
     );
     assert_eq!(
         selection(&state, cx),
-        GraphSelectionRequest::Branches {
-            ref_ids: Vec::new(),
-            names: Vec::new(),
-            globs: vec!["release/*".to_string()],
-        },
+        local_release_glob(),
         "an invalid pattern never changes the request"
     );
+}
+
+fn local_release_glob() -> GraphSelectionRequest {
+    GraphSelectionRequest::Branches {
+        ref_ids: Vec::new(),
+        names: Vec::new(),
+        globs: vec!["refs/heads/release/*".to_string()],
+    }
+}
+
+fn enter_glob(cx: &mut VisualTestContext, pattern: &str) {
+    click(cx, "find-branch-glob-input");
+    cx.simulate_input(pattern);
+    click(cx, "find-branch-glob-add");
+}
+
+#[gpui::test]
+fn branch_globs_filter_real_git_history_in_the_requested_namespace(cx: &mut TestAppContext) {
+    let (temp, session, jobs, state, _find, cx) = mount_real_fixture(cx);
+    let repo = temp.0.join("repo");
+    let home = temp.0.join("home");
+    git(&repo, &home, &["branch", "release/1", "HEAD~1"]);
+    git(
+        &repo,
+        &home,
+        &["update-ref", "refs/remotes/origin/release/2", "HEAD~2"],
+    );
+    let repo_id = state.read_with(cx, |state, _| state.repo_session().unwrap().repo_id.clone());
+    click(cx, "find-branch-toggle");
+    for (pattern, root) in [
+        ("release/*", "HEAD~1"),
+        ("refs/remotes/origin/release/[[:digit:]]", "HEAD~2"),
+    ] {
+        enter_glob(cx, pattern);
+        publish_real_page(&state, &session, &repo_id, cx);
+        let actual = state.read_with(cx, |state, _| {
+            state
+                .graph()
+                .unwrap()
+                .commits
+                .iter()
+                .map(|row| row.hash.clone())
+                .collect::<Vec<_>>()
+        });
+        let expected = git(&repo, &home, &["rev-list", root]);
+        assert_eq!(
+            actual,
+            expected.lines().collect::<Vec<_>>(),
+            "history for {pattern}"
+        );
+        click(cx, "find-branch-glob-0");
+    }
+    jobs.join_after_exit();
+    session.shutdown();
 }
 
 #[gpui::test]
@@ -817,6 +871,103 @@ fn external_request_changes_are_reflected_in_the_toolbar(cx: &mut TestAppContext
     );
 }
 
+fn set_selection(
+    state: &Entity<AppState>,
+    selection: GraphSelectionRequest,
+    cx: &mut VisualTestContext,
+) {
+    state.update(cx, |state, cx| {
+        let options = state.graph_request().options.clone();
+        state.set_graph_request(GraphRequest { selection, options }, cx);
+    });
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn external_named_and_exact_criteria_survive_checkbox_edits(cx: &mut TestAppContext) {
+    let refs = fixture_refs();
+    let (state, _find, cx) = mount_fixture(cx, &refs);
+    let named = |ids: &[&str]| GraphSelectionRequest::Branches {
+        ref_ids: ids.iter().map(|id| (*id).to_owned()).collect(),
+        names: vec!["side".into()],
+        globs: vec![],
+    };
+    set_selection(&state, named(&[]), cx);
+    assert!(cx.debug_bounds("find-branch-active-selection").is_some());
+    publish_scoped(&state, &refs, "named", cx);
+    set_selection(&state, named(&["named_0"]), cx);
+    publish_scoped(&state, &refs, "mixed", cx);
+
+    click(cx, "find-branch-toggle");
+    click(cx, "find-branch-option-refs/remotes/origin/main");
+    assert_eq!(selection(&state, cx), named(&["mixed_0", "mixed_2"]));
+    publish_scoped(&state, &refs, "edited", cx);
+    click(cx, "find-branch-option-refs/heads/side");
+    assert_eq!(
+        selection(&state, cx),
+        branch_ids(&["edited_0", "edited_2"]),
+        "unchecking a named branch removes only its named criterion"
+    );
+}
+
+#[gpui::test]
+fn external_request_supersedes_the_queued_picker_edit(cx: &mut TestAppContext) {
+    let refs = fixture_refs();
+    let (state, _find, cx) = mount_fixture(cx, &refs);
+    click(cx, "find-branch-toggle");
+    click(cx, "find-branch-option-refs/heads/main");
+    click(cx, "find-branch-option-refs/heads/side");
+    set_selection(&state, GraphSelectionRequest::Head, cx);
+    publish_scoped(&state, &refs, "head", cx);
+    assert_eq!(selection(&state, cx), GraphSelectionRequest::Head);
+    click(cx, "find-branch-option-refs/heads/side");
+    assert_eq!(
+        selection(&state, cx),
+        branch_ids(&["head_1"]),
+        "the next edit starts from the external request, not the discarded queue"
+    );
+}
+
+#[gpui::test]
+fn unchanged_exact_selection_rebind_keeps_the_picker_page(cx: &mut TestAppContext) {
+    let mut refs = fixture_refs();
+    for index in 0..BRANCH_PAGE_SIZE {
+        let name = format!("branch-{index:02}");
+        let raw = format!("refs/heads/{name}");
+        refs.push(native(raw.as_bytes(), &name, RefType::Head, FIRST));
+    }
+    let (state, _find, cx) = mount_fixture(cx, &refs);
+    click(cx, "find-branch-toggle");
+    click(cx, "find-branch-page-next");
+    click(cx, "find-branch-option-refs/heads/main");
+    publish_scoped(&state, &refs, "replacement", cx);
+    assert_eq!(selection(&state, cx), branch_ids(&["replacement_0"]));
+    assert!(
+        cx.debug_bounds("find-branch-option-refs/heads/main")
+            .is_some()
+    );
+    assert!(
+        cx.debug_bounds("find-branch-option-refs/heads/branch-00")
+            .is_none()
+    );
+}
+
+#[gpui::test]
+fn mounted_branch_checkboxes_tab_and_toggle_with_space_and_enter(cx: &mut TestAppContext) {
+    let (state, _find, cx) = mount_fixture(cx, &fixture_refs());
+    click(cx, "find-branch-toggle");
+    click(cx, "find-branch-search");
+    cx.simulate_keystrokes("tab");
+    cx.simulate_keystrokes("space");
+    assert_eq!(selection(&state, cx), branch_ids(&["ref_0"]));
+    cx.simulate_keystrokes("enter");
+    assert_eq!(
+        selection(&state, cx),
+        GraphSelectionRequest::All,
+        "the focused checkbox remains usable after repaint"
+    );
+}
+
 #[gpui::test]
 fn refresh_button_reloads_the_current_request(cx: &mut TestAppContext) {
     let (_temp, session, jobs, state, _find, cx) = mount_real_fixture(cx);
@@ -837,8 +988,7 @@ fn refresh_button_reloads_the_current_request(cx: &mut TestAppContext) {
     );
     assert!(state.read_with(cx, |state, _| state.graph_stale()));
     settle(cx, Duration::from_secs(15), |cx| {
-        state
-            .read_with(cx, |state, _| (!state.graph_stale()).then_some(()))
+        state.read_with(cx, |state, _| (!state.graph_stale()).then_some(()))
     });
     assert_eq!(
         state.read_with(cx, |state, _| state.refresh_read_count()),
@@ -915,10 +1065,11 @@ fn queued_selection_is_dropped_when_the_repository_changes(cx: &mut TestAppConte
         "the exact selection waits for a catalog instead of using a label"
     );
 
-    let other = vec![native(b"refs/heads/other", "other", RefType::Head, THIRD)];
-    state.update(cx, |state, cx| state.open_repo("other".into(), cx));
+    state.update(cx, |state, cx| {
+        state.open_session_repo("other".into(), "repo_other".into(), None, cx)
+    });
     cx.run_until_parked();
-    publish(&state, &other, cx);
+    publish_scoped(&state, &fixture_refs(), "other", cx);
     assert_eq!(
         selection(&state, cx),
         GraphSelectionRequest::All,

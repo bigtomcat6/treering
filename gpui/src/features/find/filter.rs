@@ -9,7 +9,7 @@
 //! This module has no GPUI dependency so the selection, validation and summary
 //! rules are unit-testable without a window.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use treering_core::git::NativeRef;
 use treering_core::types::RefType;
@@ -52,11 +52,14 @@ impl BranchRow {
 
 /// A validated glob string ready for the request.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct GlobPattern(String);
+pub struct GlobPattern {
+    text: String,
+    wire: String,
+}
 
 impl GlobPattern {
     pub fn as_str(&self) -> &str {
-        &self.0
+        &self.text
     }
 }
 
@@ -73,64 +76,85 @@ pub fn parse_glob(input: &str) -> Result<GlobPattern, String> {
     if value.starts_with('-') {
         return Err("A pattern cannot start with '-'".to_string());
     }
-    if value.chars().any(char::is_control) {
+    if input.chars().any(char::is_control) {
         return Err("A pattern cannot contain control characters".to_string());
     }
-    // Git's glob matcher supports `*`, `?`, `[]`, `**`; reject obvious unbalanced
-    // bracket expressions so the user sees the typo here instead of an empty graph.
-    let mut depth = 0usize;
-    let mut class_items = 0usize;
-    let mut escaped = false;
-    for character in value.chars() {
-        if escaped {
-            escaped = false;
-            class_items += usize::from(depth > 0);
-            continue;
-        }
+    let mut chars = value.chars().peekable();
+    while let Some(character) = chars.next() {
         match character {
-            '\\' => escaped = true,
+            '\\' if chars.next().is_none() => return Err("A pattern cannot end with '\\'".into()),
             '[' => {
-                depth += 1;
-                class_items = 0;
-            }
-            ']' if depth > 0 => {
-                if class_items == 0 {
-                    return Err("Empty '[]' in pattern".to_string());
+                if matches!(chars.peek(), Some('!' | '^')) {
+                    chars.next();
                 }
-                depth -= 1;
-                class_items = 0;
+                // An initial ']' is literal; a POSIX class consumes its own ':]'.
+                let mut has_item = chars.next_if_eq(&']').is_some();
+                loop {
+                    match chars.next() {
+                        Some(']') if has_item => break,
+                        Some('[') if chars.next_if_eq(&':').is_some() => {
+                            let mut class = String::new();
+                            while let Some(letter) = chars.next_if(char::is_ascii_lowercase) {
+                                class.push(letter);
+                            }
+                            if !matches!(
+                                class.as_str(),
+                                "alnum"
+                                    | "alpha"
+                                    | "blank"
+                                    | "cntrl"
+                                    | "digit"
+                                    | "graph"
+                                    | "lower"
+                                    | "print"
+                                    | "punct"
+                                    | "space"
+                                    | "upper"
+                                    | "xdigit"
+                            ) || chars.next() != Some(':')
+                                || chars.next() != Some(']')
+                            {
+                                return Err("Invalid POSIX character class in pattern".into());
+                            }
+                        }
+                        Some('\\') if chars.next().is_some() => {}
+                        Some('\\') | Some(']') | None => {
+                            return Err("Unclosed bracket expression in pattern".into());
+                        }
+                        _ => {}
+                    }
+                    has_item = true;
+                }
             }
-            ']' => return Err("Unmatched ']' in pattern".to_string()),
-            _ => class_items += usize::from(depth > 0),
+            ']' => return Err("Unmatched ']' in pattern".into()),
+            _ => {}
         }
     }
-    if escaped {
-        return Err("A pattern cannot end with '\\'".to_string());
-    }
-    if depth != 0 {
-        return Err("Unmatched '[' in pattern".to_string());
-    }
-    // A pattern with no glob metacharacter is a valid exact-name selector, but
-    // it must look like a branch name rather than arbitrary prose.
-    if !value
-        .chars()
-        .any(|character| matches!(character, '*' | '?' | '['))
+    if value.starts_with('/')
+        || value.ends_with('/')
+        || value.contains("//")
+        || matches!(value, "." | "..")
     {
-        let value_without_prefix = value
-            .strip_prefix("refs/heads/")
-            .or_else(|| value.strip_prefix("refs/remotes/"))
-            .unwrap_or(value);
-        if value_without_prefix.is_empty()
-            || value_without_prefix.starts_with('/')
-            || value_without_prefix.ends_with('/')
-            || value_without_prefix.contains("//")
-            || value_without_prefix == "."
-            || value_without_prefix == ".."
-        {
-            return Err("Enter a branch name or a pattern such as release/*".to_string());
-        }
+        return Err("Enter a branch name or a pattern such as release/*".into());
     }
-    Ok(GlobPattern(value.to_string()))
+    // Git's --glob adds only `refs/`; an unqualified picker pattern means local branches.
+    let wire = if value.starts_with("refs/") {
+        value.to_owned()
+    } else if ["heads/", "remotes/", "tags/"]
+        .iter()
+        .any(|prefix| value.starts_with(*prefix))
+    {
+        format!("refs/{value}")
+    } else {
+        format!("refs/heads/{value}")
+    };
+    if wire.len() > 255 {
+        return Err("A pattern including its ref namespace must be 255 bytes or fewer".into());
+    }
+    Ok(GlobPattern {
+        text: value.into(),
+        wire,
+    })
 }
 
 /// The complete filter state, independent of the rendered menu.
@@ -139,6 +163,7 @@ pub struct BranchFilter {
     pub mode: FilterMode,
     /// Exact raw ref names selected by the user.
     pub exact_raw: BTreeSet<Vec<u8>>,
+    pub names: Vec<String>,
     pub globs: Vec<GlobPattern>,
 }
 
@@ -151,12 +176,12 @@ impl BranchFilter {
         self.mode == FilterMode::Head
     }
 
-    /// Switch modes. Exact refs and globs survive a temporary switch so a user
-    /// can compare All / HEAD / their own set without losing it.
+    /// All and HEAD replace the previous branch criteria.
     pub fn set_mode(&mut self, mode: FilterMode) {
         self.mode = mode;
         if matches!(mode, FilterMode::All | FilterMode::Head) {
             self.exact_raw.clear();
+            self.names.clear();
             self.globs.clear();
         }
     }
@@ -167,7 +192,7 @@ impl BranchFilter {
         }
         if self.exact_raw.contains(raw) {
             self.exact_raw.remove(raw);
-            if self.exact_raw.is_empty() && self.globs.is_empty() {
+            if !self.has_criteria() {
                 self.mode = FilterMode::All;
             }
             return Ok(());
@@ -183,7 +208,7 @@ impl BranchFilter {
         if self.globs.len() >= MAX_BRANCH_GLOBS {
             return Err(format!("Add at most {MAX_BRANCH_GLOBS} patterns"));
         }
-        if self.globs.iter().any(|existing| existing == &glob) {
+        if self.globs.iter().any(|existing| existing.wire == glob.wire) {
             return Err("That pattern is already in the filter".to_string());
         }
         self.globs.push(glob);
@@ -195,7 +220,7 @@ impl BranchFilter {
         if index < self.globs.len() {
             self.globs.remove(index);
         }
-        if self.exact_raw.is_empty() && self.globs.is_empty() && self.mode == FilterMode::Branches {
+        if !self.has_criteria() && self.mode == FilterMode::Branches {
             self.mode = FilterMode::All;
         }
     }
@@ -203,7 +228,7 @@ impl BranchFilter {
     /// True when the filter selects at least one exact ref or glob. A Branches
     /// mode with no criteria is invalid and must not be sent to core.
     pub fn has_criteria(&self) -> bool {
-        !self.exact_raw.is_empty() || !self.globs.is_empty()
+        !self.exact_raw.is_empty() || !self.names.is_empty() || !self.globs.is_empty()
     }
 
     /// The user-facing summary for the toggle chip.
@@ -212,17 +237,12 @@ impl BranchFilter {
             FilterMode::All => "All branches".to_string(),
             FilterMode::Head => "Current branch (HEAD)".to_string(),
             FilterMode::Branches => {
-                let exact = self.exact_raw.len();
+                let exact = self.exact_raw.len() + self.names.len();
                 let globs = self.globs.len();
                 match (exact, globs) {
-                    (1, 0) => String::from_utf8_lossy(
-                        self.exact_raw
-                            .iter()
-                            .next()
-                            .map(Vec::as_slice)
-                            .unwrap_or_default(),
-                    )
-                    .to_string(),
+                    (1, 0) => self.names.first().cloned().unwrap_or_else(|| {
+                        String::from_utf8_lossy(self.exact_raw.first().unwrap()).into_owned()
+                    }),
                     (0, 1) => self.globs[0].as_str().to_string(),
                     (0, _) => format!("{globs} patterns"),
                     (_, 0) => format!("{exact} branches"),
@@ -237,7 +257,7 @@ impl BranchFilter {
     /// retained id is an error rather than a short-label fallback.
     pub fn selection(
         &self,
-        ref_ids: &std::collections::HashMap<Vec<u8>, String>,
+        ref_ids: &HashMap<Vec<u8>, String>,
     ) -> Result<GraphSelectionRequest, String> {
         match self.mode {
             FilterMode::All => Ok(GraphSelectionRequest::All),
@@ -258,41 +278,32 @@ impl BranchFilter {
                 }
                 Ok(GraphSelectionRequest::Branches {
                     ref_ids: ids,
-                    names: Vec::new(),
-                    globs: self
-                        .globs
-                        .iter()
-                        .map(|glob| glob.as_str().to_string())
-                        .collect(),
+                    names: self.names.clone(),
+                    globs: self.globs.iter().map(|glob| glob.wire.clone()).collect(),
                 })
             }
         }
     }
 
     /// Replace the filter from an externally changed request. Returns false
-    /// when the request cannot be represented exactly (for example a selection
-    /// that mixes identity kinds this toolbar never creates).
+    /// when the exact IDs cannot be resolved against the retained catalog.
     pub fn adopt_selection(
         &mut self,
         selection: &GraphSelectionRequest,
-        ref_ids: &std::collections::HashMap<String, Vec<u8>>,
+        ref_ids: &HashMap<String, Vec<u8>>,
     ) -> bool {
         match selection {
             GraphSelectionRequest::All => {
-                self.mode = FilterMode::All;
-                self.exact_raw.clear();
-                self.globs.clear();
+                self.set_mode(FilterMode::All);
                 true
             }
             GraphSelectionRequest::Head => {
-                self.mode = FilterMode::Head;
-                self.exact_raw.clear();
-                self.globs.clear();
+                self.set_mode(FilterMode::Head);
                 true
             }
             GraphSelectionRequest::Branches {
                 ref_ids: ids,
-                names: _,
+                names,
                 globs,
             } => {
                 let mut exact = BTreeSet::new();
@@ -302,23 +313,70 @@ impl BranchFilter {
                     };
                     exact.insert(raw.clone());
                 }
-                let mut parsed = Vec::with_capacity(globs.len());
-                for glob in globs {
-                    match parse_glob(glob) {
-                        Ok(glob) => parsed.push(glob),
-                        Err(_) => return false,
-                    }
-                }
-                if exact.is_empty() && parsed.is_empty() {
+                if exact.is_empty() && names.is_empty() && globs.is_empty() {
                     return false;
                 }
                 self.mode = FilterMode::Branches;
                 self.exact_raw = exact;
-                self.globs = parsed;
+                self.names = names.clone();
+                // External patterns already have wire semantics; don't reinterpret them.
+                self.globs = globs
+                    .iter()
+                    .map(|wire| GlobPattern {
+                        text: wire.clone(),
+                        wire: wire.clone(),
+                    })
+                    .collect();
                 true
             }
         }
     }
+
+    pub fn same_criteria(&self, other: &Self) -> bool {
+        self.mode == other.mode
+            && self.exact_raw == other.exact_raw
+            && self.names == other.names
+            && self
+                .globs
+                .iter()
+                .map(|glob| &glob.wire)
+                .eq(other.globs.iter().map(|glob| &glob.wire))
+    }
+
+    pub fn is_checked(&self, raw: &[u8], catalog: &HashMap<Vec<u8>, String>) -> bool {
+        self.exact_raw.contains(raw)
+            || self
+                .names
+                .iter()
+                .any(|name| named_ref(name, catalog) == Some(raw))
+    }
+
+    pub fn toggle_choice(
+        &mut self,
+        raw: &[u8],
+        catalog: &HashMap<Vec<u8>, String>,
+    ) -> Result<(), String> {
+        let before = self.names.len();
+        self.names
+            .retain(|name| named_ref(name, catalog) != Some(raw));
+        if before == self.names.len() || self.exact_raw.contains(raw) {
+            self.toggle_raw(raw)?;
+        } else if !self.has_criteria() {
+            self.mode = FilterMode::All;
+        }
+        Ok(())
+    }
+}
+
+fn named_ref<'a>(name: &str, catalog: &'a HashMap<Vec<u8>, String>) -> Option<&'a [u8]> {
+    // Match core's name lookup: prefer a local branch to a same-named remote.
+    ["refs/heads/", "refs/remotes/"]
+        .into_iter()
+        .find_map(|prefix| {
+            catalog
+                .get_key_value(format!("{prefix}{name}").as_bytes())
+                .map(|(raw, _)| raw.as_slice())
+        })
 }
 
 /// The exact local branch and remote branch rows the toolbar lists. Hidden

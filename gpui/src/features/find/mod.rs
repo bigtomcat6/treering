@@ -3,15 +3,14 @@
 //!
 //! Everything search-related lives in this directory. The only integration is
 //! the toolbar registration line in `mounts.rs`; selection, graph requests and
-//! row display all flow through the shared [`AppState`]. Confirmed options are
-//! persisted through find's own core settings service under
-//! `io.github.bigtomcat6.treering-find`, never the application or sidebar store.
+//! row display and confirmed preferences all flow through the shared [`AppState`].
 
 mod filter;
 mod find;
 mod settings;
 mod toolbar_buttons;
 
+use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -26,7 +25,7 @@ use treering_core::types::RefType;
 use crate::app_state::{AppState, GraphRequest};
 use crate::data::RepoGraph;
 use crate::jobs::{JobError, JobSlot};
-use crate::widgets::TextInput;
+use crate::widgets::{Checkbox, TextInput};
 use treering_core::git::NativeRef;
 
 use filter::{
@@ -77,16 +76,18 @@ pub(super) struct FindBar {
     index: Option<usize>,
     error: Option<String>,
     branch_filter: BranchFilter,
+    /// Keep queued edits separate from the applied filter so ID rebinding cannot overwrite them.
+    pending_branch_filter: Option<BranchFilter>,
     branch_menu_open: bool,
     branch_page: usize,
+    branch_checkboxes: HashMap<Vec<u8>, Entity<Checkbox>>,
     branch_search: Entity<TextInput>,
     branch_search_observer: Option<Subscription>,
     glob_input: Entity<TextInput>,
     glob_error: Option<String>,
     last_refs: Vec<NativeRef>,
     last_graph_request: Option<GraphRequest>,
-    last_ref_id_by_raw: std::collections::HashMap<Vec<u8>, String>,
-    filter_pending: bool,
+    last_ref_id_by_raw: HashMap<Vec<u8>, String>,
     can_parent: bool,
     can_child: bool,
     return_focus: Option<FocusHandle>,
@@ -154,8 +155,10 @@ impl FindBar {
             index: None,
             error: None,
             branch_filter: BranchFilter::default(),
+            pending_branch_filter: None,
             branch_menu_open: false,
             branch_page: 0,
+            branch_checkboxes: HashMap::new(),
             branch_search,
             branch_search_observer: None,
             glob_input,
@@ -164,8 +167,7 @@ impl FindBar {
                 .as_ref()
                 .map_or_else(Vec::new, |graph| graph.refs.clone()),
             last_graph_request: None,
-            last_ref_id_by_raw: std::collections::HashMap::new(),
-            filter_pending: false,
+            last_ref_id_by_raw: HashMap::new(),
             can_parent: false,
             can_child: false,
             return_focus: None,
@@ -175,7 +177,7 @@ impl FindBar {
             last_selection_epoch: selection_epoch,
             last_preferences_epoch: preferences_epoch,
             last_snapshot: snapshot.clone(),
-            last_core_graph: state.read_with(cx, |state, _| state.core_graph()),
+            last_core_graph: None,
             search: JobSlot::default(),
             search_generation: 0,
             searching: false,
@@ -197,9 +199,7 @@ impl FindBar {
             &state,
             |bar, _state, event: &crate::app_state::AppEvent, cx| {
                 if matches!(event, crate::app_state::AppEvent::PreferencesChanged { .. }) {
-                    bar.adopt_live_preferences(cx);
                     bar.sync(cx);
-                    cx.notify();
                 }
             },
         ));
@@ -225,7 +225,6 @@ impl FindBar {
                 return;
             };
             let handled = bar.update(app, |bar, cx| {
-                bar.adopt_live_preferences(cx);
                 if matches_find_shortcut(&event.keystroke, bar.confirmed.find_letter) {
                     if !bar.focus.is_focused(window) {
                         bar.return_focus = window.focused(cx);
@@ -308,7 +307,7 @@ impl FindBar {
         true
     }
 
-    /// One retained observer. It never writes selection back into shared state.
+    /// One retained observer. Only queued picker edits write a graph request.
     ///
     /// Publication uses the same graph revision as the invalidation that
     /// preceded it, so a revision-only check misses the loaded snapshot. The
@@ -321,8 +320,6 @@ impl FindBar {
             graph_revision,
             display_epoch,
             selection_epoch,
-            preferences_epoch,
-            preferences,
             graph_request,
             graph_query,
             session_backed,
@@ -334,8 +331,6 @@ impl FindBar {
                 state.graph_revision(),
                 state.display_epoch(),
                 state.selection_epoch(),
-                state.preferences_epoch(),
-                state.preferences(),
                 state.graph_request().clone(),
                 state.graph_query().clone(),
                 state.repo_session().is_some(),
@@ -348,8 +343,13 @@ impl FindBar {
         if repo_changed {
             self.last_repo_epoch = repo_epoch;
             self.branch_filter = BranchFilter::default();
+            // A repo switch discards any queued edits from the previous
+            // repository: their raw refs have no meaning here and must never
+            // bind against the new catalog.
+            self.pending_branch_filter = None;
             self.branch_menu_open = false;
             self.branch_page = 0;
+            self.branch_checkboxes.clear();
             self.branch_search
                 .update(cx, |search, cx| search.set_value("", cx));
             self.glob_input
@@ -361,7 +361,7 @@ impl FindBar {
             self.last_refs.clear();
             self.last_ref_id_by_raw.clear();
             self.last_core_graph = None;
-            self.filter_pending = false;
+            self.last_graph_request = None;
             changed = true;
         }
         // Retained ref ids are the exact identity authority for the request.
@@ -399,17 +399,33 @@ impl FindBar {
         // raw branches through the legacy query.
         if session_backed {
             if self.last_graph_request.as_ref() != Some(&graph_request) {
-                self.last_graph_request = Some(graph_request.clone());
-                if self.branch_filter.adopt_selection(
+                let mut adopted = BranchFilter::default();
+                let resolved = adopted.adopt_selection(
                     &graph_request.selection,
                     &self
                         .last_ref_id_by_raw
                         .iter()
                         .map(|(raw, id)| (id.clone(), raw.clone()))
                         .collect(),
-                ) {
-                    self.branch_page = 0;
+                );
+                let same_criteria = resolved && self.branch_filter.same_criteria(&adopted);
+                // Publishing a page rewrites scoped IDs but leaves the applied criteria intact.
+                let rebound = core_graph_changed
+                    && same_criteria
+                    && self
+                        .last_graph_request
+                        .as_ref()
+                        .is_some_and(|previous| previous.options == graph_request.options);
+                if !rebound {
+                    self.pending_branch_filter = None;
+                    if resolved && !same_criteria {
+                        self.branch_filter = adopted;
+                        self.branch_page = 0;
+                    }
                     changed = true;
+                }
+                if resolved {
+                    self.last_graph_request = Some(graph_request);
                 }
             }
         } else {
@@ -428,7 +444,7 @@ impl FindBar {
                 let next = BranchFilter {
                     mode: FilterMode::Branches,
                     exact_raw: exact,
-                    globs: Vec::new(),
+                    ..Default::default()
                 };
                 if self.branch_filter != next {
                     self.branch_filter = next;
@@ -442,16 +458,16 @@ impl FindBar {
                 changed = true;
             }
         }
-        let preferences_changed = if self.backend.is_none() {
-            let changed = preferences_epoch != self.last_preferences_epoch;
-            if changed {
-                self.last_preferences_epoch = preferences_epoch;
-                self.confirmed = Confirmed::from_preferences(preferences);
-            }
-            changed
-        } else {
-            false
-        };
+        let previous_search = (
+            self.confirmed.preferences.search.case_sensitive,
+            self.confirmed.preferences.search.regex,
+        );
+        changed |= self.adopt_live_preferences(cx);
+        let search_options_changed = previous_search
+            != (
+                self.confirmed.preferences.search.case_sensitive,
+                self.confirmed.preferences.search.regex,
+            );
         let revision_changed = graph_revision != self.last_graph_revision;
         if revision_changed {
             self.last_graph_revision = graph_revision;
@@ -486,11 +502,11 @@ impl FindBar {
             || revision_changed
             || snapshot_changed
             || display_changed
-            || preferences_changed
+            || search_options_changed
         {
             if let Some(graph) = &graph {
                 self.recompute(
-                    repo_changed || revision_changed || snapshot_changed,
+                    repo_changed || revision_changed || snapshot_changed || search_options_changed,
                     Some(graph),
                     cx,
                 );
@@ -512,17 +528,9 @@ impl FindBar {
         }
         // A selection made while a previous filter page was loading can now
         // bind its retained ids against the newly published catalog.
-        if self.filter_pending && core_graph.is_some() {
-            self.filter_pending = false;
-            if let Ok(selection) = self.branch_filter.selection(&self.last_ref_id_by_raw) {
-                self.last_graph_request = None;
-                self.app.update(cx, |state, cx| {
-                    let mut request = state.graph_request().clone();
-                    request.selection = selection;
-                    state.set_graph_request(request, cx);
-                });
-                changed = true;
-            }
+        if core_graph_changed && let Some(pending) = self.pending_branch_filter.take() {
+            self.publish_filter(pending, cx);
+            changed = true;
         }
         if changed {
             cx.notify();
@@ -862,12 +870,7 @@ impl FindBar {
                 .app
                 .update(cx, |state, cx| state.update_preferences(patch.clone(), cx))
             {
-                Ok(()) => {
-                    self.confirmed = Confirmed::from_preferences(
-                        self.app.read_with(cx, |state, _| state.preferences()),
-                    );
-                    self.settings_error = None;
-                }
+                Ok(()) => self.settings_error = None,
                 Err(error) => {
                     self.settings_error = Some(error);
                     cx.notify();
@@ -875,10 +878,11 @@ impl FindBar {
                 }
             }
         }
-        self.confirmed =
-            Confirmed::from_preferences(self.app.read_with(cx, |state, _| state.preferences()));
-        self.apply_confirmed(cx);
         self.sync(cx);
+        self.apply_confirmed(cx);
+        if self.backend.is_some() && patch.search.is_some() {
+            self.recompute_current(true, cx);
+        }
         cx.notify();
         true
     }
@@ -920,32 +924,9 @@ impl FindBar {
         self.update_preferences(patch_timeline(None, Some(next), None), cx);
     }
 
-    fn hide_filtered_kind(&mut self, kind: RefType) {
-        let hidden: Vec<Vec<u8>> = self
-            .last_refs
-            .iter()
-            .filter(|reference| {
-                reference.kind == kind && self.branch_filter.exact_raw.contains(&reference.raw_name)
-            })
-            .map(|reference| reference.raw_name.clone())
-            .collect();
-        for raw in hidden {
-            self.branch_filter.exact_raw.remove(&raw);
-        }
-        if self.branch_filter.exact_raw.is_empty() && self.branch_filter.globs.is_empty() {
-            self.branch_filter = BranchFilter::default();
-        }
-    }
-
     fn toggle_remotes(&mut self, cx: &mut Context<Self>) {
         let next = !self.confirmed.preferences.rows.show_remote_branches;
-        let previous = self.branch_filter.clone();
-        if !next {
-            self.hide_filtered_kind(RefType::Remote);
-        }
-        if !self.update_preferences(patch_rows(None, None, Some(next), None, None), cx) {
-            self.branch_filter = previous;
-        }
+        self.update_preferences(patch_rows(None, None, Some(next), None, None), cx);
     }
 
     fn toggle_tags(&mut self, cx: &mut Context<Self>) {
@@ -956,31 +937,28 @@ impl FindBar {
     /// Publish the current filter as the shared v2 request. Exact refs require a
     /// retained core catalog; if the request is made while a previous page is
     /// still loading, it is queued until that page is published.
-    fn publish_filter(&mut self, cx: &mut Context<Self>) -> bool {
-        let needs_ids = !self.branch_filter.exact_raw.is_empty();
-        let has_session = self
-            .app
-            .read_with(cx, |state, _| state.repo_session().is_some());
+    fn publish_filter(&mut self, filter: BranchFilter, cx: &mut Context<Self>) -> bool {
+        let needs_ids = !filter.exact_raw.is_empty();
+        let (has_session, has_catalog) = self.app.read_with(cx, |state, _| {
+            (state.repo_session().is_some(), state.core_graph().is_some())
+        });
         if !has_session {
             // The path-only fallback has no session-backed core catalog or
             // ref ids. T5's exact-raw authority there is `set_graph_query`,
             // which resolves the raw names against the published snapshot;
             // it is never a short display label.
-            return self.publish_raw_filter(cx);
+            return self.publish_raw_filter(filter, cx);
         }
         // `AppState::set_graph_request` rebinds ref ids against the current
         // published catalog. While a previous filter page is loading that
         // catalog is gone; queue the selection and apply it on publication
         // rather than downgrading to a short-label fallback.
-        let has_catalog = self
-            .app
-            .read_with(cx, |state, _| state.core_graph().is_some());
         if needs_ids && !has_catalog {
-            self.filter_pending = true;
+            self.pending_branch_filter = Some(filter);
             cx.notify();
             return true;
         }
-        let selection = match self.branch_filter.selection(&self.last_ref_id_by_raw) {
+        let selection = match filter.selection(&self.last_ref_id_by_raw) {
             Ok(selection) => selection,
             Err(error) => {
                 self.glob_error = Some(error);
@@ -988,14 +966,19 @@ impl FindBar {
                 return false;
             }
         };
-        self.filter_pending = false;
-        self.last_graph_request = None;
-        self.app.update(cx, |state, cx| {
+        let accepted = self.app.update(cx, |state, cx| {
             let mut request = state.graph_request().clone();
-            request.selection = selection;
+            request.selection = selection.clone();
             state.set_graph_request(request, cx);
+            state.graph_request().clone()
         });
-        self.sync(cx);
+        if accepted.selection != selection {
+            cx.notify();
+            return false;
+        }
+        self.pending_branch_filter = None;
+        self.branch_filter = filter;
+        self.last_graph_request = Some(accepted);
         cx.notify();
         true
     }
@@ -1003,14 +986,14 @@ impl FindBar {
     /// Publish through the path-only fallback's exact raw-ref request. Globs
     /// are a session-only feature, so a glob in this mode is an explicit error
     /// instead of being silently dropped.
-    fn publish_raw_filter(&mut self, cx: &mut Context<Self>) -> bool {
-        if !self.branch_filter.globs.is_empty() {
+    fn publish_raw_filter(&mut self, filter: BranchFilter, cx: &mut Context<Self>) -> bool {
+        if !filter.globs.is_empty() {
             self.glob_error =
                 Some("Branch patterns require a repository opened with a session".to_string());
             cx.notify();
             return false;
         }
-        let branches = match self.branch_filter.mode {
+        let branches = match filter.mode {
             FilterMode::All => None,
             FilterMode::Head => {
                 // The path-only query has no Head variant; selecting the
@@ -1020,13 +1003,7 @@ impl FindBar {
                     .find(|reference| reference.kind == RefType::Head)
                     .map(|reference| vec![reference.raw_name.clone()])
             }
-            FilterMode::Branches => Some(
-                self.branch_filter
-                    .exact_raw
-                    .iter()
-                    .cloned()
-                    .collect::<Vec<_>>(),
-            ),
+            FilterMode::Branches => Some(filter.exact_raw.iter().cloned().collect::<Vec<_>>()),
         };
         let query = self.app.read_with(cx, |state, _| {
             let mut query = state.graph_query().clone();
@@ -1034,6 +1011,7 @@ impl FindBar {
             query
         });
         self.last_graph_request = None;
+        self.branch_filter = filter;
         self.app
             .update(cx, |state, cx| state.set_graph_query(query, cx));
         self.sync(cx);
@@ -1044,19 +1022,21 @@ impl FindBar {
     /// Toggle one exact branch. Selection updates are published together so a
     /// multi-select never reloads once per checkbox.
     fn toggle_branch(&mut self, raw: &[u8], cx: &mut Context<Self>) {
-        if let Err(error) = self.branch_filter.toggle_raw(raw) {
+        let mut filter = self.visible_branch_filter().clone();
+        if let Err(error) = filter.toggle_choice(raw, &self.last_ref_id_by_raw) {
             self.glob_error = Some(error);
             cx.notify();
             return;
         }
         self.glob_error = None;
-        self.publish_filter(cx);
+        self.publish_filter(filter, cx);
     }
 
     fn set_filter_mode(&mut self, mode: FilterMode, cx: &mut Context<Self>) {
-        self.branch_filter.set_mode(mode);
+        let mut filter = self.visible_branch_filter().clone();
+        filter.set_mode(mode);
         self.glob_error = None;
-        self.publish_filter(cx);
+        self.publish_filter(filter, cx);
     }
 
     fn add_glob(&mut self, cx: &mut Context<Self>) {
@@ -1069,7 +1049,8 @@ impl FindBar {
                 return;
             }
         };
-        if let Err(error) = self.branch_filter.push_glob(glob) {
+        let mut filter = self.visible_branch_filter().clone();
+        if let Err(error) = filter.push_glob(glob) {
             self.glob_error = Some(error);
             cx.notify();
             return;
@@ -1077,12 +1058,13 @@ impl FindBar {
         self.glob_input
             .update(cx, |input, cx| input.set_value("", cx));
         self.glob_error = None;
-        self.publish_filter(cx);
+        self.publish_filter(filter, cx);
     }
 
     fn remove_glob(&mut self, index: usize, cx: &mut Context<Self>) {
-        self.branch_filter.remove_glob(index);
-        self.publish_filter(cx);
+        let mut filter = self.visible_branch_filter().clone();
+        filter.remove_glob(index);
+        self.publish_filter(filter, cx);
     }
 
     /// Refresh now, then leave the graph revision to the published page.
@@ -1281,7 +1263,13 @@ impl FindBar {
     }
 
     fn branch_summary(&self) -> String {
-        self.branch_filter.summary()
+        self.visible_branch_filter().summary()
+    }
+
+    fn visible_branch_filter(&self) -> &BranchFilter {
+        self.pending_branch_filter
+            .as_ref()
+            .unwrap_or(&self.branch_filter)
     }
 
     fn branch_rows(&self) -> Vec<filter::BranchRow> {
@@ -1314,6 +1302,22 @@ impl FindBar {
             .bg(rgb(MENU_BG))
             .text_xs()
             .text_color(rgb(TEXT))
+            .on_key_down(|event, window, cx| {
+                let key = &event.keystroke;
+                if key.key == "tab"
+                    && !key.modifiers.control
+                    && !key.modifiers.platform
+                    && !key.modifiers.alt
+                    && !key.modifiers.function
+                {
+                    if key.modifiers.shift {
+                        window.focus_prev();
+                    } else {
+                        window.focus_next();
+                    }
+                    cx.stop_propagation();
+                }
+            })
             .child(
                 div()
                     .w(px(180.0))
@@ -1324,7 +1328,7 @@ impl FindBar {
             .child(
                 chip(
                     "All branches".to_string(),
-                    self.branch_filter.is_all(),
+                    self.visible_branch_filter().is_all(),
                     true,
                     "find-branch-option-all".to_string(),
                 )
@@ -1337,7 +1341,7 @@ impl FindBar {
             .child(
                 chip(
                     "Current branch (HEAD)".to_string(),
-                    self.branch_filter.is_head(),
+                    self.visible_branch_filter().is_head(),
                     true,
                     "find-branch-option-head".to_string(),
                 )
@@ -1376,7 +1380,7 @@ impl FindBar {
                     cx.notify();
                 })),
             );
-        for (index, glob) in self.branch_filter.globs.iter().enumerate() {
+        for (index, glob) in self.visible_branch_filter().globs.iter().enumerate() {
             let label = format!("{} ×", glob.as_str());
             menu = menu.child(
                 chip(label, true, true, format!("find-branch-glob-{index}")).on_click(cx.listener(
@@ -1447,21 +1451,39 @@ impl FindBar {
                     })),
             );
         }
-        for row in page_slice(&rows, page) {
-            let active = self.branch_filter.exact_raw.contains(&row.raw_name);
-            let label = if active {
-                format!("✓ {}", row.label)
-            } else {
-                format!("  {}", row.label)
-            };
+        let visible = page_slice(&rows, page);
+        self.branch_checkboxes
+            .retain(|raw, _| visible.iter().any(|row| &row.raw_name == raw));
+        for row in visible {
+            let active = self
+                .visible_branch_filter()
+                .is_checked(&row.raw_name, &self.last_ref_id_by_raw);
             let raw = row.raw_name.clone();
+            let checkbox = self
+                .branch_checkboxes
+                .entry(raw.clone())
+                .or_insert_with(|| {
+                    cx.new(|cx| Checkbox::new(row.selector(), row.label.clone(), cx))
+                });
+            let owner = cx.weak_entity();
+            checkbox.update(cx, |checkbox, cx| {
+                if checkbox.checked() != active {
+                    // Synchronize from the model without treating a repaint as a user edit.
+                    checkbox.set_on_change(|_, _| {});
+                    checkbox.set_checked(active, cx);
+                }
+                checkbox.set_on_change(move |_, cx| {
+                    if let Some(owner) = owner.upgrade() {
+                        owner.update(cx, |bar, cx| bar.toggle_branch(&raw, cx));
+                    }
+                });
+            });
             menu = menu.child(
-                chip(label, active, true, row.selector())
+                div()
+                    .flex_shrink_0()
                     .max_w(px(300.0))
-                    .truncate()
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.toggle_branch(&raw, cx);
-                    })),
+                    .overflow_hidden()
+                    .child(checkbox.clone()),
             );
         }
         menu.into_any_element()
@@ -1689,9 +1711,9 @@ impl FindBar {
         } else {
             "find-first-parent-off"
         };
-        let branch_selector = if self.branch_filter.is_all() {
+        let branch_selector = if self.visible_branch_filter().is_all() {
             "find-branch-active-all".to_string()
-        } else if self.branch_filter.is_head() {
+        } else if self.visible_branch_filter().is_head() {
             "find-branch-active-head".to_string()
         } else {
             "find-branch-active-selection".to_string()
@@ -1920,7 +1942,7 @@ impl FindBar {
                     .child(
                         chip(
                             format!("Branch: {branch_summary}"),
-                            !self.branch_filter.is_all(),
+                            !self.visible_branch_filter().is_all(),
                             true,
                             branch_selector,
                         )
@@ -2747,11 +2769,11 @@ mod tests {
     fn repo_switch_clears_a_branch_selection_on_repo_switch(cx: &mut TestAppContext) {
         let (state, find, cx) = find_for_session_graph(cx, fixture_graph());
         find.update(cx, |find, cx| {
-            find.branch_filter = BranchFilter::default();
-            find.branch_filter
+            let mut filter = BranchFilter::default();
+            filter
                 .toggle_raw(b"refs/heads/main")
                 .expect("select one branch");
-            find.publish_filter(cx);
+            find.publish_filter(filter, cx);
         });
         assert_eq!(
             state.read_with(cx, |state, _| state.graph_request().selection.clone()),
@@ -2784,20 +2806,31 @@ mod tests {
         let (state, find, cx) = find_for_graph(cx, Some(fixture_graph()));
         let revision = state.read_with(cx, |state, _| state.graph_revision());
 
-        // External update through the shared AppState (as another panel would).
-        let patch = patch_search(Some(true), Some(true));
+        find.update(cx, |bar, cx| bar.set_query("FIXTURE.*".into(), cx));
+        settle(&find, cx);
+        assert!(cx.debug_bounds("find-status-0-of-0").is_some());
+
+        // Both changes come from another panel, without editing the query.
         state.update(cx, |state, cx| {
             state
-                .update_preferences(patch, cx)
+                .update_preferences(patch_search(None, Some(true)), cx)
                 .expect("apply live preferences");
         });
-        cx.run_until_parked();
+        settle(&find, cx);
+        assert!(cx.debug_bounds("find-status-1-of-2").is_some());
+        state.update(cx, |state, cx| {
+            state
+                .update_preferences(patch_search(Some(true), None), cx)
+                .expect("apply live preferences");
+        });
+        settle(&find, cx);
+        assert!(cx.debug_bounds("find-status-0-of-0").is_some());
 
         find.read_with(cx, |bar, _| {
             assert!(bar.confirmed.preferences.search.case_sensitive);
             assert!(bar.confirmed.preferences.search.regex);
             assert_eq!(
-                bar.last_preferences_epoch, 1,
+                bar.last_preferences_epoch, 2,
                 "the mounted field adopted the new epoch"
             );
         });
@@ -2827,6 +2860,7 @@ mod tests {
         });
         cx.run_until_parked();
         cx.simulate_keystrokes("secondary-g");
+        assert!(cx.update(|window, cx| find.read(cx).focus.is_focused(window)));
         assert!(
             cx.debug_bounds("find-query").is_some(),
             "the toolbar must remain mounted and visible"
