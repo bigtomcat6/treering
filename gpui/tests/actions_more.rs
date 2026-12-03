@@ -1228,22 +1228,28 @@ fn mounted_read_entries_survive_an_unverifiable_write_fingerprint(cx: &mut TestA
     let harness = Harness::new(fixture, true, cx);
     let controller = harness.controller.clone();
     let (_view, visual) = cx.add_window_view(|_, _| MountedController(controller.clone()));
-    let wait_for = |visual: &mut gpui::VisualTestContext, selector: &'static str| {
-        let deadline = Instant::now() + Duration::from_secs(30);
-        loop {
-            visual.cx.executor().advance_clock(Duration::from_millis(20));
-            visual.update(|window, _| window.refresh());
-            visual.run_until_parked();
-            if visual.debug_bounds(selector).is_some() { break; }
-            assert!(Instant::now() < deadline, "missing selector {selector}");
-            std::thread::sleep(Duration::from_millis(2));
-        }
+    let pump = |visual: &mut gpui::VisualTestContext| {
+        visual.cx.executor().advance_clock(Duration::from_millis(20));
+        visual.update(|window, _| window.refresh());
+        visual.run_until_parked();
     };
     let open_tag = |visual: &mut gpui::VisualTestContext| {
         harness.state.update(visual, |state, cx| {
             assert!(state.emit_context_target(state.graph_revision(), &head, Some(b"refs/tags/retained".to_vec()), point(px(10.), px(10.)), cx));
         });
-        wait_for(visual, "treering-action-menu");
+        // gpui's test-support `debug_bounds` map is append-only, so a selector
+        // from the previously closed menu stays visible after a repaint. Wait
+        // on the controller's live menu state, then paint once so the click
+        // hitboxes belong to this menu and not the earlier frame.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            pump(visual);
+            if controller.read_with(visual, |c, _| c.menu_labels().len()) == 3 { break; }
+            assert!(Instant::now() < deadline, "tag menu did not open");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        pump(visual);
+        assert!(visual.debug_bounds("treering-action-menu").is_some());
     };
     open_tag(visual);
     controller.read_with(visual, |controller, _| {
@@ -1258,7 +1264,12 @@ fn mounted_read_entries_survive_an_unverifiable_write_fingerprint(cx: &mut TestA
     assert_eq!(visual.read_from_clipboard().and_then(|item| item.text()).as_deref(), Some("retained"));
     open_tag(visual);
     mounted_click(visual, "treering-action-item-0");
-    wait_for(visual, "treering-tag-details");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while visual.debug_bounds("treering-tag-details").is_none() {
+        pump(visual);
+        assert!(Instant::now() < deadline, "missing selector treering-tag-details");
+        std::thread::sleep(Duration::from_millis(2));
+    }
     assert_eq!(harness.fixture.oid("refs/tags/retained"), head);
 }
 
