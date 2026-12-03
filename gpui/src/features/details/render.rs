@@ -5,18 +5,18 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, ClickEvent, Context, Div, FontWeight, IntoElement, SharedString, div, prelude::*,
-    px, rgb, uniform_list,
+    div, prelude::*, px, rgb, uniform_list, AnyElement, ClickEvent, Context, Div, FontWeight,
+    IntoElement, MouseButton, MouseDownEvent, SharedString, TextStyle,
 };
 
 use crate::graph::{ACCENT, DIM, ERROR, LIST_BG, PANEL_BG, SELECTED_BG, TEXT};
 
 use super::model::{
-    ChangeView, DetailView, DiffData, DiffNote, FileRow, FileView, SignatureTone, change_path,
-    comparison_text, diff_note, file_rows, row_label, short_oid, side_meta, signature_status_key,
-    signature_view, split_message, status_letter,
+    change_path, diff_note, file_rows, row_label, short_oid, side_meta, signature_status_key,
+    signature_view, split_message, status_letter, ChangeIdentity, ChangeView, DetailView, DiffData,
+    DiffNote, FileRow, FileView, SignatureTone,
 };
-use super::{DetailState, DetailsPanel, DiffState};
+use super::{DetailState, DetailTarget, DetailsPanel, DiffState};
 
 const HEADER_HEIGHT: f32 = 34.0;
 const FILE_ROW_HEIGHT: f32 = 22.0;
@@ -30,32 +30,29 @@ pub(super) fn render_panel(panel: &mut DetailsPanel, cx: &mut Context<DetailsPan
         .debug_selector(|| "treering-detail".to_string())
         .w_full()
         .h_full()
+        .relative()
         .flex()
         .flex_col()
         .overflow_hidden()
         .bg(rgb(PANEL_BG))
         .text_color(rgb(TEXT));
 
-    let view_token = panel
-        .selection
-        .as_ref()
-        .map(|key| {
-            format!(
-                "{}-{}-{}",
-                key.repo_epoch, key.selection_epoch, key.graph_revision
-            )
-        })
-        .unwrap_or_else(|| "none".to_string());
-    let selected_oid = panel
-        .selection
-        .as_ref()
-        .map(|key| key.oid.clone())
-        .unwrap_or_else(|| "none".to_string());
+    let view_token = panel.view_token();
     let selected_label = panel
         .selection
         .as_ref()
-        .map(|key| short_oid(&key.oid).to_string())
+        .map(|key| key.target.short_label())
         .unwrap_or_else(|| "no selection".to_string());
+    let header_title = panel.header_title();
+    let header_selector = format!("detail-title-{header_title}");
+    let selected_selector = format!(
+        "detail-selected-{}",
+        panel
+            .selection
+            .as_ref()
+            .map(|key| key.target.short_label())
+            .unwrap_or_else(|| "none".to_string())
+    );
     root = root.child(
         div()
             .h(px(HEADER_HEIGHT))
@@ -67,9 +64,10 @@ pub(super) fn render_panel(panel: &mut DetailsPanel, cx: &mut Context<DetailsPan
             .bg(rgb(LIST_BG))
             .child(
                 div()
+                    .debug_selector(move || header_selector)
                     .text_xs()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child(SharedString::from("Commit details")),
+                    .child(SharedString::from(header_title)),
             )
             .child(
                 div()
@@ -80,21 +78,29 @@ pub(super) fn render_panel(panel: &mut DetailsPanel, cx: &mut Context<DetailsPan
                     .text_color(rgb(DIM))
                     .child(
                         div()
-                            .debug_selector(move || format!("detail-selected-{selected_oid}"))
+                            .debug_selector(move || selected_selector)
                             .child(SharedString::from(selected_label)),
                     )
                     .child(SharedString::from("read-only")),
             ),
     );
 
+    if panel
+        .selection
+        .as_ref()
+        .is_some_and(|key| matches!(key.target, DetailTarget::Compare { .. }))
+    {
+        root = root.child(render_compare_controls(panel, cx));
+    }
+
     match &panel.details {
         DetailState::Idle => {
-            root = root.child(status_text("detail-empty", "No commit selected", DIM));
+            root = root.child(status_text("detail-empty", "No change selected", DIM));
         }
         DetailState::Loading => {
             root = root.child(status_text(
                 "detail-loading",
-                "Loading commit details…",
+                "Loading change details…",
                 DIM,
             ));
         }
@@ -102,8 +108,16 @@ pub(super) fn render_panel(panel: &mut DetailsPanel, cx: &mut Context<DetailsPan
             root = root.child(status_text("detail-failed", message, ERROR));
         }
         DetailState::Ready(view) => {
-            root = root.child(render_ready(panel, view.clone(), view_token, cx));
+            root = root.child(render_ready(panel, view.clone(), view_token.clone(), cx));
         }
+    }
+    if panel
+        .selection
+        .as_ref()
+        .is_some_and(|key| matches!(key.target, DetailTarget::Commit { .. }))
+        && panel.file_menu.is_some()
+    {
+        root = root.child(render_file_menu(panel, &view_token, cx));
     }
     root.into_any_element()
 }
@@ -161,8 +175,11 @@ fn signature_colour(tone: SignatureTone) -> u32 {
     }
 }
 
-fn status_colour(status: &treering_core::types::ChangeStatus) -> u32 {
-    match status {
+fn status_colour(change: &ChangeView) -> u32 {
+    if change.untracked {
+        return 0xc084fc;
+    }
+    match &change.status {
         treering_core::types::ChangeStatus::A => 0x6ee7b7,
         treering_core::types::ChangeStatus::M => 0xfbbf24,
         treering_core::types::ChangeStatus::D => 0xfb7185,
@@ -172,24 +189,7 @@ fn status_colour(status: &treering_core::types::ChangeStatus) -> u32 {
 }
 
 fn render_summary(view: &DetailView, view_token: &str) -> impl IntoElement {
-    let (title, body) = split_message(&view.commit.body);
-    let title = if title.trim().is_empty() {
-        "(no commit message)".to_string()
-    } else {
-        title
-    };
-    let oid = view.commit.hash.clone();
-    let commit_token = view_token.to_string();
-    let signature = signature_view(view.signature.as_ref());
-    let signature_key = signature_status_key(view.signature.as_ref());
-    let signature_description = signature.description.clone();
-    let signature_error = view.signature_error.clone();
-    let signature_failed = signature_error.is_some();
-    let signature_selector = if signature_failed {
-        format!("detail-signature-error-{view_token}")
-    } else {
-        format!("detail-signature-{view_token}-{signature_key}")
-    };
+    let target_label = view.target.short_label();
     let mut summary = div()
         .id("detail-summary-scroll")
         .debug_selector(|| "detail-summary".to_string())
@@ -202,83 +202,202 @@ fn render_summary(view: &DetailView, view_token: &str) -> impl IntoElement {
         .text_xs()
         .child(
             div()
+                .debug_selector(|| "detail-target".to_string())
+                .text_color(rgb(DIM))
+                .child(SharedString::from(target_label)),
+        );
+
+    if let Some(commit) = &view.commit {
+        let (title, body) = split_message(&commit.body);
+        let title = if title.trim().is_empty() {
+            "(no commit message)".to_string()
+        } else {
+            title
+        };
+        let oid = commit.hash.clone();
+        let commit_token = view_token.to_string();
+        let signature = signature_view(view.signature.as_ref());
+        let signature_key = signature_status_key(view.signature.as_ref());
+        let signature_description = signature.description.clone();
+        let signature_error = view.signature_error.clone();
+        let signature_failed = signature_error.is_some();
+        let signature_selector = if signature_failed {
+            format!("detail-signature-error-{view_token}")
+        } else {
+            format!("detail-signature-{view_token}-{signature_key}")
+        };
+        summary = summary.child(
+            div()
                 .debug_selector(move || format!("detail-commit-{commit_token}-{oid}"))
                 .text_sm()
                 .font_weight(FontWeight::SEMIBOLD)
                 .child(SharedString::from(title)),
         );
 
-    if !body.is_empty() {
-        summary = summary.child(
-            div()
-                .debug_selector(|| "detail-body".to_string())
-                .mt_1()
-                .whitespace_nowrap()
-                .child(SharedString::from(body)),
-        );
-    }
+        if !body.is_empty() {
+            let inline = crate::text::InlineText::parse(&body);
+            let link_count = inline
+                .spans()
+                .iter()
+                .filter(|span| span.link.is_some())
+                .count();
+            let link_selector = format!("detail-body-links-{view_token}-{link_count}");
+            summary = summary.child(
+                div()
+                    .debug_selector(|| "detail-body".to_string())
+                    .mt_1()
+                    .whitespace_nowrap()
+                    .child(
+                        div()
+                            .debug_selector(move || link_selector)
+                            .child(inline.element(
+                                SharedString::from(format!("detail-body-{view_token}")),
+                                &TextStyle {
+                                    color: rgb(TEXT).into(),
+                                    font_size: px(12.0).into(),
+                                    ..TextStyle::default()
+                                },
+                            )),
+                    ),
+            );
+        }
 
-    summary = summary
-        .child(meta_row(
-            "Author",
-            format!("{} <{}>", view.commit.author, view.commit.email),
-        ))
-        .child(meta_row("Committer", view.commit.committer.clone()))
-        .child(meta_row("Date", crate::data::format_date(view.commit.date)))
-        .child(meta_row("Hash", view.commit.hash.clone()))
-        .child(meta_row(
-            "Parents",
-            if view.commit.parents.is_empty() {
-                "None".to_string()
-            } else {
-                view.commit.parents.join(", ")
-            },
-        ))
-        .child(meta_row("Compare", comparison_text(&view.comparison)))
-        .child(
-            div()
-                .debug_selector(move || signature_selector)
-                .flex()
-                .flex_row()
-                .gap_2()
-                .py_0p5()
-                .child(
-                    div()
-                        .w(px(72.0))
-                        .flex_shrink_0()
-                        .text_color(rgb(DIM))
-                        .child(SharedString::from("Signature")),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .text_color(rgb(if signature_failed {
-                            0xfb7185
-                        } else {
-                            signature_colour(signature.tone)
-                        }))
-                        .child(SharedString::from(if signature_failed {
-                            "Unavailable"
-                        } else {
-                            signature.label
-                        }))
-                        .child(
-                            div()
-                                .text_color(rgb(DIM))
-                                .child(SharedString::from(
-                                    signature_error.unwrap_or(signature_description),
-                                )),
-                        ),
-                ),
-        );
+        summary = summary
+            .child(meta_row(
+                "Author",
+                format!("{} <{}>", commit.author, commit.email),
+            ))
+            .child(meta_row("Committer", commit.committer.clone()))
+            .child(meta_row("Date", crate::data::format_date(commit.date)))
+            .child(meta_row("Hash", commit.hash.clone()))
+            .child(meta_row(
+                "Parents",
+                if commit.parents.is_empty() {
+                    "None".to_string()
+                } else {
+                    commit.parents.join(", ")
+                },
+            ))
+            .child(meta_row("Compare", view.comparison_label()))
+            .child(
+                div()
+                    .debug_selector(move || signature_selector)
+                    .flex()
+                    .flex_row()
+                    .gap_2()
+                    .py_0p5()
+                    .child(
+                        div()
+                            .w(px(72.0))
+                            .flex_shrink_0()
+                            .text_color(rgb(DIM))
+                            .child(SharedString::from("Signature")),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .text_color(rgb(if signature_failed {
+                                0xfb7185
+                            } else {
+                                signature_colour(signature.tone)
+                            }))
+                            .child(SharedString::from(if signature_failed {
+                                "Unavailable"
+                            } else {
+                                signature.label
+                            }))
+                            .child(div().text_color(rgb(DIM)).child(SharedString::from(
+                                signature_error.unwrap_or(signature_description),
+                            ))),
+                    ),
+            );
+    } else {
+        summary = summary
+            .child(meta_row("Compare", view.comparison_label()))
+            .child(meta_row(
+                "Files",
+                format!("{} changed file(s)", view.changes.len()),
+            ));
+    }
 
     if !view.warnings.is_empty() {
         summary = summary.child(warning_block(&view.warnings));
     }
     summary
+}
+
+/// Header controls for the retained comparison. "Swap" exchanges the stored
+/// direction and "Clear comparison" returns to single-selection details.
+fn render_compare_controls(panel: &DetailsPanel, cx: &mut Context<DetailsPanel>) -> Div {
+    let selector = format!(
+        "detail-compare-controls-{}",
+        panel
+            .selection
+            .as_ref()
+            .map(|key| match &key.target {
+                DetailTarget::Compare { from, to } => format!(
+                    "{}-{}",
+                    short_oid_for_compare_end(from),
+                    short_oid_for_compare_end(to)
+                ),
+                _ => "none".to_string(),
+            })
+            .unwrap_or_else(|| "none".to_string())
+    );
+    div()
+        .debug_selector(move || selector)
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .px_3()
+        .py_1()
+        .border_t_1()
+        .border_color(rgb(0x2b3037))
+        .text_xs()
+        .child(
+            div()
+                .id("detail-compare-swap")
+                .debug_selector(|| "detail-compare-swap".to_string())
+                .px_2()
+                .py_0p5()
+                .cursor_pointer()
+                .rounded_sm()
+                .bg(rgb(0x2b3037))
+                .hover(|style| style.bg(rgb(0x343b45)))
+                .on_click(cx.listener(|panel, _: &ClickEvent, _, cx| {
+                    panel.swap_compare(cx);
+                }))
+                .child(SharedString::from("Swap")),
+        )
+        .child(
+            div()
+                .id("detail-compare-clear")
+                .debug_selector(|| "detail-compare-clear".to_string())
+                .px_2()
+                .py_0p5()
+                .cursor_pointer()
+                .rounded_sm()
+                .bg(rgb(0x2b3037))
+                .hover(|style| style.bg(rgb(0x343b45)))
+                .on_click(cx.listener(|panel, _: &ClickEvent, _, cx| {
+                    panel.clear_compare(cx);
+                }))
+                .child(SharedString::from("Clear comparison")),
+        )
+        .child(div().text_color(rgb(DIM)).child(SharedString::from(
+            "Showing the left endpoint as old and the right endpoint as new.",
+        )))
+}
+
+fn short_oid_for_compare_end(end: &treering_core::types::CompareEnd) -> String {
+    match end {
+        treering_core::types::CompareEnd::Commit { oid } => short_oid(oid).to_string(),
+        treering_core::types::CompareEnd::Uncommitted => "worktree".to_string(),
+    }
 }
 
 fn render_file_header(
@@ -292,6 +411,10 @@ fn render_file_header(
         FileView::List => "list",
     };
     let view_selector = format!("detail-file-view-{view_token}-{view_key}");
+    let compact_selector = format!(
+        "detail-compact-folders-{view_token}-{}",
+        if panel.compact_folders { "on" } else { "off" }
+    );
     div()
         .debug_selector(|| "detail-files".to_string())
         .flex()
@@ -314,21 +437,46 @@ fn render_file_header(
         )
         .child(
             div()
-                .id("detail-view-toggle")
-                .debug_selector(|| "detail-view-toggle".to_string())
-                .px_2()
-                .py_0p5()
-                .cursor_pointer()
-                .rounded_sm()
-                .bg(rgb(0x2b3037))
-                .hover(|style| style.bg(rgb(0x343b45)))
-                .on_click(cx.listener(|panel, _: &ClickEvent, _, cx| {
-                    panel.toggle_file_view(cx);
-                }))
-                .child(SharedString::from(match panel.file_view {
-                    FileView::Tree => "Tree",
-                    FileView::List => "List",
-                })),
+                .flex()
+                .flex_row()
+                .gap_2()
+                .child(
+                    div()
+                        .id("detail-compact-toggle")
+                        .debug_selector(move || compact_selector)
+                        .px_2()
+                        .py_0p5()
+                        .cursor_pointer()
+                        .rounded_sm()
+                        .bg(rgb(0x2b3037))
+                        .hover(|style| style.bg(rgb(0x343b45)))
+                        .on_click(cx.listener(|panel, _: &ClickEvent, _, cx| {
+                            panel.toggle_compact_folders(cx);
+                        }))
+                        .child(SharedString::from(if panel.compact_folders {
+                            "Compact folders: on"
+                        } else {
+                            "Compact folders: off"
+                        })),
+                )
+                .child(
+                    div()
+                        .id("detail-view-toggle")
+                        .debug_selector(|| "detail-view-toggle".to_string())
+                        .px_2()
+                        .py_0p5()
+                        .cursor_pointer()
+                        .rounded_sm()
+                        .bg(rgb(0x2b3037))
+                        .hover(|style| style.bg(rgb(0x343b45)))
+                        .on_click(cx.listener(|panel, _: &ClickEvent, _, cx| {
+                            panel.toggle_file_view(cx);
+                        }))
+                        .child(SharedString::from(match panel.file_view {
+                            FileView::Tree => "Tree",
+                            FileView::List => "List",
+                        })),
+                ),
         )
 }
 
@@ -338,7 +486,12 @@ fn render_files(
     view_token: &str,
     cx: &mut Context<DetailsPanel>,
 ) -> Div {
-    let rows = file_rows(&view, panel.file_view, &panel.closed_folders);
+    let rows = file_rows(
+        &view,
+        panel.file_view,
+        panel.compact_folders,
+        &panel.closed_folders,
+    );
     if rows.is_empty() {
         return div()
             .debug_selector(|| "detail-files-empty".to_string())
@@ -352,6 +505,10 @@ fn render_files(
     }
     let selected_file = panel.selected_file;
     let action_key = panel.selection.clone();
+    let commit_oid = match panel.selection.as_ref().map(|key| &key.target) {
+        Some(DetailTarget::Commit { oid }) => Some(oid.clone()),
+        _ => None,
+    };
     let file_token = view_token.to_string();
     let file_view = match panel.file_view {
         FileView::Tree => "tree",
@@ -362,7 +519,7 @@ fn render_files(
         "detail-files-list",
         count,
         cx.processor(
-            move |_panel: &mut DetailsPanel, range: Range<usize>, _window, cx| {
+            move |panel: &mut DetailsPanel, range: Range<usize>, _window, cx| {
                 let mut items: Vec<AnyElement> = Vec::new();
                 for index in range {
                     let Some(row) = rows.get(index).cloned() else {
@@ -410,17 +567,28 @@ fn render_files(
                             let Some(change) = view.changes.get(change_index) else {
                                 continue;
                             };
-                            let status = status_letter(&change.status);
+                            let status = status_letter(change);
                             let path = change_path(change).to_string();
                             let selector = format!("detail-file-{file_token}-{status}-{path}");
                             let identity = change.identity.clone();
                             let action_key = action_key.clone();
+                            let commit_oid = commit_oid.clone();
                             let selected = selected_file == Some(change_index);
                             let label = row_label(change, &name);
                             let label_selector =
                                 format!("detail-file-label-{file_token}-{file_view}-{label}");
                             let stats = file_stats(change);
-                            let colour = status_colour(&change.status);
+                            let colour = status_colour(change);
+                            let context_identity = match &change.identity {
+                                ChangeIdentity::Bound {
+                                    details_id,
+                                    file_id,
+                                } => Some((details_id.clone(), file_id.clone())),
+                                ChangeIdentity::Native(_) => None,
+                            };
+                            let context_path = path.clone();
+                            let context_key = action_key.clone();
+                            let _ = panel;
                             items.push(
                                 div()
                                     .id(("detail-file-row", change_index))
@@ -439,9 +607,45 @@ fn render_files(
                                     .hover(|style| style.bg(rgb(0x262b32)))
                                     .on_click(cx.listener(move |panel, _: &ClickEvent, _, cx| {
                                         if let Some(key) = action_key.clone() {
-                                            panel.select_file(change_index, identity.clone(), key, cx);
+                                            panel.select_file(
+                                                change_index,
+                                                identity.clone(),
+                                                key,
+                                                cx,
+                                            );
                                         }
                                     }))
+                                    .on_mouse_down(
+                                        MouseButton::Right,
+                                        cx.listener(
+                                            move |panel: &mut DetailsPanel,
+                                                  _: &MouseDownEvent,
+                                                  _,
+                                                  cx| {
+                                                let Some(oid) = commit_oid.clone() else {
+                                                    return;
+                                                };
+                                                let Some((details_id, file_id)) =
+                                                    context_identity.clone()
+                                                else {
+                                                    return;
+                                                };
+                                                let Some(key) = context_key.clone() else {
+                                                    return;
+                                                };
+                                                panel.open_file_menu(
+                                                    oid,
+                                                    details_id,
+                                                    file_id,
+                                                    context_path.clone(),
+                                                    key,
+                                                    cx,
+                                                );
+                                                // The row is the menu target; consume the bubble.
+                                                cx.stop_propagation();
+                                            },
+                                        ),
+                                    )
                                     .child(
                                         div()
                                             .w(px(12.0))
@@ -507,6 +711,73 @@ fn render_ready(
         .child(render_file_header(panel, &view, &view_token, cx))
         .child(render_files(panel, view.clone(), &view_token, cx))
         .child(render_diff(panel, view, &view_token, cx))
+}
+
+fn render_file_menu(
+    panel: &mut DetailsPanel,
+    view_token: &str,
+    cx: &mut Context<DetailsPanel>,
+) -> AnyElement {
+    let Some(menu) = panel.file_menu.clone() else {
+        return div().into_any_element();
+    };
+    let menu_key = format!("detail-file-menu-{view_token}");
+    div()
+        .debug_selector(move || menu_key)
+        .absolute()
+        .inset_0()
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|panel: &mut DetailsPanel, _: &MouseDownEvent, _, cx| {
+                        panel.close_file_menu(cx);
+                    }),
+                )
+                .into_any_element(),
+        )
+        .child(
+            div()
+                .absolute()
+                .right_2()
+                .top_2()
+                .w(px(236.0))
+                .bg(rgb(0x23272d))
+                .border_1()
+                .border_color(rgb(0x3b414a))
+                .rounded_md()
+                .occlude()
+                .child(
+                    div()
+                        .id("detail-file-menu-item")
+                        .debug_selector(|| "detail-file-menu-item".to_string())
+                        .px_3()
+                        .py_2()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .text_sm()
+                        .text_color(rgb(TEXT))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |panel, _: &ClickEvent, _, cx| {
+                            panel.request_file_reset(cx);
+                        }))
+                        .child(SharedString::from("Reset file to this revision…"))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .child(SharedString::from(menu.path)),
+                        )
+                        .into_any_element(),
+                )
+                .into_any_element(),
+        )
+        .into_any_element()
 }
 
 fn side_row(
@@ -594,10 +865,7 @@ fn render_diff(
             section = section.child(render_diff_header(diff.as_ref()));
             if let Some(note) = diff_note(diff.as_ref()) {
                 let key = note.key;
-                (
-                    key,
-                    render_diff_note(&note).into_any_element(),
-                )
+                (key, render_diff_note(&note).into_any_element())
             } else {
                 (
                     "text",
@@ -627,7 +895,7 @@ fn render_diff_header(diff: &DiffData) -> Div {
         .child(
             div()
                 .text_color(rgb(DIM))
-                .child(SharedString::from(comparison_text(&diff.result.comparison))),
+                .child(SharedString::from(diff.label.clone())),
         )
         .child(side_row(
             "detail-diff-from",
