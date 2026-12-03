@@ -13,6 +13,12 @@ pub mod graph;
 pub mod jobs;
 pub mod mounts;
 pub mod perf_trace;
+// T15's unmounted slice is compiled for debug/test builds so its integration
+// target exercises the same model and read code. Production does not register
+// it in `mounts.rs` until T14 installs the action-owner adapter.
+#[cfg(debug_assertions)]
+#[path = "features/repo_settings/mod.rs"]
+pub mod repo_settings;
 pub mod session;
 pub mod text;
 pub mod view;
