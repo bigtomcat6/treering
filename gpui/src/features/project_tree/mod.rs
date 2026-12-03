@@ -4468,6 +4468,7 @@ impl Render for ProjectTreePanel {
                         .items_center()
                         .gap_1()
                         .on_key_down(cx.listener(Self::on_alias_key_down))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .child(div().flex_1().min_w_0().child(input))
                         .child(
                             div()

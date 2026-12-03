@@ -985,6 +985,10 @@ fn rename_sets_an_alias_and_clearing_it_restores_the_folder_name(cx: &mut TestAp
 
     right_click(cx, "treering-project-tree-project-project_b");
     click(cx, "treering-project-tree-rename-project_b");
+    assert!(
+        !body_focused(cx, &panel),
+        "opening Rename must put focus in the alias field"
+    );
     // The editor starts with the current display name "Beta"; clear it and
     // type a replacement.
     cx.simulate_keystrokes("backspace backspace backspace backspace");
