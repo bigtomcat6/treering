@@ -238,6 +238,32 @@ fn file_selector(token: &str, status: &str, path: &str) -> &'static str {
     selector(format!("detail-file-{token}-{status}-{path}"))
 }
 
+fn label_selector(token: &str, view: &str, label: &str) -> &'static str {
+    selector(format!("detail-file-label-{token}-{view}-{label}"))
+}
+
+fn folder_selector(token: &str, key: &str, open: bool) -> &'static str {
+    selector(format!(
+        "detail-folder-{token}-{key}-{}",
+        if open { "open" } else { "closed" }
+    ))
+}
+
+fn diff_result_selector(token: &str, path: &str, state: &str) -> &'static str {
+    selector(format!("detail-diff-result-{token}-{path}-{state}"))
+}
+
+fn wait_for_workers_without_pumping(jobs: &Jobs) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !jobs.is_finished() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "details worker did not finish"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
 fn menu_selector(token: &str) -> &'static str {
     selector(format!("detail-file-menu-{token}"))
 }
@@ -302,9 +328,12 @@ fn exercise_mounted_details(cx: &mut TestAppContext, home: &Path, jobs: Jobs) {
     repo.commit("base", 1_700_000_000);
     repo.write("a.txt", b"two\n");
     repo.write("b.txt", b"bee\n");
+    repo.write("gone.txt", b"gone\n");
     repo.commit("middle\n\njavascript:alert(1)", 1_700_000_060);
     repo.write("a.txt", b"one\n");
     repo.write("c.txt", b"see\n");
+    repo.write("dir/deep/one.txt", b"nested\n");
+    std::fs::remove_file(repo.root.join("gone.txt")).unwrap();
     repo.commit("feature\n\nhttps://example.com/second", 1_700_000_120);
 
     let commits = repo.git(&["rev-list", "--max-count=3", "HEAD"], None);
@@ -395,6 +424,37 @@ fn exercise_mounted_details(cx: &mut TestAppContext, home: &Path, jobs: Jobs) {
     wait_selector(&mut cx, title_selector(&swapped_title));
     let swapped = compare_token(&state, &mut cx, &feature, &base);
     wait_selector(&mut cx, file_selector(&swapped, "D", "b.txt"));
+
+    // A second click must alternate back to the original direction: the stored
+    // pair is never rewritten, only the panel orientation flips.
+    click(&mut cx, "detail-compare-swap");
+    wait_selector(&mut cx, title_selector(&title));
+    let unswapped = compare_token(&state, &mut cx, &base, &feature);
+    wait_selector(&mut cx, file_selector(&unswapped, "A", "b.txt"));
+    absent(&mut cx, file_selector(&unswapped, "D", "b.txt"));
+
+    // A genuinely new pair resets the orientation to the graph order, even
+    // when the new pair is stored newest-to-oldest.
+    assert!(state.update(cx, |state, cx| {
+        state.set_compare(
+            RowTarget::Commit {
+                oid: feature.clone(),
+            },
+            RowTarget::Commit {
+                oid: middle.clone(),
+            },
+            cx,
+        )
+    }));
+    let reset_title = format!("Comparing {} → {}", short(&middle), short(&feature));
+    wait_selector(&mut cx, title_selector(&reset_title));
+    let reset = compare_token(&state, &mut cx, &middle, &feature);
+    wait_selector(&mut cx, file_selector(&reset, "A", "c.txt"));
+    click(&mut cx, "detail-compare-swap");
+    let reset_swapped_title = format!("Comparing {} → {}", short(&feature), short(&middle));
+    wait_selector(&mut cx, title_selector(&reset_swapped_title));
+    let reset_swapped = compare_token(&state, &mut cx, &feature, &middle);
+    wait_selector(&mut cx, file_selector(&reset_swapped, "D", "c.txt"));
 
     click(&mut cx, "detail-compare-clear");
     wait_selector(&mut cx, title_selector("Commit details"));
@@ -505,6 +565,73 @@ fn exercise_mounted_details(cx: &mut TestAppContext, home: &Path, jobs: Jobs) {
         "the compact-folder toggle must persist through the session"
     );
 
+    // --- preference writes are ordered, sparse and adopt external changes --
+    // The nested file and a compact chain make the view-mode assertions real
+    // row assertions rather than only a toggle label. Both toggles are clicked
+    // back-to-back so a second write is queued behind the first.
+    let body_token = view_token(&state, &mut cx);
+    click(&mut cx, "detail-view-toggle");
+    click(&mut cx, "detail-compact-toggle");
+    wait_selector(
+        &mut cx,
+        selector(format!("detail-file-view-{body_token}-tree")),
+    );
+    wait_selector(
+        &mut cx,
+        selector(format!("detail-compact-folders-{body_token}-on")),
+    );
+    // With compacting on the single-child chain is one merged row, not two.
+    expect(&mut cx, folder_selector(&body_token, "dir/deep", true));
+    absent(&mut cx, folder_selector(&body_token, "dir", true));
+    wait_for_workers_without_pumping(&jobs);
+    wait_for(&mut cx, "preference writes adopted", |cx| {
+        state.read_with(cx, |state, _| {
+            state.preferences().details.file_view == treering_core::types::FileView::Tree
+                && state.preferences().details.compact_folders
+        })
+    });
+    let saved = session
+        .reload_preferences()
+        .expect("reload ordered preferences");
+    assert_eq!(
+        saved.preferences.details.file_view,
+        treering_core::types::FileView::Tree,
+        "the last click of a rapid pair must win in the store"
+    );
+    assert!(
+        saved.preferences.details.compact_folders,
+        "a pending click must not lose its field"
+    );
+
+    // An external sparse patch from another panel reaches this mounted panel
+    // through PreferencesChanged.
+    state.update(cx, |state, cx| {
+        state
+            .update_preferences(
+                treering_core::types::PreferencesPatch {
+                    details: Some(treering_core::types::DetailsPatch {
+                        file_view: Some(treering_core::types::FileView::List),
+                        compact_folders: Some(false),
+                    }),
+                    ..treering_core::types::PreferencesPatch::default()
+                },
+                cx,
+            )
+            .expect("external details preference patch");
+    });
+    wait_selector(
+        &mut cx,
+        selector(format!("detail-file-view-{body_token}-list")),
+    );
+    wait_selector(
+        &mut cx,
+        selector(format!("detail-compact-folders-{body_token}-off")),
+    );
+    expect(
+        &mut cx,
+        label_selector(&body_token, "list", "dir/deep/one.txt"),
+    );
+
     // --- right-click reset emits the scoped action request ------------------
     let reset_commit = state.read_with(cx, |state, _| state.selected_oid().map(str::to_string));
     let reset_commit = reset_commit.expect("a commit stays selected after clearing compare");
@@ -525,16 +652,17 @@ fn exercise_mounted_details(cx: &mut TestAppContext, home: &Path, jobs: Jobs) {
     let intent = rx
         .recv_timeout(Duration::from_secs(3))
         .expect("reset file must emit one action request");
-    match intent.action {
+    let (details_id, file_id) = match intent.action.clone() {
         Action::ResetFileToRevision {
             details_id,
             file_id,
         } => {
             assert!(!details_id.is_empty());
             assert!(!file_id.is_empty());
+            (details_id, file_id)
         }
         other => panic!("unexpected action request: {other:?}"),
-    }
+    };
     assert_eq!(intent.target, RowTarget::Commit { oid: reset_commit });
     assert!(
         intent.needs_dialog,
@@ -546,6 +674,113 @@ fn exercise_mounted_details(cx: &mut TestAppContext, home: &Path, jobs: Jobs) {
         "",
         "a reset request must not write the worktree"
     );
+    // The emitted pair must address exactly this clicked file in the current
+    // details binding; neither side may be a reconstructed display identity.
+    let current_query = state
+        .read_with(cx, |state, _| {
+            state.repo_session().and_then(|repo| repo.query_id.clone())
+        })
+        .expect("the mounted panel must keep a retained query");
+    let reset_diff = session
+        .change_diff(
+            treering_core::types::ChangeDiffRequest {
+                request_id: "verify-reset-identity".into(),
+                repo_id: repo_id.clone(),
+                query_id: current_query,
+                details_id,
+                file_id,
+            },
+            Default::default(),
+        )
+        .expect("the reset intent must address the current clicked file");
+    assert_eq!(
+        reset_diff
+            .to
+            .as_ref()
+            .map(|side| side.display_path.as_str()),
+        Some("c.txt")
+    );
+
+    // --- a deletion has no destination revision and must not offer a reset --
+    let feature_row = state.read_with(cx, |state, _| state.selected_oid().map(str::to_string));
+    assert_eq!(feature_row.as_deref(), Some(feature.as_str()));
+    let token = view_token(&state, &mut cx);
+    right_click(&mut cx, file_selector(&token, "D", "gone.txt"));
+    absent(&mut cx, menu_selector(&token));
+    absent(&mut cx, "detail-file-menu-item");
+
+    // --- a refresh never relabels the previous query under a new revision ----
+    // Click a file so a diff is in flight, then invalidate the page. The panel
+    // must wait instead of reading the previous query, and the late reply must
+    // not appear once the replacement page is published.
+    let refreshing = view_token(&state, &mut cx);
+    click(&mut cx, file_selector(&refreshing, "A", "c.txt"));
+    // The row click selects the file synchronously, so this path header exists
+    // whether the worker reply has arrived yet or not.
+    expect(
+        &mut cx,
+        selector(format!("detail-diff-file-{refreshing}-c.txt")),
+    );
+    state.update(cx, |state, cx| state.refresh_graph(cx));
+    let waiting = view_token(&state, &mut cx);
+    assert_ne!(
+        waiting, refreshing,
+        "a refresh must advance the graph revision"
+    );
+    wait_selector(&mut cx, "detail-waiting");
+    absent(
+        &mut cx,
+        selector(format!("detail-commit-{waiting}-{feature}")),
+    );
+    wait_for_workers_without_pumping(&jobs);
+
+    let replacement = session
+        .load_graph(
+            LoadGraphRequest::Load {
+                request_id: "details-more-refresh".into(),
+                repo_id: repo_id.clone(),
+                selection: GraphSelection::All,
+                options: options.clone(),
+                count: 10,
+            },
+            Default::default(),
+        )
+        .expect("replacement page");
+    let replacement_refs = session
+        .retained_native_refs(&repo_id, &replacement.query_id)
+        .expect("replacement refs");
+    let replacement_view = repo_graph_from_result(
+        &replacement,
+        &replacement_refs,
+        &repo.root.display().to_string(),
+        false,
+    )
+    .expect("replacement projection");
+    state.update(cx, |state, cx| {
+        let revision = state.graph_revision();
+        assert!(state.publish_session_graph(
+            revision,
+            LoadedGraph {
+                view: replacement_view,
+                result: Arc::new(replacement),
+                native_refs: replacement_refs,
+            },
+            cx
+        ));
+    });
+    let republished = view_token(&state, &mut cx);
+    wait_selector(
+        &mut cx,
+        selector(format!("detail-commit-{republished}-{feature}")),
+    );
+    wait_selector(&mut cx, file_selector(&republished, "A", "c.txt"));
+    absent(&mut cx, diff_result_selector(&republished, "c.txt", "text"));
+    absent(
+        &mut cx,
+        diff_result_selector(&republished, "c.txt", "failed"),
+    );
+    click(&mut cx, file_selector(&republished, "A", "c.txt"));
+    wait_selector(&mut cx, diff_result_selector(&republished, "c.txt", "text"));
 
     // --- a comparison never offers a file reset ----------------------------
     assert!(state.update(cx, |state, cx| {
@@ -561,6 +796,72 @@ fn exercise_mounted_details(cx: &mut TestAppContext, home: &Path, jobs: Jobs) {
     wait_selector(&mut cx, file_selector(&compare, "A", "c.txt"));
     right_click(&mut cx, file_selector(&compare, "A", "c.txt"));
     absent(&mut cx, menu_selector(&compare));
+
+    // --- a remounted window adopts the saved presentation preferences ------
+    // Read one more retained page for the new window; the first window has
+    // finished its core reads, so replacing the session query is safe here.
+    let reloaded = session
+        .load_graph(
+            LoadGraphRequest::Load {
+                request_id: "details-more-remount".into(),
+                repo_id: repo_id.clone(),
+                selection: GraphSelection::All,
+                options: Preferences::default().graph_options(),
+                count: 10,
+            },
+            Default::default(),
+        )
+        .expect("remount page");
+    let reloaded_refs = session
+        .retained_native_refs(&repo_id, &reloaded.query_id)
+        .expect("remount refs");
+    let reloaded_view = repo_graph_from_result(
+        &reloaded,
+        &reloaded_refs,
+        &repo.root.display().to_string(),
+        false,
+    )
+    .expect("remount projection");
+    let mut app = cx.cx.clone();
+    let (window_two, cx2) = app.add_window_view(|window, cx| {
+        WindowView::new_launch_with_session(None, session.clone(), jobs.clone(), window, cx)
+    });
+    let state_two = window_two.read_with(cx2, |view, _| view.state());
+    state_two.update(cx2, |state, cx| {
+        state.open_session_repo(
+            repo.root.clone(),
+            repo_id.clone(),
+            Some(reloaded.query_id.clone()),
+            cx,
+        );
+        let revision = state.graph_revision();
+        assert!(state.publish_session_graph(
+            revision,
+            LoadedGraph {
+                view: reloaded_view,
+                result: Arc::new(reloaded),
+                native_refs: reloaded_refs,
+            },
+            cx
+        ));
+    });
+    let remount_token = view_token(&state_two, cx2);
+    wait_selector(
+        cx2,
+        selector(format!("detail-file-view-{remount_token}-list")),
+    );
+    wait_selector(
+        cx2,
+        selector(format!("detail-compact-folders-{remount_token}-off")),
+    );
+    expect(
+        cx2,
+        label_selector(&remount_token, "list", "dir/deep/one.txt"),
+    );
+    assert!(
+        !state_two.read_with(cx2, |state, _| state.preferences().details.compact_folders),
+        "a remounted panel must start from the saved compact preference"
+    );
 
     session.shutdown();
 }

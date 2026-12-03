@@ -8,6 +8,7 @@
 //! read. Rendered file rows carry that same key so an old frame's row cannot
 //! start a read after a refresh with the same target.
 
+mod direction;
 mod model;
 mod patch;
 mod render;
@@ -18,7 +19,7 @@ use std::sync::Arc;
 
 use gpui::{prelude::*, AnyView, App, Context, Entity, IntoElement, Render, Subscription, Window};
 
-use crate::app_state::{AppState, RowTarget};
+use crate::app_state::{AppEvent, AppState, RowTarget};
 use crate::jobs::{JobError, JobSlot, Jobs};
 
 use crate::session::CoreSession;
@@ -26,7 +27,7 @@ use model::{
     default_detail_loader, default_diff_loader, load_session_details, load_session_diff, short_oid,
     ChangeIdentity, DetailLoader, DetailTarget, DetailView, DiffData, DiffLoader, FileView,
 };
-use treering_core::types::{Action, CompareEnd, DetailsPatch, PreferencesPatch};
+use treering_core::types::{Action, ChangeStatus, CompareEnd, DetailsPatch, PreferencesPatch};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct SelectionKey {
@@ -41,6 +42,10 @@ pub(super) struct SelectionKey {
 
 pub(super) enum DetailState {
     Idle,
+    /// A target is retained but its session-backed page has not been published
+    /// for the current graph revision yet. No read may start from the previous
+    /// query, because its reply would be relabelled under the newer revision.
+    Waiting,
     Loading,
     Ready(Arc<DetailView>),
     Failed(String),
@@ -67,10 +72,12 @@ pub(super) struct FileMenu {
 pub(super) struct DetailsPanel {
     state: Entity<AppState>,
     _state_observer: Subscription,
+    _preferences_subscription: Subscription,
     jobs: Jobs,
     selection: Option<SelectionKey>,
     details_slot: JobSlot,
     diff_slot: JobSlot,
+    preferences_slot: JobSlot,
     details: DetailState,
     diff: DiffState,
     file_view: FileView,
@@ -83,6 +90,11 @@ pub(super) struct DetailsPanel {
     file_menu: Option<FileMenu>,
     detail_loader: DetailLoader,
     diff_loader: DiffLoader,
+    /// One queued sparse patch for the details fields. Clicks that arrive while
+    /// a write is in flight merge here, so writes stay ordered and can never
+    /// invert two changes to the same field.
+    pending_preferences: DetailsPatch,
+    preferences_busy: bool,
 }
 
 pub(super) fn mount(state: Entity<AppState>, _window: &mut Window, cx: &mut App) -> AnyView {
@@ -101,6 +113,15 @@ impl DetailsPanel {
         let _state_observer = cx.observe(&observer_state, |panel: &mut Self, state, cx| {
             panel.refresh_selection(&state, cx);
         });
+        let preferences_state = state.clone();
+        let _preferences_subscription = cx.subscribe(
+            &preferences_state,
+            |panel: &mut Self, _state, event: &AppEvent, cx| {
+                if matches!(event, AppEvent::PreferencesChanged { .. }) {
+                    panel.sync_details_preferences(cx);
+                }
+            },
+        );
         let jobs = state.read_with(cx, |state, _| state.jobs());
         let preferences = state.read_with(cx, |state, _| state.preferences());
         let preferences_epoch = state.read_with(cx, |state, _| state.preferences_epoch());
@@ -111,10 +132,12 @@ impl DetailsPanel {
         let mut panel = Self {
             state: state.clone(),
             _state_observer,
+            _preferences_subscription,
             jobs,
             selection: None,
             details_slot: JobSlot::default(),
             diff_slot: JobSlot::default(),
+            preferences_slot: JobSlot::default(),
             details: DetailState::Idle,
             diff: DiffState::Idle,
             file_view,
@@ -127,6 +150,8 @@ impl DetailsPanel {
             file_menu: None,
             detail_loader,
             diff_loader,
+            pending_preferences: DetailsPatch::default(),
+            preferences_busy: false,
         };
         panel.refresh_selection(&state, cx);
         panel
@@ -141,24 +166,7 @@ impl DetailsPanel {
     }
 
     fn refresh_selection(&mut self, state: &Entity<AppState>, cx: &mut Context<Self>) {
-        let (preferences_epoch, details_preferences) = state.read_with(cx, |state, _| {
-            (state.preferences_epoch(), state.preferences().details)
-        });
-        let mut preferences_changed = false;
-        if preferences_epoch != self.preferences_epoch {
-            self.preferences_epoch = preferences_epoch;
-            let file_view = match details_preferences.file_view {
-                treering_core::types::FileView::Tree => FileView::Tree,
-                treering_core::types::FileView::List => FileView::List,
-            };
-            if file_view != self.file_view
-                || details_preferences.compact_folders != self.compact_folders
-            {
-                self.file_view = file_view;
-                self.compact_folders = details_preferences.compact_folders;
-                preferences_changed = true;
-            }
-        }
+        self.sync_details_preferences(cx);
         let stored_compare = state.read_with(cx, |state, _| state.compare().cloned());
         if stored_compare != self.compare_pair {
             self.compare_pair = stored_compare;
@@ -167,9 +175,6 @@ impl DetailsPanel {
         let compare_swapped = self.compare_swapped;
         let key = state.read_with(cx, |state, _| detail_key(state, compare_swapped));
         if key == self.selection {
-            if preferences_changed {
-                cx.notify();
-            }
             return;
         }
         self.selection = key.clone();
@@ -205,6 +210,7 @@ impl DetailsPanel {
         let jobs = self.jobs.clone();
         let loader = self.detail_loader.clone();
         let target = key.target.clone();
+        let session_backed = session.is_some() && repo.is_some();
         if let (Some(session), Some(repo), Some(query_id)) = (session, repo, key.query_id.clone()) {
             let repo_id = repo.repo_id;
             self.details_slot.start(
@@ -213,6 +219,12 @@ impl DetailsPanel {
                 move |cancel| load_session_details(&session, &repo_id, &query_id, &target, cancel),
                 move |panel, result, cx| panel.apply_details(key.clone(), result, cx),
             );
+        } else if session_backed {
+            // A session-backed target must read through the page that is
+            // published for this graph revision. Reusing the previous query or
+            // reopening the repository by OID here would publish data under a
+            // revision it does not belong to.
+            self.details = DetailState::Waiting;
         } else if let DetailTarget::Commit { oid } = &key.target {
             let oid = oid.clone();
             self.details_slot.start(
@@ -371,7 +383,7 @@ impl DetailsPanel {
             FileView::Tree => FileView::List,
             FileView::List => FileView::Tree,
         };
-        self.persist_details_preferences(
+        self.queue_details_preferences(
             DetailsPatch {
                 file_view: Some(match self.file_view {
                     FileView::Tree => treering_core::types::FileView::Tree,
@@ -386,7 +398,7 @@ impl DetailsPanel {
 
     fn toggle_compact_folders(&mut self, cx: &mut Context<Self>) {
         self.compact_folders = !self.compact_folders;
-        self.persist_details_preferences(
+        self.queue_details_preferences(
             DetailsPatch {
                 file_view: None,
                 compact_folders: Some(self.compact_folders),
@@ -396,26 +408,119 @@ impl DetailsPanel {
         cx.notify();
     }
 
-    /// Write one confirmed details preference through the shared session. The
-    /// local value already changed, so a write failure still keeps this window
-    /// usable and reports why the choice will not persist.
-    fn persist_details_preferences(&mut self, details: DetailsPatch, cx: &mut Context<Self>) {
-        let patch = PreferencesPatch {
-            details: Some(details),
+    /// Queue one confirmed details preference change. The local value already
+    /// changed; one worker write at a time keeps click order and never blocks
+    /// the UI callback on the settings store.
+    fn queue_details_preferences(&mut self, patch: DetailsPatch, cx: &mut Context<Self>) {
+        merge_details_patch(&mut self.pending_preferences, patch);
+        self.start_preferences_write(cx);
+    }
+
+    fn start_preferences_write(&mut self, cx: &mut Context<Self>) {
+        if self.preferences_busy || details_patch_is_empty(&self.pending_preferences) {
+            return;
+        }
+        let patch = std::mem::take(&mut self.pending_preferences);
+        let preferences_patch = PreferencesPatch {
+            details: Some(patch),
             ..PreferencesPatch::default()
         };
-        if let Err(message) = self
-            .state
-            .update(cx, |state, cx| state.update_preferences(patch, cx))
-        {
-            self.state.update(cx, |state, cx| {
-                state.post_status(
-                    format!("Details preference not saved: {message}"),
-                    crate::app_state::StatusTone::Info,
-                    cx,
-                );
-            });
+        let session = self.state.read_with(cx, |state, _| state.session());
+        let Some(session) = session else {
+            // A path-only fixture window has no session; its preferences are
+            // in-memory only, so this stays a local state update.
+            if let Err(message) = self.state.update(cx, |state, cx| {
+                state.update_preferences(preferences_patch, cx)
+            }) {
+                self.post_preferences_error(message, cx);
+            }
+            self.sync_details_preferences(cx);
+            return;
+        };
+        self.preferences_busy = true;
+        let jobs = self.jobs.clone();
+        self.preferences_slot.start(
+            &jobs,
+            cx,
+            move |_| session.update_preferences(preferences_patch),
+            |panel: &mut DetailsPanel, result, cx| panel.finish_preferences_write(result, cx),
+        );
+    }
+
+    fn finish_preferences_write(
+        &mut self,
+        result: Result<
+            Result<
+                (treering_core::types::Preferences, Option<String>),
+                crate::session::SessionError,
+            >,
+            JobError,
+        >,
+        cx: &mut Context<Self>,
+    ) {
+        self.preferences_busy = false;
+        match result {
+            Ok(Ok((_preferences, warning))) => {
+                self.state.update(cx, |state, cx| {
+                    state.adopt_session_preferences(cx);
+                    if let Some(warning) = warning {
+                        state.post_status(warning, crate::app_state::StatusTone::Info, cx);
+                    }
+                });
+            }
+            Ok(Err(error)) => {
+                self.post_preferences_error(error.message().to_string(), cx);
+            }
+            Err(JobError::Shutdown) => {}
+            Err(error) => self.post_preferences_error(format!("{error:?}"), cx),
         }
+        if details_patch_is_empty(&self.pending_preferences) {
+            // No newer click is waiting: adopt the confirmed values, including
+            // any patch another panel wrote meanwhile.
+            self.sync_details_preferences(cx);
+        } else {
+            // A newer click arrived during the write. Keep its optimistic
+            // value; write it now so the store sees clicks in order.
+            self.start_preferences_write(cx);
+        }
+        cx.notify();
+    }
+
+    /// Adopt the shared details presentation preferences when this panel is not
+    /// mid-write. `PreferencesChanged` and every state notification both call
+    /// this, so an external patch reaches a mounted panel.
+    fn sync_details_preferences(&mut self, cx: &mut Context<Self>) {
+        if self.preferences_busy || !details_patch_is_empty(&self.pending_preferences) {
+            return;
+        }
+        let (epoch, details_preferences) = self.state.read_with(cx, |state, _| {
+            (state.preferences_epoch(), state.preferences().details)
+        });
+        if epoch == self.preferences_epoch {
+            return;
+        }
+        self.preferences_epoch = epoch;
+        let file_view = match details_preferences.file_view {
+            treering_core::types::FileView::Tree => FileView::Tree,
+            treering_core::types::FileView::List => FileView::List,
+        };
+        if file_view != self.file_view
+            || details_preferences.compact_folders != self.compact_folders
+        {
+            self.file_view = file_view;
+            self.compact_folders = details_preferences.compact_folders;
+            cx.notify();
+        }
+    }
+
+    fn post_preferences_error(&mut self, message: String, cx: &mut Context<Self>) {
+        self.state.update(cx, |state, cx| {
+            state.post_status(
+                format!("Details preference not saved: {message}"),
+                crate::app_state::StatusTone::Info,
+                cx,
+            );
+        });
     }
 
     pub(super) fn view_token(&self) -> String {
@@ -447,6 +552,9 @@ impl DetailsPanel {
         }
     }
 
+    /// Invert the effective comparison direction. The retained pair itself is
+    /// never rewritten: orientation is panel-local, so each click alternates and
+    /// a genuinely new pair starts from the graph's old-to-new order again.
     pub(super) fn swap_compare(&mut self, cx: &mut Context<Self>) {
         let Some((from, to)) = self
             .state
@@ -457,27 +565,25 @@ impl DetailsPanel {
         if matches!(from, RowTarget::Uncommitted) || matches!(to, RowTarget::Uncommitted) {
             self.state.update(cx, |state, cx| {
                 state.post_status(
-                    "A working-tree comparison cannot be reversed; the working tree is always the new side.",
+                    "A working-tree comparison is always read from the commit to the working tree; reversing it needs core support that is not available.",
                     crate::app_state::StatusTone::Info,
                     cx,
                 );
             });
             return;
         }
-        if self
-            .state
-            .update(cx, |state, cx| state.set_compare(to, from, cx))
-        {
-            // Keep the explicit swapped direction after the stored pair is
-            // exchanged; the next observer pass sees the new pair as current.
-            self.compare_pair = self
-                .state
-                .read_with(cx, |state, _| state.compare().cloned());
-            self.compare_swapped = true;
-            self.selection = None;
-            let state = self.state.clone();
-            self.refresh_selection(&state, cx);
+        if matches!(from, RowTarget::Stash { .. }) || matches!(to, RowTarget::Stash { .. }) {
+            return;
         }
+        if !matches!(from, RowTarget::Commit { .. }) || !matches!(to, RowTarget::Commit { .. }) {
+            return;
+        }
+        self.compare_swapped = !self.compare_swapped;
+        // Force one fresh read for the new direction instead of accepting the
+        // current frame's rows.
+        self.selection = None;
+        let state = self.state.clone();
+        self.refresh_selection(&state, cx);
     }
 
     pub(super) fn clear_compare(&mut self, cx: &mut Context<Self>) {
@@ -541,6 +647,33 @@ impl DetailsPanel {
             });
             return;
         }
+        // The menu captures a row; accept it only while the current details
+        // still contain that exact core details/file identity, and only when
+        // the file has a destination revision to reset to.
+        let current = match &self.details {
+            DetailState::Ready(view) => view.changes.iter().any(|change| {
+                change.status != ChangeStatus::D
+                    && change.to.is_some()
+                    && matches!(
+                        &change.identity,
+                        ChangeIdentity::Bound {
+                            details_id,
+                            file_id,
+                        } if details_id == &menu.details_id && file_id == &menu.file_id
+                    )
+            }),
+            _ => false,
+        };
+        if !current {
+            self.state.update(cx, |state, cx| {
+                state.post_status(
+                    "The file reset target is no longer current.",
+                    crate::app_state::StatusTone::Error,
+                    cx,
+                );
+            });
+            return;
+        }
         let intent = crate::session::ActionIntent {
             repo_epoch: key.repo_epoch,
             graph_revision: key.graph_revision,
@@ -588,46 +721,34 @@ fn compare_end_label(end: &CompareEnd) -> String {
 }
 
 /// Resolve the live details target from the shared state. A retained comparison
-/// wins over a single row selection, and its direction is exactly the stored
-/// `(from, to)` order (old to new by default). A comparison whose commit
-/// endpoint is no longer in the displayed graph falls back to the row
-/// selection so a filtered reload cannot keep a stale range alive.
+/// wins over a single row selection. A comparison whose commit endpoint is no
+/// longer in the displayed graph falls back to the row selection so a filtered
+/// reload cannot keep a stale range alive.
+///
+/// The session identities come from the page that is published together with
+/// the displayed graph, never from an older retained query. During a refresh
+/// they are `None`, so the panel waits instead of reading the previous query
+/// under the new graph revision.
 fn detail_key(state: &AppState, compare_swapped: bool) -> Option<SelectionKey> {
+    let (repo_id, query_id) = match published_page(state) {
+        Some((repo_id, query_id)) => (Some(repo_id), Some(query_id)),
+        None => (None, None),
+    };
     let compare = state
         .compare()
         .filter(|(from, to)| compare_endpoints_current(state, from, to));
     let (target, selection_epoch) = if let Some((from, to)) = compare {
-        let (mut from, mut to) = (
-            row_target_to_compare_end(from)?,
-            row_target_to_compare_end(to)?,
-        );
-        if let (CompareEnd::Commit { oid: from_oid }, CompareEnd::Commit { oid: to_oid }) =
-            (&from, &to)
-        {
-            if let Some(graph) = state.graph() {
-                // The lower row in the graph is older. Default direction is old
-                // to new; the panel-local swap flips it after the pair was set.
-                let from_index = graph
-                    .commits
-                    .iter()
-                    .position(|commit| &commit.hash == from_oid);
-                let to_index = graph
-                    .commits
-                    .iter()
-                    .position(|commit| &commit.hash == to_oid);
-                if let (Some(from_index), Some(to_index)) = (from_index, to_index) {
-                    if from_index < to_index {
-                        std::mem::swap(&mut from, &mut to);
-                    }
-                }
-            }
-        }
-        let (from, to) = if compare_swapped {
-            (to, from)
-        } else {
-            (from, to)
+        let graph = state.graph();
+        let position = |oid: &str| {
+            graph
+                .as_ref()
+                .and_then(|graph| graph.commits.iter().position(|commit| commit.hash == oid))
         };
-        (DetailTarget::Compare { from, to }, state.selection_epoch())
+        // A comparison exists but no core-readable direction does (for example
+        // the same commit twice). Showing a single commit under the comparison
+        // title would relabel unrelated data, so the panel stays idle.
+        let target = ordered_compare_target(from, to, compare_swapped, position)?;
+        (target, state.selection_epoch())
     } else {
         match state.selection()? {
             RowTarget::Commit { oid } => (
@@ -648,10 +769,86 @@ fn detail_key(state: &AppState, compare_swapped: bool) -> Option<SelectionKey> {
         selection_epoch,
         graph_revision: state.graph_revision(),
         target,
-        repo_id: state.repo_session().map(|repo| repo.repo_id.clone()),
-        query_id: state.repo_session().and_then(|repo| repo.query_id.clone()),
+        repo_id,
+        query_id,
         compare_swapped: state.compare().is_some() && compare_swapped,
     })
+}
+
+/// The session identities of the currently published page: the displayed graph
+/// and the retained core result must both exist and the retained query id must
+/// still match the repo session. Anything else means a refresh or replacement
+/// is in progress.
+fn published_page(state: &AppState) -> Option<(String, String)> {
+    let core_graph = state.core_graph()?;
+    state.graph()?;
+    let repo = state.repo_session()?;
+    if repo.query_id.as_deref() != Some(core_graph.query_id.as_str()) {
+        return None;
+    }
+    Some((repo.repo_id.clone(), core_graph.query_id.clone()))
+}
+
+/// Resolve one comparison into the read direction the model may request.
+///
+/// Core reads a range as `commit → commit` or `commit → working tree`; it
+/// rejects a working-tree endpoint as the old side. A commit-to-commit pair
+/// defaults to the graph's old-to-new order and flips with `swapped`. A mixed
+/// pair is always shown in the one supported direction, so the title, the file
+/// sides/status and the diff cannot disagree. Stash endpoints and two working
+/// trees have no core-readable range at all.
+fn ordered_compare_target(
+    from: &RowTarget,
+    to: &RowTarget,
+    swapped: bool,
+    position: impl Fn(&str) -> Option<usize>,
+) -> Option<DetailTarget> {
+    let from_end = row_target_end(from);
+    let to_end = row_target_end(to);
+    match direction::resolve(&from_end, &to_end, swapped, position)? {
+        direction::Direction::Commits { from, to } => Some(DetailTarget::Compare {
+            from: CompareEnd::Commit { oid: from },
+            to: CompareEnd::Commit { oid: to },
+        }),
+        direction::Direction::CommitToWorktree { commit } => Some(DetailTarget::Compare {
+            from: CompareEnd::Commit { oid: commit },
+            to: CompareEnd::Uncommitted,
+        }),
+    }
+}
+
+fn row_target_end(target: &RowTarget) -> direction::End {
+    match target {
+        RowTarget::Commit { oid } => direction::End::Commit(oid.clone()),
+        RowTarget::Uncommitted => direction::End::Uncommitted,
+        RowTarget::Stash { .. } => direction::End::Unsupported,
+    }
+}
+
+/// Whether one stored comparison can be reversed in the UI. Core cannot read a
+/// working-tree endpoint as the old side, so the swap control is only offered
+/// for two commits.
+fn compare_can_reverse(target: &DetailTarget) -> bool {
+    matches!(
+        target,
+        DetailTarget::Compare {
+            from: CompareEnd::Commit { .. },
+            to: CompareEnd::Commit { .. },
+        }
+    )
+}
+
+fn merge_details_patch(target: &mut DetailsPatch, patch: DetailsPatch) {
+    if patch.file_view.is_some() {
+        target.file_view = patch.file_view;
+    }
+    if patch.compact_folders.is_some() {
+        target.compact_folders = patch.compact_folders;
+    }
+}
+
+fn details_patch_is_empty(patch: &DetailsPatch) -> bool {
+    patch.file_view.is_none() && patch.compact_folders.is_none()
 }
 
 fn compare_endpoints_current(state: &AppState, from: &RowTarget, to: &RowTarget) -> bool {
@@ -663,14 +860,6 @@ fn compare_endpoints_current(state: &AppState, from: &RowTarget, to: &RowTarget)
         RowTarget::Uncommitted => true,
     };
     commit_displayed(from) && commit_displayed(to)
-}
-
-fn row_target_to_compare_end(target: &RowTarget) -> Option<CompareEnd> {
-    match target {
-        RowTarget::Commit { oid } => Some(CompareEnd::Commit { oid: oid.clone() }),
-        RowTarget::Stash { .. } => None,
-        RowTarget::Uncommitted => Some(CompareEnd::Uncommitted),
-    }
 }
 
 fn selection_key(key: Option<SelectionKey>) -> Option<SelectionKey> {

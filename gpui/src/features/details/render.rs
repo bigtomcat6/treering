@@ -17,6 +17,7 @@ use super::model::{
     DiffNote, FileRow, FileView, SignatureTone,
 };
 use super::{DetailState, DetailTarget, DetailsPanel, DiffState};
+use treering_core::types::ChangeStatus;
 
 const HEADER_HEIGHT: f32 = 34.0;
 const FILE_ROW_HEIGHT: f32 = 22.0;
@@ -96,6 +97,13 @@ pub(super) fn render_panel(panel: &mut DetailsPanel, cx: &mut Context<DetailsPan
     match &panel.details {
         DetailState::Idle => {
             root = root.child(status_text("detail-empty", "No change selected", DIM));
+        }
+        DetailState::Waiting => {
+            root = root.child(status_text(
+                "detail-waiting",
+                "Waiting for the current graph page…",
+                DIM,
+            ));
         }
         DetailState::Loading => {
             root = root.child(status_text(
@@ -329,8 +337,10 @@ fn render_summary(view: &DetailView, view_token: &str) -> impl IntoElement {
     summary
 }
 
-/// Header controls for the retained comparison. "Swap" exchanges the stored
-/// direction and "Clear comparison" returns to single-selection details.
+/// Header controls for the retained comparison. For two commits "Swap"
+/// inverts the effective direction; for a commit-to-working-tree range the
+/// control is absent because core can only read the commit as the old side,
+/// and a label says so instead of offering a click that cannot work.
 fn render_compare_controls(panel: &DetailsPanel, cx: &mut Context<DetailsPanel>) -> Div {
     let selector = format!(
         "detail-compare-controls-{}",
@@ -347,7 +357,16 @@ fn render_compare_controls(panel: &DetailsPanel, cx: &mut Context<DetailsPanel>)
             })
             .unwrap_or_else(|| "none".to_string())
     );
-    div()
+    let reversible = panel
+        .selection
+        .as_ref()
+        .is_some_and(|key| super::compare_can_reverse(&key.target));
+    let hint = if reversible {
+        "Showing the left endpoint as old and the right endpoint as new."
+    } else {
+        "The working tree is always the new side; this comparison cannot be reversed."
+    };
+    let mut controls = div()
         .debug_selector(move || selector)
         .flex()
         .flex_row()
@@ -357,8 +376,9 @@ fn render_compare_controls(panel: &DetailsPanel, cx: &mut Context<DetailsPanel>)
         .py_1()
         .border_t_1()
         .border_color(rgb(0x2b3037))
-        .text_xs()
-        .child(
+        .text_xs();
+    if reversible {
+        controls = controls.child(
             div()
                 .id("detail-compare-swap")
                 .debug_selector(|| "detail-compare-swap".to_string())
@@ -372,7 +392,9 @@ fn render_compare_controls(panel: &DetailsPanel, cx: &mut Context<DetailsPanel>)
                     panel.swap_compare(cx);
                 }))
                 .child(SharedString::from("Swap")),
-        )
+        );
+    }
+    controls
         .child(
             div()
                 .id("detail-compare-clear")
@@ -388,9 +410,7 @@ fn render_compare_controls(panel: &DetailsPanel, cx: &mut Context<DetailsPanel>)
                 }))
                 .child(SharedString::from("Clear comparison")),
         )
-        .child(div().text_color(rgb(DIM)).child(SharedString::from(
-            "Showing the left endpoint as old and the right endpoint as new.",
-        )))
+        .child(div().text_color(rgb(DIM)).child(SharedString::from(hint)))
 }
 
 fn short_oid_for_compare_end(end: &treering_core::types::CompareEnd) -> String {
@@ -586,6 +606,13 @@ fn render_files(
                                 } => Some((details_id.clone(), file_id.clone())),
                                 ChangeIdentity::Native(_) => None,
                             };
+                            // A reset needs a commit, the exact bound details/file
+                            // identity and a destination side; a deletion has no
+                            // revision to restore and must never offer it.
+                            let can_reset = change.status != ChangeStatus::D
+                                && change.to.is_some()
+                                && context_identity.is_some();
+                            let context_identity = context_identity.filter(|_| can_reset);
                             let context_path = path.clone();
                             let context_key = action_key.clone();
                             let _ = panel;
