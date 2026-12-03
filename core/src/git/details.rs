@@ -247,7 +247,7 @@ pub(super) fn pair_numstat(bytes:&[u8],changes:&mut [NativeChange])->Result<(),A
     // Validate the entire response before updating any record.
     for (i,(a,d)) in stats {changes[i].additions=a;changes[i].deletions=d;}Ok(())
 }
-fn count(bytes:&[u8])->Result<u64,AppError> {
+pub(super) fn count(bytes:&[u8])->Result<u64,AppError> {
     if bytes.is_empty()||!bytes.iter().all(u8::is_ascii_digit) {return Err(malformed("Invalid numstat count"));}
     std::str::from_utf8(bytes).unwrap().parse::<u64>().ok().filter(|n|*n<=9_007_199_254_740_991).ok_or_else(||malformed("Numstat count overflow"))
 }
