@@ -2240,8 +2240,14 @@ impl ProjectTreePanel {
         if same {
             self.open_slot.invalidate();
             self.pending_open_repository = None;
-            self.app
-                .update(cx, |state, cx| state.refresh_graph(cx));
+            self.app.update(cx, |state, cx| {
+                if state.repo_session().is_some() {
+                    state.refresh_now(cx);
+                } else {
+                    state.refresh_graph(cx);
+                }
+                state.set_repo_switch_pending(false, cx);
+            });
             if !self.read_only {
                 self.notice = None;
             }
@@ -2258,6 +2264,7 @@ impl ProjectTreePanel {
             return;
         }
         self.pending_open_repository = Some(key.clone());
+        self.app.update(cx, |state, cx| state.set_repo_switch_pending(true, cx));
         let jobs = self.app.read_with(cx, |state, _| state.jobs());
         let project = project_id.to_string();
         let repository = repository_id.to_string();
@@ -2270,16 +2277,19 @@ impl ProjectTreePanel {
                 match result {
                     Ok(Ok(Some((service, candidate)))) => {
                         if candidate.root() != path {
+                            panel.app.update(cx, |state, cx| state.set_repo_switch_pending(false, cx));
                             panel.set_notice("The registered repository path changed. Refresh the project tree and try again.", Tone::Error, cx);
                             return;
                         }
                         if panel.app.read_with(cx, |state, _| state.action_running()) {
+                            panel.app.update(cx, |state, cx| state.set_repo_switch_pending(false, cx));
                             panel.set_notice("Wait for the current action before switching repositories.", Tone::Info, cx);
                             return;
                         }
                         let opened = match service.publish_project_open(candidate) {
                             Ok(opened) => opened,
                             Err(error) => {
+                                panel.app.update(cx, |state, cx| state.set_repo_switch_pending(false, cx));
                                 panel.set_notice(format!("Could not open the repository: {}", error.message), Tone::Error, cx);
                                 return;
                             }
@@ -2308,6 +2318,7 @@ impl ProjectTreePanel {
                     ),
                     Err(error) => panel.set_notice(job_error(error), Tone::Error, cx),
                 }
+                panel.app.update(cx, |state, cx| state.set_repo_switch_pending(false, cx));
                 cx.notify();
             },
         );
@@ -5089,9 +5100,14 @@ mod tests {
         let expected = fs::canonicalize(&repo).unwrap();
         let state = cx.new(|cx| AppState::new_launch(Some(repo.clone()), Jobs::default(), cx));
         let (panel, cx) = mount_panel(cx, state.clone(), Arc::new(CoreBackend::new(data)));
+        // Wait for both the state to reflect the reselected repository and the
+        // panel to complete its read-only initialization. These are delivered
+        // by separate async jobs (startup folder processing vs. backend
+        // initialization), so both conditions must be observed together.
         wait_for_state(cx, &state, |state| {
             state.has_repo() && state.requested_path() == expected.as_path()
         });
+        wait_for(cx, &panel, |panel| panel.read_only && panel.initialized);
         assert_eq!(
             state.read_with(cx, |state, _| state.startup_error().map(str::to_string)),
             None,
