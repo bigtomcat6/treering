@@ -602,6 +602,8 @@ impl ActionsController {
     }
 
     fn on_context(&mut self, target: ContextTarget, cx: &mut Context<Self>) {
+        // T10 owns the stash and uncommitted menus; this path must forward
+        // every context target so those rows keep their explicit actions.
         self.prepare_target(target, None, None, cx);
     }
 
