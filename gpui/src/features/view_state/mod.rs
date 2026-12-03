@@ -173,9 +173,11 @@ impl ViewStateController {
         // pending copy in the dirty queue as well. Every other pending field
         // still overlays.
         if pending_filter.is_some() {
-            if slot.dirty.branch_filter.is_some() {
-                slot.dirty.branch_filter = Some(resolved.clone());
-            }
+            // Keep the effective filter in the queue even when the pending copy
+            // came only from an in-flight save. The old worker may commit the
+            // pre-resolution bytes first; this dirty entry then saves the
+            // effective survivors after it and wins.
+            slot.dirty.branch_filter = Some(resolved.clone());
             if let Some((_, patch)) = &mut slot.inflight
                 && patch.branch_filter.is_some()
             {
