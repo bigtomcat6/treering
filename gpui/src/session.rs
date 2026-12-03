@@ -155,6 +155,7 @@ pub struct CoreSession {
     storage: StorageMode,
     storage_error: Option<String>,
     _writer: Option<DataLock>,
+    preferences_writer: Mutex<()>,
     preferences: Mutex<Preferences>,
     notices: Mutex<Option<Receiver<Notice>>>,
     notifier: Mutex<Option<Notifier>>,
@@ -227,6 +228,7 @@ impl CoreSession {
             storage,
             storage_error,
             _writer: writer,
+            preferences_writer: Mutex::new(()),
             preferences: Mutex::new(preferences),
             notices: Mutex::new(Some(receiver)),
             notifier: Mutex::new(Some(notifier)),
@@ -313,18 +315,39 @@ impl CoreSession {
         &self,
         patch: PreferencesPatch,
     ) -> Result<(Preferences, Option<String>), SessionError> {
-        let mut preferences = self.preferences.lock().unwrap_or_else(|p| p.into_inner());
+        self.update_preferences_with(patch, || {})
+    }
+
+    fn update_preferences_with(
+        &self,
+        patch: PreferencesPatch,
+        before_store: impl FnOnce(),
+    ) -> Result<(Preferences, Option<String>), SessionError> {
+        // Serialize writes and cache publication, but never hold the cache
+        // lock across store I/O: foreground adoption reads only this cache.
+        let _writer = self.preferences_writer.lock().unwrap_or_else(|p| p.into_inner());
         if self.storage == StorageMode::Writable {
+            before_store();
             let saved = self
                 .service
                 .update_settings(UpdateSettingsRequest {
                     request_id: "session-save".into(),
                     changes: patch,
-                })
-                .map_err(|error| SessionError::Storage(error.message))?;
-            *preferences = saved.preferences.clone();
-            Ok((saved.preferences, None))
+                });
+            match saved {
+                Ok(saved) => {
+                    self.cache_preferences(saved.preferences.clone());
+                    Ok((saved.preferences, None))
+                }
+                Err(error) => {
+                    // A failed directory sync can still have committed the
+                    // replacement. Core's effective snapshot decides.
+                    let _ = self.reload_preferences_locked();
+                    Err(SessionError::Storage(error.message))
+                }
+            }
         } else {
+            let mut preferences = self.preferences.lock().unwrap_or_else(|p| p.into_inner());
             preferences.apply_patch(&patch);
             Ok((
                 preferences.clone(),
@@ -336,8 +359,8 @@ impl CoreSession {
         }
     }
 
-    /// Replace the in-memory preferences handle from a completed core read.
-    pub fn adopt_preferences(&self, preferences: Preferences) {
+    /// Publish only while holding the preferences writer lock.
+    fn cache_preferences(&self, preferences: Preferences) {
         *self
             .preferences
             .lock()
@@ -347,13 +370,18 @@ impl CoreSession {
     /// Read the confirmed result once. This only refreshes the in-memory
     /// handle; the store is not recreated.
     pub fn reload_preferences(&self) -> Result<SettingsResult, SessionError> {
+        let _writer = self.preferences_writer.lock().unwrap_or_else(|p| p.into_inner());
+        self.reload_preferences_locked()
+    }
+
+    fn reload_preferences_locked(&self) -> Result<SettingsResult, SessionError> {
         let result = self
             .service
             .get_settings(GetSettingsRequest {
                 request_id: "session-load".into(),
             })
             .map_err(|error| SessionError::Storage(error.message))?;
-        self.adopt_preferences(result.preferences.clone());
+        self.cache_preferences(result.preferences.clone());
         Ok(result)
     }
 
@@ -549,6 +577,50 @@ mod tests {
         assert_eq!(reopened.preferences().discovery.scan_depth, 9);
         session.shutdown();
         reopened.shutdown();
+    }
+
+    #[test]
+    fn foreground_adopts_confirmed_preferences_while_next_save_waits_on_io() {
+        use crate::{app_state::AppState, jobs::Jobs};
+        use gpui::{AppContext as _, TestAppContext};
+        use std::time::Duration;
+        use treering_core::types::{DetailsPatch, FileView};
+
+        let temp = TempDir::new();
+        let session = CoreSession::open_in(temp.0.join("data")).unwrap();
+        let mut cx = TestAppContext::single();
+        let state = cx.new(|cx| AppState::new_launch_with_session(None, session.clone(), Jobs::default(), cx));
+        session.update_preferences(PreferencesPatch {
+            details: Some(DetailsPatch { file_view: Some(FileView::List), ..Default::default() }),
+            ..Default::default()
+        }).unwrap();
+
+        let (entered, io_entered) = mpsc::channel();
+        let (resume, resumed) = mpsc::channel();
+        let writing = session.clone();
+        let worker = std::thread::spawn(move || {
+            let mut foreground_progressed = false;
+            writing.update_preferences_with(PreferencesPatch {
+                details: Some(DetailsPatch { compact_folders: Some(false), ..Default::default() }),
+                ..Default::default()
+            }, || {
+                entered.send(()).unwrap();
+                foreground_progressed = resumed.recv_timeout(Duration::from_secs(3)).is_ok();
+            }).unwrap();
+            foreground_progressed
+        });
+        io_entered.recv_timeout(Duration::from_secs(3)).unwrap();
+        state.update(&mut cx, |state, cx| state.adopt_session_preferences(cx));
+        let while_writing = state.read_with(&cx, |state, _| state.preferences().details);
+        let _ = resume.send(());
+        assert!(worker.join().unwrap(), "foreground waited for preferences writer I/O");
+        assert_eq!(while_writing.file_view, FileView::List);
+        assert!(while_writing.compact_folders, "unconfirmed save was published");
+        state.update(&mut cx, |state, cx| state.adopt_session_preferences(cx));
+        let after = state.read_with(&cx, |state, _| state.preferences().details);
+        assert_eq!(after.file_view, FileView::List);
+        assert!(!after.compact_folders, "latest confirmed patch was not adopted");
+        session.shutdown();
     }
 
     #[test]
