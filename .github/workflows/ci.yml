@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, "mergespan/queue/**"]
   pull_request:
     branches: [main]
 
@@ -10,12 +10,25 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  # Creation and deletion pushes of a candidate branch get their own group so
+  # they cannot cancel an active candidate run. Candidate updates at one ref
+  # still share a group, so the next update cancels an obsolete one.
+  group: ci-${{ github.workflow }}-${{ github.ref }}-${{ github.event.created }}-${{ github.event.deleted }}
   cancel-in-progress: true
 
 jobs:
   build-and-test:
     name: build-and-test
+    # Ordinary pull requests (including forks) and main pushes always run.
+    # MergeSpan candidate refs run only on updates, not on the branch creation
+    # or deletion push, so the required checks attach to the candidate commit.
+    if: >-
+      github.event_name == 'pull_request' ||
+      (github.event_name == 'push' &&
+       (github.ref == 'refs/heads/main' ||
+        (github.event.created == false &&
+         github.event.deleted == false &&
+         startsWith(github.ref, 'refs/heads/mergespan/queue/'))))
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
@@ -87,6 +100,13 @@ jobs:
 
   build-and-test-macos:
     name: build-and-test-macos
+    if: >-
+      github.event_name == 'pull_request' ||
+      (github.event_name == 'push' &&
+       (github.ref == 'refs/heads/main' ||
+        (github.event.created == false &&
+         github.event.deleted == false &&
+         startsWith(github.ref, 'refs/heads/mergespan/queue/'))))
     runs-on: macos-latest
     timeout-minutes: 90
     steps:
@@ -159,6 +179,13 @@ jobs:
 
   cargo-deny:
     name: cargo-deny
+    if: >-
+      github.event_name == 'pull_request' ||
+      (github.event_name == 'push' &&
+       (github.ref == 'refs/heads/main' ||
+        (github.event.created == false &&
+         github.event.deleted == false &&
+         startsWith(github.ref, 'refs/heads/mergespan/queue/'))))
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:

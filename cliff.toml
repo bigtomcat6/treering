@@ -1,0 +1,58 @@
+# Changelog generation for TreeRing.
+#
+# Commits are parsed as Conventional Commits, the same contract the pull-request
+# title check enforces. The release runbook is docs/releasing.md.
+
+[changelog]
+# The repository owns the CHANGELOG.md preamble and its curated notes. Generate
+# one release section, not a second file header or footer.
+header = ""
+footer = ""
+trim = true
+body = """
+{% if version -%}
+## [{{ version | trim_start_matches(pat="v") }}] - {{ timestamp | date(format="%Y-%m-%d") }}
+{% else -%}
+## [Unreleased]
+{% endif -%}
+{% for group, commits in commits | group_by(attribute="group") %}
+### {{ group | striptags | trim }}
+{% for commit in commits %}
+- {% if commit.scope %}**{{ commit.scope }}**: {% endif %}{% if commit.breaking %}**breaking**: {% endif %}{{ commit.message | upper_first }}{% endfor %}
+{% endfor %}
+"""
+
+[git]
+conventional_commits = true
+# Keep unconventional history visible under "Other" rather than silently
+# dropping it from the first tagless release.
+filter_unconventional = false
+split_commits = false
+commit_parsers = [
+    { message = "^feat", group = "<!-- 0 -->Added" },
+    { message = "^refactor", group = "<!-- 1 -->Changed" },
+    { message = "^style", group = "<!-- 1 -->Changed" },
+    { message = "^fix", group = "<!-- 2 -->Fixed" },
+    { message = "^perf", group = "<!-- 3 -->Performance" },
+    { message = "^docs", group = "<!-- 4 -->Documentation" },
+    { message = "^test", group = "<!-- 5 -->Tests" },
+    { message = "^build", group = "<!-- 6 -->Build" },
+    { message = "^ci", group = "<!-- 7 -->CI" },
+    { message = "^chore\\(release\\)", skip = true },
+    { message = "^chore", group = "<!-- 8 -->Chores" },
+    { message = "^revert", group = "<!-- 9 -->Reverted" },
+    { message = "^security", group = "<!-- 10 -->Security" },
+    { message = ".*", group = "<!-- 11 -->Other" },
+]
+protect_breaking_commits = false
+filter_commits = false
+fail_on_unmatched_commit = false
+tag_pattern = "^v[0-9]+\\.[0-9]+\\.[0-9]+(-rc\\.[1-9][0-9]*)?$"
+# A release candidate is a prerelease of the next stable version. Ignore its
+# tags when choosing the previous release, so the next candidate and the final
+# stable section both contain every change since the last stable tag (or the
+# whole tagless history before the first stable tag).
+ignore_tags = "^v[0-9]+\\.[0-9]+\\.[0-9]+-rc\\.[1-9][0-9]*$"
+topo_order = false
+topo_order_commits = true
+sort_commits = "oldest"
