@@ -1,4 +1,4 @@
-use crate::types::{AppError, ErrorCode};
+use crate::types::{AppError, ErrorCode, SecretAnswer};
 
 pub(crate) const MAX_LINE: usize = 8192;
 pub(crate) const MAX_TEXT: usize = 4096;
@@ -45,14 +45,30 @@ impl<'de> serde::Deserialize<'de> for HelperRequest {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum BrokerReply { Answer(String), Cancel }
+#[derive(PartialEq, Eq)]
+pub(crate) enum BrokerReply { Answer(SecretAnswer), Cancel }
+
+impl std::fmt::Debug for BrokerReply {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Answer(_) => f.write_str("Answer(<redacted>)"),
+            Self::Cancel => f.write_str("Cancel"),
+        }
+    }
+}
 
 #[derive(serde::Serialize)]
 struct AnswerWire<'a> { answer: &'a str }
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-struct AnswerIn { answer: String }
+struct AnswerIn {
+    #[serde(deserialize_with = "decode_secret")]
+    answer: SecretAnswer,
+}
+
+fn decode_secret<'de, D: serde::Deserializer<'de>>(d: D) -> Result<SecretAnswer, D::Error> {
+    serde::Deserialize::deserialize(d).map(SecretAnswer::new)
+}
 #[derive(serde::Serialize)]
 struct CancelWire { cancel: bool }
 #[derive(serde::Deserialize)]
@@ -60,13 +76,31 @@ struct CancelWire { cancel: bool }
 struct CancelIn { cancel: bool }
 
 impl BrokerReply {
-    pub(crate) fn encode(&self) -> Vec<u8> {
-        let mut bytes = match self {
-            Self::Answer(answer) => serde_json::to_vec(&AnswerWire { answer }).unwrap_or_else(|_| b"{\"cancel\":true}".to_vec()),
-            Self::Cancel => serde_json::to_vec(&CancelWire { cancel: true }).unwrap_or_else(|_| b"{\"cancel\":true}".to_vec()),
-        };
-        bytes.push(b'\n');
-        bytes
+    /// Serializes one reply directly into a fixed-capacity buffer sized to the
+    /// protocol's maximum line. The buffer is never grown: a reallocation would
+    /// copy a plaintext answer into a second allocation and free the first
+    /// without wiping it. The guard wipes the buffer on every exit path, and an
+    /// internal answer that cannot be encoded falls back to the cancel sentinel.
+    pub(crate) fn encode(&self) -> EncodedReply {
+        let mut wire = EncodedReply::with_capacity();
+        if !self.write_json(&mut wire.bytes) {
+            zeroize_bytes(&mut wire.bytes);
+            wire.bytes.clear();
+            let _ = serde_json::to_writer(BoundedJson(&mut wire.bytes), &CancelWire { cancel: true });
+        }
+        wire.bytes.push(b'\n');
+        wire
+    }
+
+    fn write_json(&self, bytes: &mut Vec<u8>) -> bool {
+        let writer = BoundedJson(bytes);
+        match self {
+            Self::Answer(answer) if validate_answer(answer.as_str()).is_ok() => {
+                serde_json::to_writer(writer, &AnswerWire { answer: answer.as_str() }).is_ok()
+            }
+            Self::Answer(_) => false,
+            Self::Cancel => serde_json::to_writer(writer, &CancelWire { cancel: true }).is_ok(),
+        }
     }
 
     pub(crate) fn decode(line: &[u8]) -> Option<BrokerReply> {
@@ -74,13 +108,66 @@ impl BrokerReply {
         let line = line.strip_suffix(b"\r").unwrap_or(line);
         if line.len() > MAX_REPLY_BYTES { return None; }
         if let Ok(ObjectOnly(response)) = serde_json::from_slice::<ObjectOnly<AnswerIn>>(line) {
-            validate_answer(&response.answer).ok()?;
+            validate_answer(response.answer.as_str()).ok()?;
             return Some(Self::Answer(response.answer));
         }
         match serde_json::from_slice::<ObjectOnly<CancelIn>>(line) {
             Ok(ObjectOnly(CancelIn { cancel: true })) => Some(Self::Cancel),
             _ => None,
         }
+    }
+}
+
+/// One encoded reply held in a buffer with the protocol's exact maximum
+/// capacity. It is never reallocated, and `Drop` overwrites the whole capacity
+/// even when a write fails before the line is complete.
+pub(crate) struct EncodedReply { bytes: Vec<u8> }
+
+impl EncodedReply {
+    fn with_capacity() -> Self { Self { bytes: Vec::with_capacity(MAX_REPLY_BYTES + 1) } }
+
+    pub(crate) fn as_slice(&self) -> &[u8] { &self.bytes }
+
+    #[cfg(test)]
+    fn capacity(&self) -> usize { self.bytes.capacity() }
+}
+
+impl std::fmt::Debug for EncodedReply {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "EncodedReply({} bytes)", self.bytes.len())
+    }
+}
+
+impl Drop for EncodedReply {
+    fn drop(&mut self) { zeroize_bytes(&mut self.bytes); }
+}
+
+/// A writer that accepts only what still fits in the fixed protocol buffer and
+/// never asks the `Vec` to grow.
+struct BoundedJson<'a>(&'a mut Vec<u8>);
+
+impl std::io::Write for BoundedJson<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.0.len().checked_add(buf.len()).is_none_or(|len| len > MAX_REPLY_BYTES) {
+            return Err(std::io::Error::other("askpass reply exceeds the protocol limit"));
+        }
+        self.0.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+}
+
+/// Overwrite a byte buffer that carried a plaintext answer after its socket or
+/// helper write completes. The wire copy is unavoidable; the retained copy is
+/// not.
+pub(crate) fn zeroize_bytes(bytes: &mut Vec<u8>) {
+    if bytes.capacity() > 0 {
+        unsafe {
+            let data = bytes.as_mut_ptr();
+            for index in 0..bytes.capacity() { std::ptr::write_volatile(data.add(index), 0u8); }
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -132,14 +219,22 @@ mod tests {
 
     #[test]
     fn reply_codec() {
-        assert_eq!(BrokerReply::Answer("p w".into()).encode(), b"{\"answer\":\"p w\"}\n");
-        assert_eq!(BrokerReply::Cancel.encode(), b"{\"cancel\":true}\n");
+        assert_eq!(BrokerReply::Answer(SecretAnswer::new("p w".into())).encode().as_slice(), b"{\"answer\":\"p w\"}\n");
+        assert_eq!(BrokerReply::Cancel.encode().as_slice(), b"{\"cancel\":true}\n");
         assert_eq!(BrokerReply::decode(b"{\"cancel\":true}"), Some(BrokerReply::Cancel));
-        assert_eq!(BrokerReply::decode(b"{\"answer\":\"x\"}\n"), Some(BrokerReply::Answer("x".into())));
+        assert_eq!(BrokerReply::decode(b"{\"answer\":\"x\"}\n"), Some(BrokerReply::Answer(SecretAnswer::new("x".into()))));
         assert_eq!(BrokerReply::decode(b"{\"cancel\":true,\"extra\":1}"), None);
         assert_eq!(BrokerReply::decode(b"{\"answer\":\"x\",\"extra\":1}"), None);
         assert_eq!(BrokerReply::decode(b"not json"), None);
         assert_eq!(BrokerReply::decode(b"{\"cancel\":false}"), None);
+    }
+
+    #[test]
+    fn reply_debug_never_echoes_the_answer() {
+        let reply = BrokerReply::Answer(SecretAnswer::new("hidden-answer".into()));
+        let debug = format!("{reply:?}");
+        assert!(!debug.contains("hidden-answer"), "{debug}");
+        assert!(debug.contains("<redacted>"), "{debug}");
     }
 
     #[test]
@@ -152,21 +247,79 @@ mod tests {
     }
 
     #[test]
+    fn bounded_json_writer_refuses_to_grow_the_wire_buffer() {
+        use std::io::Write as _;
+        let mut bytes = Vec::with_capacity(MAX_REPLY_BYTES + 1);
+        {
+            let mut writer = BoundedJson(&mut bytes);
+            let body = vec![b'x'; MAX_REPLY_BYTES];
+            assert_eq!(writer.write(&body).unwrap(), MAX_REPLY_BYTES);
+        }
+        assert_eq!(bytes.capacity(), MAX_REPLY_BYTES + 1, "the wire buffer must not grow");
+        {
+            let mut writer = BoundedJson(&mut bytes);
+            assert!(writer.write(b"x").is_err(), "a write past the protocol limit must fail");
+        }
+        assert_eq!(bytes.len(), MAX_REPLY_BYTES);
+        assert_eq!(bytes.capacity(), MAX_REPLY_BYTES + 1, "a failed write must not grow the buffer");
+    }
+
+    #[test]
+    fn reply_encode_is_one_bounded_preallocated_buffer() {
+        let worst = BrokerReply::Answer(SecretAnswer::new("\u{1}".repeat(MAX_TEXT))).encode();
+        assert_eq!(worst.as_slice().len(), MAX_REPLY_BYTES + 1);
+        assert_eq!(
+            worst.capacity(),
+            MAX_REPLY_BYTES + 1,
+            "the worst-case wire length is {}, capacity {}",
+            worst.as_slice().len(),
+            worst.capacity()
+        );
+        let short = BrokerReply::Cancel.encode();
+        assert_eq!(short.as_slice(), b"{\"cancel\":true}\n");
+        assert_eq!(
+            short.capacity(),
+            MAX_REPLY_BYTES + 1,
+            "every reply must use the same preallocated protocol-sized buffer"
+        );
+    }
+
+    #[test]
+    fn reply_encode_discards_an_over_limit_answer_instead_of_publishing_it() {
+        let secret = "s".repeat(MAX_REPLY_BYTES);
+        let wire = BrokerReply::Answer(SecretAnswer::new(secret.clone())).encode();
+        assert_eq!(
+            wire.as_slice(),
+            b"{\"cancel\":true}\n",
+            "an unencodable internal answer must fall back to cancel"
+        );
+        assert_eq!(
+            wire.capacity(),
+            MAX_REPLY_BYTES + 1,
+            "the rejected answer must not have grown the wire buffer"
+        );
+        assert!(
+            !wire.as_slice().windows(secret.len()).any(|window| window == secret.as_bytes()),
+            "the rejected answer must not remain in the wire buffer"
+        );
+    }
+
+    #[test]
     fn reply_codec_covers_worst_case_escaped_answer_and_limit() {
         for answer in ["\\".repeat(MAX_TEXT), "\u{1}".repeat(MAX_TEXT)] {
-            let line = BrokerReply::Answer(answer.clone()).encode();
-            assert!(line.len() <= MAX_REPLY_BYTES + 1, "{}", line.len());
-            assert_eq!(BrokerReply::decode(&line), Some(BrokerReply::Answer(answer)));
+            let line = BrokerReply::Answer(SecretAnswer::new(answer.clone())).encode();
+            assert!(line.as_slice().len() <= MAX_REPLY_BYTES + 1, "{}", line.as_slice().len());
+            assert_eq!(BrokerReply::decode(line.as_slice()), Some(BrokerReply::Answer(SecretAnswer::new(answer))));
         }
         let worst = "\u{1}".repeat(MAX_TEXT);
-        let escaped = BrokerReply::Answer(worst.clone()).encode();
-        assert_eq!(escaped.len(), MAX_REPLY_BYTES + 1);
-        let mut crlf = escaped.clone();
+        let escaped = BrokerReply::Answer(SecretAnswer::new(worst.clone())).encode();
+        assert_eq!(escaped.as_slice().len(), MAX_REPLY_BYTES + 1);
+        let mut crlf = escaped.as_slice().to_vec();
         crlf.pop();
         crlf.extend_from_slice(b"\r\n");
         assert_eq!(crlf.len(), MAX_REPLY_LINE);
-        assert_eq!(BrokerReply::decode(&crlf), Some(BrokerReply::Answer(worst)));
-        let mut over = escaped;
+        assert_eq!(BrokerReply::decode(&crlf), Some(BrokerReply::Answer(SecretAnswer::new(worst))));
+        let mut over = escaped.as_slice().to_vec();
         over.pop();
         over.push(b' ');
         over.push(b'\n');

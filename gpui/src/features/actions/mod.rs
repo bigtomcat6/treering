@@ -3,14 +3,31 @@
 //! the single overlay registration line in `mounts.rs`.
 
 mod controller;
-mod copy;
+pub(crate) mod copy;
 mod engine;
 mod menu;
-mod text_field;
+
+// The shared text field moved to `crate::widgets::TextInput`. It keeps its old
+// actions-local name so every actions call site continues to compile unchanged.
+mod text_field {
+    pub(super) use crate::widgets::TextInput as TextField;
+}
 
 #[cfg(test)]
 #[allow(dead_code)]
 mod tests;
+
+/// Narrow in-crate test surface for the T10 integration test file. It exposes
+/// only the action engine/controller types the tests drive directly; no
+/// production path changes.
+#[cfg(test)]
+pub(crate) mod testing {
+    pub(crate) use super::controller::{ActionsController, DialogField, Phase};
+    pub(crate) use super::engine::{
+        ActionEngine, ActionEnvironment, LocalAction, LocalTarget, PreparedAction,
+    };
+    pub(crate) use super::menu::{CopyKind, MenuCommand, MenuItem};
+}
 
 use gpui::{AnyView, App, Entity, Window};
 

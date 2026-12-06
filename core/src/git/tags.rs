@@ -35,7 +35,7 @@ fn tagger_date(bytes: &[u8]) -> Result<i64, AppError> {
 /// prefix, so a record is usable only when its raw refname matches every byte
 /// selected by the session; a prefix child is never a substitute.
 #[derive(Debug)]
-struct TagRecord { object: String, tagger: Vec<u8>, email: Vec<u8>, date: i64 }
+struct TagRecord { object: String, annotated: bool, tagger: Vec<u8>, email: Vec<u8>, date: i64 }
 
 fn select_record(bytes: &[u8], tag: &ResolvedRef, format: ObjectFormat) -> Result<TagRecord, AppError> {
     let mut selected = None;
@@ -50,13 +50,25 @@ fn select_record(bytes: &[u8], tag: &ResolvedRef, format: ObjectFormat) -> Resul
     if fields.len() != 8 { return Err(malformed("Invalid tag record framing")); }
     let object = oid(fields[2], format)?;
     match fields[1] {
-        b"commit" => return Err(error(ErrorCode::InvalidRef, "轻量标签没有详情")),
+        // A lightweight tag stores the commit directly; it has no tagger or
+        // message, but it is still a selectable tag with a target commit.
+        b"commit" => {
+            if object != tag.oid || tag.object_oid != tag.oid {
+                return Err(error(ErrorCode::RepositoryChanged, "标签已在快照后移动"));
+            }
+            return Ok(TagRecord { object, annotated: false, tagger: Vec::new(), email: Vec::new(), date: 0 });
+        }
         b"tag" => {}
         _ => return Err(error(ErrorCode::InvalidRef, "标签不指向提交")),
     }
     if fields[3].is_empty() || fields[4] != b"commit" { return Err(error(ErrorCode::InvalidRef, "标签不指向提交")); }
     if oid(fields[3], format)? != tag.oid { return Err(error(ErrorCode::RepositoryChanged, "标签已在快照后移动")); }
-    Ok(TagRecord { object, tagger: fields[5].to_vec(), email: fields[6].to_vec(), date: tagger_date(fields[7])? })
+    // The peeled commit alone cannot identify an annotated tag: re-annotating
+    // the same commit produces a different tag object with new metadata or a
+    // signature. The retained unpeeled object OID must still be the live one
+    // before any annotation/message/signature is read or verified.
+    if object != tag.object_oid { return Err(error(ErrorCode::RepositoryChanged, "标签对象已在快照后替换")); }
+    Ok(TagRecord { object, annotated: true, tagger: fields[5].to_vec(), email: fields[6].to_vec(), date: tagger_date(fields[7])? })
 }
 
 fn raw_message(object: &[u8]) -> Result<&[u8], AppError> {
@@ -128,17 +140,22 @@ pub(crate) fn read_tag_details_with_sig(r: &Runner, g: &GitExec, repo: &Repo, ta
     ], &[], DETAILS_CAP, DETAILS_SECONDS, b)?;
     if list.status != 0 || !list.stderr.is_empty() { return Err(strict_failed(&list)); }
     let record = select_record(&list.stdout, tag, repo.format)?;
-    // Bind the read to the exact object selected above. Reading by refname
-    // again could follow a tag move to a different object between the calls.
-    let object = strict_run(r, g, repo, &[
-        OsString::from("cat-file"),
-        OsString::from("tag"),
-        OsString::from(record.object.clone()),
-    ], &[], DETAILS_CAP, DETAILS_SECONDS, b)?;
-    if object.status != 0 || !object.stderr.is_empty() { return Err(strict_failed(&object)); }
-    let (content, signature) = parse_message(&object.stdout)?;
-    let mut message = String::from_utf8_lossy(&content).into_owned();
     let mut warnings = Vec::new();
+    let (message, signature) = if record.annotated {
+        // Bind the read to the exact object selected above. Reading by refname
+        // again could follow a tag move to a different object between the calls.
+        let object = strict_run(r, g, repo, &[
+            OsString::from("cat-file"),
+            OsString::from("tag"),
+            OsString::from(record.object.clone()),
+        ], &[], DETAILS_CAP, DETAILS_SECONDS, b)?;
+        if object.status != 0 || !object.stderr.is_empty() { return Err(strict_failed(&object)); }
+        parse_message(&object.stdout)?
+    } else {
+        // A lightweight tag has no stored message or signature.
+        (Vec::new(), None)
+    };
+    let mut message = String::from_utf8_lossy(&message).into_owned();
     if message.len() > MESSAGE_CAP {
         let mut end = MESSAGE_CAP;
         while !message.is_char_boundary(end) { end -= 1; }
@@ -166,8 +183,8 @@ mod tests {
     use super::*;
     use crate::types::RefType;
 
-    fn tag(commit: &str) -> ResolvedRef {
-        ResolvedRef { raw: b"refs/tags/v1".to_vec(), short: OsString::from("v1"), kind: RefType::Tag, oid: commit.into(), object_oid: commit.into() }
+    fn tag(commit: &str, object: &str) -> ResolvedRef {
+        ResolvedRef { raw: b"refs/tags/v1".to_vec(), short: OsString::from("v1"), kind: RefType::Tag, oid: commit.into(), object_oid: object.into() }
     }
 
     fn record(name: &[u8], object_type: &[u8], object: &str, peeled: Option<&str>) -> Vec<u8> {
@@ -185,7 +202,7 @@ mod tests {
         let tag_oid = "b".repeat(40);
         let mut bytes = record(b"refs/tags/v1/child", b"tag", &"c".repeat(40), Some(&commit));
         bytes.extend_from_slice(&record(b"refs/tags/v1", b"tag", &tag_oid, Some(&commit)));
-        let selected = select_record(&bytes, &tag(&commit), ObjectFormat::Sha1).unwrap();
+        let selected = select_record(&bytes, &tag(&commit, &tag_oid), ObjectFormat::Sha1).unwrap();
         assert_eq!(selected.object, tag_oid);
     }
 
@@ -194,11 +211,16 @@ mod tests {
         let commit = "a".repeat(40);
         let tag_oid = "b".repeat(40);
         let child = record(b"refs/tags/v1/child", b"tag", &tag_oid, Some(&commit));
-        assert_eq!(select_record(&child, &tag(&commit), ObjectFormat::Sha1).unwrap_err().code, ErrorCode::RepositoryChanged);
+        assert_eq!(select_record(&child, &tag(&commit, &tag_oid), ObjectFormat::Sha1).unwrap_err().code, ErrorCode::RepositoryChanged);
+        // A lightweight tag stores the commit directly and is a valid record.
         let light = record(b"refs/tags/v1", b"commit", &commit, None);
-        assert_eq!(select_record(&light, &tag(&commit), ObjectFormat::Sha1).unwrap_err().code, ErrorCode::InvalidRef);
+        assert!(!select_record(&light, &tag(&commit, &commit), ObjectFormat::Sha1).unwrap().annotated);
+        let moved_light = record(b"refs/tags/v1", b"commit", &tag_oid, None);
+        assert_eq!(select_record(&moved_light, &tag(&commit, &commit), ObjectFormat::Sha1).unwrap_err().code, ErrorCode::RepositoryChanged);
         let moved = record(b"refs/tags/v1", b"tag", &tag_oid, Some(&"c".repeat(40)));
-        assert_eq!(select_record(&moved, &tag(&commit), ObjectFormat::Sha1).unwrap_err().code, ErrorCode::RepositoryChanged);
+        assert_eq!(select_record(&moved, &tag(&commit, &tag_oid), ObjectFormat::Sha1).unwrap_err().code, ErrorCode::RepositoryChanged);
+        let reannotated = record(b"refs/tags/v1", b"tag", &"d".repeat(40), Some(&commit));
+        assert_eq!(select_record(&reannotated, &tag(&commit, &tag_oid), ObjectFormat::Sha1).unwrap_err().code, ErrorCode::RepositoryChanged);
     }
 
     #[test]

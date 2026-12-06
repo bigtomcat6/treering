@@ -1,6 +1,7 @@
 use treering_core::{
     askpass::{AskpassBroker, AskpassGrant},
     notice::{Notice, Notifier},
+    types::SecretAnswer,
 };
 use std::{
     ffi::OsString,
@@ -52,7 +53,7 @@ fn real_helper_waits_past_five_seconds_for_manual_answer() {
     }
     let pending = broker.pending().expect("prompt is still waiting for its answer");
     assert_eq!(pending.prompt_id, "prompt_1");
-    assert!(broker.answer(&pending.prompt_id, Some("late-secret")).unwrap());
+    assert!(broker.answer(&pending.prompt_id, Some(SecretAnswer::new("late-secret".into()))).unwrap());
     let exit_deadline = Instant::now() + Duration::from_secs(5);
     loop {
         if child.try_wait().unwrap().is_some() { break; }

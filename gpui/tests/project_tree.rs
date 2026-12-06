@@ -9,12 +9,23 @@ mod app_state {
     pub use treering::app_state::*;
 }
 
+mod data {
+    pub use treering::data::*;
+}
+
 mod jobs {
     pub use treering::jobs::*;
 }
 
 mod view {
     pub use treering::view::*;
+}
+
+// The sidebar's search and alias editors reuse the shared text field. The
+// production mount resolves it as `crate::widgets`; this direct-include
+// harness needs the same module alias.
+mod widgets {
+    pub use treering::widgets::*;
 }
 
 #[path = "../src/features/project_tree/mod.rs"]

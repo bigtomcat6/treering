@@ -87,7 +87,15 @@ impl WatchGate {
         }
         self.muted_until = None;
         self.revision = self.revision.saturating_add(1);
-        Some((notifier, Notice::RepoChanged(self.revision)))
+        // Both identities are known here: the caller supplied the active
+        // repository binding and this gate owns the monotonic revision.
+        Some((
+            notifier,
+            Notice::RepoChanged {
+                repo_id: repo_id.to_string(),
+                revision: self.revision,
+            },
+        ))
     }
 }
 
@@ -241,13 +249,19 @@ mod tests {
         gate.unmute_after(t0, Duration::from_millis(1500));
         assert!(gate.fire("repo", t0 + Duration::from_millis(1400)).is_none());
         let (notifier, notice) = gate.fire("repo", t0 + Duration::from_millis(1600)).expect("fire after quiet period");
-        assert_eq!(notice, Notice::RepoChanged(1));
+        assert_eq!(notice, Notice::RepoChanged { repo_id: "repo".into(), revision: 1 });
         notifier(notice);
         let (notifier, notice) = gate.fire("repo", t0 + Duration::from_millis(1700)).expect("second fire");
-        assert_eq!(notice, Notice::RepoChanged(2));
+        assert_eq!(notice, Notice::RepoChanged { repo_id: "repo".into(), revision: 2 });
         notifier(notice);
         gate.activate(None);
         assert!(gate.fire("repo", t0 + Duration::from_millis(1800)).is_none());
-        assert_eq!(*seen.lock().unwrap(), vec![Notice::RepoChanged(1), Notice::RepoChanged(2)]);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![
+                Notice::RepoChanged { repo_id: "repo".into(), revision: 1 },
+                Notice::RepoChanged { repo_id: "repo".into(), revision: 2 },
+            ]
+        );
     }
 }

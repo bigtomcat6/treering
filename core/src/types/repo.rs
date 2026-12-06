@@ -217,6 +217,228 @@ impl Default for RepoState {
     }
 }
 
+/// The per-repository view fields owned by the desktop view-state feature.
+/// These are runtime projections of the existing `RepoState` shape, not a new
+/// wire schema: they are stored in the existing typed fields and the opaque
+/// `view` map.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SavedFilterMode {
+    #[default]
+    All,
+    Head,
+    Branches,
+}
+
+/// A branch filter saved losslessly. `refs` are full raw ref names as bytes;
+/// the store encodes them as hex so non-UTF-8 Git refs round-trip exactly.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SavedBranchFilter {
+    pub mode: SavedFilterMode,
+    pub refs: Vec<Vec<u8>>,
+    pub globs: Vec<String>,
+}
+
+/// Graph column widths in points, stored as safe integers in the view map.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ViewColumnWidths {
+    pub author: u16,
+    pub date: u16,
+    pub hash: u16,
+}
+
+impl Default for ViewColumnWidths {
+    fn default() -> Self {
+        Self { author: 150, date: 118, hash: 90 }
+    }
+}
+
+/// The complete T16-owned view projection of one repository.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedRepoView {
+    pub branch_filter: SavedBranchFilter,
+    pub columns: ViewColumnWidths,
+    pub file_view: FileViewType,
+    pub show_remote_branches: Override,
+    pub show_tags: Override,
+    pub show_stashes: Override,
+    pub only_follow_first_parent: Override,
+    pub commit_ordering: RepoCommitOrdering,
+    pub hidden_remotes: Vec<String>,
+}
+
+impl Default for SavedRepoView {
+    fn default() -> Self {
+        Self {
+            branch_filter: SavedBranchFilter::default(),
+            columns: ViewColumnWidths::default(),
+            file_view: FileViewType::Default,
+            show_remote_branches: Override::Default,
+            show_tags: Override::Default,
+            show_stashes: Override::Default,
+            only_follow_first_parent: Override::Default,
+            commit_ordering: RepoCommitOrdering::Default,
+            hidden_remotes: Vec::new(),
+        }
+    }
+}
+
+/// One sparse save of only T16-owned fields. Every `None` field is left exactly
+/// as the latest stored record has it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ViewStatePatch {
+    pub branch_filter: Option<SavedBranchFilter>,
+    pub columns: Option<ViewColumnWidths>,
+    pub file_view: Option<FileViewType>,
+    pub show_remote_branches: Option<Override>,
+    pub show_tags: Option<Override>,
+    pub show_stashes: Option<Override>,
+    pub only_follow_first_parent: Option<Override>,
+    pub commit_ordering: Option<RepoCommitOrdering>,
+    pub hidden_remotes: Option<Vec<String>>,
+}
+
+impl ViewStatePatch {
+    /// Merge a newer patch over this one. Later edits to the same field win.
+    pub fn merge(&mut self, other: ViewStatePatch) {
+        if other.branch_filter.is_some() { self.branch_filter = other.branch_filter; }
+        if other.columns.is_some() { self.columns = other.columns; }
+        if other.file_view.is_some() { self.file_view = other.file_view; }
+        if other.show_remote_branches.is_some() { self.show_remote_branches = other.show_remote_branches; }
+        if other.show_tags.is_some() { self.show_tags = other.show_tags; }
+        if other.show_stashes.is_some() { self.show_stashes = other.show_stashes; }
+        if other.only_follow_first_parent.is_some() { self.only_follow_first_parent = other.only_follow_first_parent; }
+        if other.commit_ordering.is_some() { self.commit_ordering = other.commit_ordering; }
+        if other.hidden_remotes.is_some() { self.hidden_remotes = other.hidden_remotes; }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.branch_filter.is_none() && self.columns.is_none() && self.file_view.is_none()
+            && self.show_remote_branches.is_none() && self.show_tags.is_none()
+            && self.show_stashes.is_none() && self.only_follow_first_parent.is_none()
+            && self.commit_ordering.is_none() && self.hidden_remotes.is_none()
+    }
+
+    /// Drop every field that `newer` also sets. A failed save uses this to
+    /// retry only the fields no later edit replaced, so an older value can
+    /// never overwrite a newer one.
+    pub fn remove_fields_set_by(&mut self, newer: &ViewStatePatch) {
+        if newer.branch_filter.is_some() { self.branch_filter = None; }
+        if newer.columns.is_some() { self.columns = None; }
+        if newer.file_view.is_some() { self.file_view = None; }
+        if newer.show_remote_branches.is_some() { self.show_remote_branches = None; }
+        if newer.show_tags.is_some() { self.show_tags = None; }
+        if newer.show_stashes.is_some() { self.show_stashes = None; }
+        if newer.only_follow_first_parent.is_some() { self.only_follow_first_parent = None; }
+        if newer.commit_ordering.is_some() { self.commit_ordering = None; }
+        if newer.hidden_remotes.is_some() { self.hidden_remotes = None; }
+    }
+}
+
+fn override_value(value: Override, base: bool) -> bool {
+    match value { Override::Default => base, Override::Enabled => true, Override::Disabled => false }
+}
+
+impl SavedRepoView {
+    /// The effective graph options for this repository over the global
+    /// preferences, exactly like `settings::graph_options` but without
+    /// rebuilding a `RepoState`.
+    pub fn graph_options(&self, preferences: &Preferences) -> GraphOptions {
+        let mut options = preferences.graph_options();
+        options.order = match self.commit_ordering {
+            RepoCommitOrdering::Default => options.order,
+            RepoCommitOrdering::Date => GraphOrder::Date,
+            RepoCommitOrdering::AuthorDate => GraphOrder::AuthorDate,
+            RepoCommitOrdering::Topo => GraphOrder::Topo,
+        };
+        options.first_parent = override_value(self.only_follow_first_parent, options.first_parent);
+        options.show_remote_branches = override_value(self.show_remote_branches, options.show_remote_branches);
+        options.show_tags = override_value(self.show_tags, options.show_tags);
+        options.show_stashes = override_value(self.show_stashes, options.show_stashes);
+        options.hidden_remotes.clone_from(&self.hidden_remotes);
+        options
+    }
+
+    /// Apply the repository's stored overrides onto already-resolved base
+    /// options. This is the same precedence `settings::graph_options` uses: an
+    /// explicit repository override wins over the global preference.
+    pub fn apply_to_options(&self, options: &mut GraphOptions) {
+        options.order = match self.commit_ordering {
+            RepoCommitOrdering::Default => options.order,
+            RepoCommitOrdering::Date => GraphOrder::Date,
+            RepoCommitOrdering::AuthorDate => GraphOrder::AuthorDate,
+            RepoCommitOrdering::Topo => GraphOrder::Topo,
+        };
+        options.first_parent = override_value(self.only_follow_first_parent, options.first_parent);
+        options.show_remote_branches = override_value(self.show_remote_branches, options.show_remote_branches);
+        options.show_tags = override_value(self.show_tags, options.show_tags);
+        options.show_stashes = override_value(self.show_stashes, options.show_stashes);
+        options.hidden_remotes.clone_from(&self.hidden_remotes);
+    }
+
+    /// Apply a pending edit over a restored view. Every absent patch field
+    /// keeps the restored value, so a reopen never reverts another field.
+    pub fn apply_patch(&mut self, patch: &ViewStatePatch) {
+        if let Some(filter) = &patch.branch_filter { self.branch_filter = filter.clone(); }
+        if let Some(columns) = patch.columns { self.columns = columns; }
+        if let Some(file_view) = patch.file_view { self.file_view = file_view; }
+        if let Some(value) = patch.show_remote_branches { self.show_remote_branches = value; }
+        if let Some(value) = patch.show_tags { self.show_tags = value; }
+        if let Some(value) = patch.show_stashes { self.show_stashes = value; }
+        if let Some(value) = patch.only_follow_first_parent { self.only_follow_first_parent = value; }
+        if let Some(value) = patch.commit_ordering { self.commit_ordering = value; }
+        if let Some(value) = &patch.hidden_remotes { self.hidden_remotes = value.clone(); }
+    }
+}
+
+/// An opaque, T16-only save capability captured by one live view restore. The
+/// caller cannot choose a key, path or repository: the handle binds the
+/// originating service instance, the exact data-directory store and the raw
+/// root identity read at capture time. It may finish a pending view-only save
+/// after the page switched to another repository, but only while the same
+/// service still owns the writer lease and the captured root is unchanged.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RepoViewSaveHandle {
+    pub(crate) service: u64,
+    pub(crate) store: std::path::PathBuf,
+    pub(crate) root: std::path::PathBuf,
+    pub(crate) key: String,
+    pub(crate) identity: (u64, u64),
+}
+
+impl RepoViewSaveHandle {
+    /// Opaque identity with inert values, for tests that exercise the view
+    /// controller without a live core service. Production cannot construct a
+    /// usable handle from these fields.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn for_test() -> Self {
+        Self {
+            service: 0,
+            store: std::path::PathBuf::new(),
+            root: std::path::PathBuf::new(),
+            key: String::new(),
+            identity: (0, 0),
+        }
+    }
+}
+
+/// One restore reply: the saved view projection, decode warnings and, in a
+/// writable window, the opaque handle future saves must use.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RepoViewResult {
+    pub view: SavedRepoView,
+    pub warnings: Vec<Warning>,
+    pub handle: Option<RepoViewSaveHandle>,
+}
+
+/// One sparse save of T16-owned fields through a captured handle. Every absent
+/// patch field keeps its latest stored value.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UpdateRepoViewRequest {
+    pub request_id: String,
+    pub handle: RepoViewSaveHandle,
+    pub patch: ViewStatePatch,
+}
+
 strict_request! {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct GetRepoStateRequest "GetRepoStateRequest" {

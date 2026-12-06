@@ -13,4 +13,13 @@ pub mod graph;
 pub mod jobs;
 pub mod mounts;
 pub mod perf_trace;
+pub mod session;
+pub mod text;
 pub mod view;
+pub mod widgets;
+
+/// T16's repository view persistence model. It is not a mounted panel: the
+/// graph, details and find hooks reach it only through `AppState`, which owns
+/// the per-window instance and the serialized save worker.
+#[path = "features/view_state/mod.rs"]
+pub(crate) mod view_state;

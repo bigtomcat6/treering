@@ -66,6 +66,48 @@ fn error_code<T>(result: Result<T, treering_core::types::AppError>) -> ErrorCode
     result.err().expect("expected an error").code
 }
 
+#[test]
+fn browse_project_lease_cannot_persist_expansion() {
+    use treering_core::types::{TreeStateChange, UpdateProjectTreeStateRequest};
+
+    let fixture = Fixture::with_project(TestRepo::empty());
+    let path = fixture.data.root.join("private/project-tree.json");
+    let before = fs::read(&path).unwrap();
+    let browse = Service::new(Runner::new(), env());
+    browse.bind_project_tree_paths_read_only(path.clone(), fixture.data.root.join("private/projects.json")).unwrap();
+    let lease = browse.begin_project_operation().unwrap();
+    let list = browse.list_projects(&lease, None).unwrap();
+    assert!(list.list.projects[0].expanded);
+    let result = browse.update_project_tree_state(&lease, &UpdateProjectTreeStateRequest {
+        request_id: "browse-expand".into(),
+        project_id: list.list.projects[0].project_id.clone(),
+        change: TreeStateChange::Expanded { expanded: false },
+    });
+    assert_eq!(fs::read(&path).unwrap(), before, "the browse lease must not replace the writer's file");
+    assert_eq!(error_code(result), ErrorCode::PermissionDenied);
+    assert!(browse.list_projects(&lease, None).unwrap().list.projects[0].expanded);
+}
+
+#[test]
+fn browse_scan_honours_the_job_token_without_saving() {
+    use treering_core::{exec::CancelToken, git::ReadCancellation};
+
+    let fixture = Fixture::with_project(TestRepo::empty());
+    let path = fixture.data.root.join("private/project-tree.json");
+    let before = fs::read(&path).unwrap();
+    let browse = Service::new(Runner::new(), env());
+    browse.bind_project_tree_paths_read_only(path.clone(), fixture.data.root.join("private/projects.json")).unwrap();
+    let snapshot = browse.read_only_snapshot(None).unwrap();
+    let project_id = &snapshot.list.projects[0].project_id;
+    let token = CancelToken::new();
+    let cancel = ReadCancellation::from(token.clone());
+    token.cancel();
+    let snapshot = browse.read_only_scan(project_id, &cancel).unwrap();
+    assert_eq!(snapshot.list.projects[0].scan.state, ScanState::Cancelled);
+    assert_eq!(snapshot.list.projects[0].scan.reason, Some(ScanReason::Cancelled));
+    assert_eq!(fs::read(path).unwrap(), before);
+}
+
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }

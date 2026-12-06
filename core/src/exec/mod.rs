@@ -11,6 +11,13 @@ impl CancelToken {
     pub fn is_cancelled(&self) -> bool { self.0.load(std::sync::atomic::Ordering::SeqCst) }
 }
 
+pub(crate) fn check_read_cancel(cancel:Option<&CancelToken>)->Result<(),crate::types::AppError> {
+    if cancel.is_some_and(CancelToken::is_cancelled) {
+        return Err(crate::session::error(crate::types::ErrorCode::Cancelled,"读取已取消"));
+    }
+    Ok(())
+}
+
 /// Limits one action process. `local()` matches the SP1 defaults.
 #[derive(Clone, Copy)]
 pub struct OpPolicy { pub timeout: std::time::Duration, pub stdout_cap: usize, pub stderr_cap: usize }
@@ -51,6 +58,10 @@ struct OpState {
     after_reap:Mutex<Option<Box<dyn FnOnce()+Send>>>,
     #[cfg(test)]
     shutdown_signals:Mutex<Vec<u32>>,
+    // Test seam: records groups that reached the post-exit SIGTERM branch, so
+    // the clean-exit test can assert "no grace" without a wall-clock bound.
+    #[cfg(test)]
+    grace_signals:Mutex<Vec<u32>>,
 }
 
 /// Single-slot executor for user-environment actions. One process at a time;
@@ -248,6 +259,8 @@ impl OpRunner {
             // member needs nothing — even if a pipe is still open because a
             // descendant left the group, no group signal could reach it.
             if term_at.is_none()&&status.is_some()&&alive&&now.duration_since(exited)>=Duration::from_millis(200) {
+                #[cfg(test)]
+                self.state.grace_signals.lock().unwrap_or_else(|p|p.into_inner()).push(pid);
                 let _=sys::kill_group(pid,Signal::Term);
                 term_at=Some(now);
             }
@@ -508,11 +521,16 @@ mod tests {
     fn clean_exit_without_descendants_does_not_wait_for_a_grace() {
         // The 2 s grace and 200 ms drain must only apply to a group that still
         // has a signalable member; an ordinary command must return at once.
+        // A wall-clock bound (150 ms here) is flaky on loaded macOS runners:
+        // spawn, pipe readers and scheduling add jitter that can push an
+        // innocent run past the limit, so assert the observable property
+        // directly instead — the supervisor never entered the post-exit
+        // SIGTERM branch.
         let t=TestRepo::empty();
-        let started=Instant::now();
-        let out=OpRunner::new().run(Path::new("/bin/sh"),&t.root,&sh("exit 0".into()),&env(&t),b"",policy(),&CancelToken::new()).unwrap();
+        let runner=OpRunner::new();
+        let out=runner.run(Path::new("/bin/sh"),&t.root,&sh("exit 0".into()),&env(&t),b"",policy(),&CancelToken::new()).unwrap();
         assert_eq!(out.status,0);
-        assert!(started.elapsed()<Duration::from_millis(150),"a finished group must not be given a termination grace");
+        assert!(runner.state.grace_signals.lock().unwrap_or_else(|p|p.into_inner()).is_empty(),"a finished group must not be given a termination grace");
     }
 
     #[test]

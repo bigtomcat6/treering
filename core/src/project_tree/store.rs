@@ -35,6 +35,8 @@ static IDS: AtomicU64 = AtomicU64::new(0);
 static NONCES: AtomicU64 = AtomicU64::new(0);
 
 fn storage() -> AppError { AppError::new("", ErrorCode::StorageFailed, "项目树存储不可用。", true) }
+fn read_only() -> AppError { AppError::new("", ErrorCode::PermissionDenied, "The project list is read-only in this window.", false) }
+fn replaced() -> AppError { AppError::new("", ErrorCode::StaleRequest, "The saved project list changed while being read. Select Refresh to try again.", true) }
 fn committed_storage() -> AppError { AppError::new("", ErrorCode::StorageFailed, "项目树已提交，但存储身份异常；请重试项目树列表。", true) }
 fn limit() -> AppError { AppError::new("", ErrorCode::OutputLimit, "项目树存储超过上限。", true) }
 fn invalid() -> AppError { AppError::new("", ErrorCode::InvalidRequest, "项目树存储内容无效。", false) }
@@ -122,6 +124,7 @@ pub struct ProjectTreeStore {
     path: PathBuf,
     source: Option<Identity>,
     unavailable: bool,
+    read_only: bool,
     committed: bool,
     migration_source: MigrationSource,
     migration_records: Vec<MigrationRecord>,
@@ -139,14 +142,40 @@ impl ProjectTreeStore {
     }
 
     pub fn load_new(path: PathBuf) -> Result<Option<Self>, AppError> {
-        let directory = prepare_directory(&path)?;
-        let Some(loaded) = load_document(&path, &directory)? else { return Ok(None); };
+        Self::load_with(path, true)
+    }
+
+    /// Read an existing store for a browse-only window. This never creates the
+    /// data directory, chmods the store or quarantines invalid bytes: the
+    /// writer-only paths above own those side effects.
+    pub fn load_new_read_only(path: PathBuf) -> Result<Option<Self>, AppError> {
+        Self::load_with(path, false)
+    }
+
+    fn load_with(path: PathBuf, normalize_permissions: bool) -> Result<Option<Self>, AppError> {
+        let directory = if normalize_permissions {
+            prepare_directory(&path)?
+        } else {
+            prepare_directory_read_only(&path)?
+        };
+        let mut loaded = load_document_with(&path, &directory, normalize_permissions);
+        if !normalize_permissions {
+            for _ in 0..2 {
+                if !matches!(&loaded, Err(error) if error.code == ErrorCode::StaleRequest) { break; }
+                loaded = load_document_with(&path, &directory, false);
+                if matches!(loaded, Ok(None)) { return Err(storage()); }
+            }
+        }
+        let Some(loaded) = loaded? else {
+            return Ok(None);
+        };
         let projects = assign_ids(loaded.projects, None)?;
         Ok(Some(Self {
             directory,
             path,
             source: Some(loaded.source),
             unavailable: false,
+            read_only: !normalize_permissions,
             committed: false,
             migration_source: loaded.migration_source,
             migration_records: loaded.records,
@@ -210,6 +239,7 @@ impl ProjectTreeStore {
             path,
             source: None,
             unavailable: false,
+            read_only: false,
             committed: false,
             migration_source: source,
             migration_records: records,
@@ -228,11 +258,12 @@ impl ProjectTreeStore {
     }
 
     pub fn recover(&mut self) -> Result<(), AppError> {
+        if self.read_only { return Err(read_only()); }
         self.unavailable = true;
         self.committed = false;
         let path = self.path.clone();
         let directory = prepare_directory(&path)?;
-        let Some(loaded) = load_document(&path, &directory)? else { return Err(storage()); };
+        let Some(loaded) = load_document_with(&path, &directory, true)? else { return Err(storage()); };
         let projects = assign_ids(loaded.projects, Some(&self.projects))?;
         let warnings = self.warnings.clone();
         #[cfg(debug_assertions)]
@@ -244,6 +275,7 @@ impl ProjectTreeStore {
             path,
             source: Some(loaded.source),
             unavailable: false,
+            read_only: false,
             committed: false,
             migration_source: loaded.migration_source,
             migration_records: loaded.records,
@@ -261,7 +293,7 @@ impl ProjectTreeStore {
     pub fn migration_source(&self) -> MigrationSource { self.migration_source }
     pub fn migration_entries(&self) -> &[MigrationRecord] { &self.migration_records }
     pub fn warnings(&self) -> &[Warning] { &self.warnings }
-    pub fn write_blocked(&self) -> bool { self.unavailable }
+    pub fn write_blocked(&self) -> bool { self.read_only || self.unavailable }
     pub fn last_write_committed(&self) -> bool { self.committed }
 
     pub fn project(&self, id: &str) -> Result<&ProjectState, AppError> {
@@ -384,6 +416,7 @@ impl ProjectTreeStore {
 
     fn begin_write(&mut self) -> Result<(), AppError> {
         self.committed = false;
+        if self.read_only { return Err(read_only()); }
         self.ready()
     }
 
@@ -642,6 +675,14 @@ fn validate_path(path: &Path) -> Result<(), AppError> {
 }
 
 fn prepare_directory(path: &Path) -> Result<File, AppError> {
+    prepare_directory_with(path, true)
+}
+
+fn prepare_directory_read_only(path: &Path) -> Result<File, AppError> {
+    prepare_directory_with(path, false)
+}
+
+fn prepare_directory_with(path: &Path, normalize_permissions: bool) -> Result<File, AppError> {
     validate_path(path)?;
     let parent = path.parent().filter(|parent| !parent.as_os_str().is_empty()).ok_or_else(storage)?;
     path.file_name().ok_or_else(storage)?;
@@ -649,7 +690,11 @@ fn prepare_directory(path: &Path) -> Result<File, AppError> {
     match fs::symlink_metadata(parent) {
         Ok(metadata) if metadata.is_dir() => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            fs::DirBuilder::new().mode(0o700).create(parent).map_err(|_| storage())?
+            if normalize_permissions {
+                fs::DirBuilder::new().mode(0o700).create(parent).map_err(|_| storage())?;
+            } else {
+                return Err(storage());
+            }
         }
         _ => return Err(storage()),
     }
@@ -664,17 +709,19 @@ fn prepare_directory(path: &Path) -> Result<File, AppError> {
     let metadata = directory.metadata().map_err(|_| storage())?;
     if !metadata.is_dir() || identity(&metadata) != expected { return Err(storage()); }
     parent_valid(&directory, parent).map_err(|_| storage())?;
-    #[cfg(debug_assertions)]
-    {
-        use test_support::Stage;
-        test_support::checkpoint(Stage::DirPermissions, parent);
+    if normalize_permissions {
+        #[cfg(debug_assertions)]
+        {
+            use test_support::Stage;
+            test_support::checkpoint(Stage::DirPermissions, parent);
+        }
+        directory.set_permissions(fs::Permissions::from_mode(0o700)).map_err(|_| storage())?;
+        parent_valid(&directory, parent).map_err(|_| storage())?;
     }
-    directory.set_permissions(fs::Permissions::from_mode(0o700)).map_err(|_| storage())?;
-    parent_valid(&directory, parent).map_err(|_| storage())?;
     Ok(directory)
 }
 
-fn load_document(path: &Path, directory: &File) -> Result<Option<Loaded>, AppError> {
+fn load_document_with(path: &Path, directory: &File, normalize_permissions: bool) -> Result<Option<Loaded>, AppError> {
     let check_parent = || parent_valid(directory, path.parent().unwrap()).map_err(|_| storage());
     check_parent()?;
     #[cfg(debug_assertions)]
@@ -691,6 +738,23 @@ fn load_document(path: &Path, directory: &File) -> Result<Option<Loaded>, AppErr
         }
         Err(_) => return Err(storage()),
     };
+    let check_file = |file: &File| {
+        if normalize_permissions {
+            return file_valid(file, path, expected).map_err(|_| storage());
+        }
+        let metadata = file.metadata().map_err(|_| storage())?;
+        let opened = identity(&metadata);
+        let current = source_identity(path).map_err(|_| storage())?.ok_or_else(storage)?;
+        if !metadata.is_file() { return Err(storage()); }
+        if opened == expected && current == expected { return Ok(()); }
+        check_parent()?;
+        // A regular file replaced the original inode under the same directory.
+        // Anything else (including disappearance or an unsafe path) is not a retry.
+        if current.dev == expected.dev && current != expected && (opened == expected || opened == current) {
+            return Err(replaced());
+        }
+        Err(storage())
+    };
     check_parent()?;
     let file = OpenOptions::new().read(true).custom_flags(NOFOLLOW | NONBLOCK).open(path)
         .map_err(|_| storage())?;
@@ -701,18 +765,20 @@ fn load_document(path: &Path, directory: &File) -> Result<Option<Loaded>, AppErr
         test_support::checkpoint(Stage::FileOpened, path);
     }
     check_parent()?;
-    file_valid(&file, path, expected).map_err(|_| storage())?;
+    check_file(&file)?;
     check_parent()?;
-    #[cfg(debug_assertions)]
-    {
-        use test_support::Stage;
-        test_support::checkpoint(Stage::FilePermissions, path);
+    if normalize_permissions {
+        #[cfg(debug_assertions)]
+        {
+            use test_support::Stage;
+            test_support::checkpoint(Stage::FilePermissions, path);
+        }
+        check_parent()?;
+        file.set_permissions(fs::Permissions::from_mode(0o600)).map_err(|_| storage())?;
+        check_parent()?;
+        file_valid(&file, path, expected).map_err(|_| storage())?;
+        check_parent()?;
     }
-    check_parent()?;
-    file.set_permissions(fs::Permissions::from_mode(0o600)).map_err(|_| storage())?;
-    check_parent()?;
-    file_valid(&file, path, expected).map_err(|_| storage())?;
-    check_parent()?;
     #[cfg(debug_assertions)]
     {
         use test_support::Stage;
@@ -728,7 +794,7 @@ fn load_document(path: &Path, directory: &File) -> Result<Option<Loaded>, AppErr
         test_support::checkpoint(Stage::AfterRead, path);
     }
     check_parent()?;
-    file_valid(&file, path, expected).map_err(|_| storage())?;
+    check_file(&file)?;
     check_parent()?;
     if injected("read") { return Err(storage()); }
     if bytes.len() > FILE_BYTES { return Err(limit()); }

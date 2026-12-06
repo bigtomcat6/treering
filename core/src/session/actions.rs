@@ -21,7 +21,7 @@ impl std::fmt::Debug for ActionLease {
     }
 }
 pub(crate) struct ActionSlot { pub(crate) request_id: String, pub(crate) cancel: CancelToken, pub(crate) slot: u64 }
-pub(crate) struct TagDetailsLease { pub(crate) epoch: u64, history_generation: u64 }
+pub(crate) struct TagDetailsLease { pub(crate) epoch: u64, history_generation: u64, graph_generation: u64, query_id: String }
 
 #[derive(Clone, Debug)]
 /// A reference bound to the query snapshot. `oid` is the peeled commit the
@@ -70,7 +70,7 @@ pub enum ResolvedAction {
     CheckoutCommit { oid: String },
     CherryPick { oid: String, parent_index: Option<u8>, record_origin: bool, no_commit: bool },
     Revert { oid: String, parent_index: Option<u8> },
-    DropCommit { oid: String },
+    DropCommit { oid: String, head: HeadState },
     ResetBranch { oid: String, mode: ResetMode, head: HeadState },
     AddTag { name: String, target_oid: String, tag_type: TagType, message: String, force: bool, push_to_remote: Option<String>, skip_remote_check: bool, destination: Option<ReplacementDestination> },
     DeleteTag { r#ref: ResolvedRef, delete_on_remote: Option<String> },
@@ -79,7 +79,7 @@ pub enum ResolvedAction {
     StashPop { stash: ResolvedStash, reinstate_index: bool },
     StashDrop { stash: ResolvedStash },
     StashBranch { stash: ResolvedStash, branch_name: String },
-    ResetUncommitted { mode: UncommittedResetMode },
+    ResetUncommitted { mode: UncommittedResetMode, head: HeadState },
     CleanUntracked { directories: bool },
     ResetFileToRevision { commit_oid: String, path: Vec<u8> },
     Fetch { remote: Option<String>, prune: bool, prune_tags: bool },
@@ -168,8 +168,10 @@ fn resolve_stash(q: &ActionQuery, stash_id: &str) -> Result<ResolvedStash, AppEr
 
 /// Resolves a details file to the real commit and right-hand path Git must
 /// check out. Worktree comparisons and deletions have no right-hand revision.
-fn reset_file(session: &Session, req: &RunActionRequest, details_id: &str, file_id: &str) -> Result<ResolvedAction, AppError> {
-    let (_, target, bound, _) = session.bound_file(&req.repo_id, &req.query_id, details_id, file_id)?;
+/// The returned repository, target commit and raw path are the complete
+/// binding; callers must re-resolve through this same function before writing.
+pub(crate) fn preview_file_reset(session: &Session, repo_id: &str, query_id: &str, details_id: &str, file_id: &str) -> Result<(Repo, String, Vec<u8>), AppError> {
+    let (repo, target, bound, _) = session.bound_file(repo_id, query_id, details_id, file_id)?;
     match target {
         ResolvedChangeTarget::Commit { .. } | ResolvedChangeTarget::Stash { .. } => {}
         ResolvedChangeTarget::Uncommitted { .. } => return Err(error(ErrorCode::InvalidRequest, "未提交改动不能重置文件")),
@@ -182,7 +184,12 @@ fn reset_file(session: &Session, req: &RunActionRequest, details_id: &str, file_
     };
     let ComparisonTo::Commit { oid } = comparison.to;
     let to = change.to.ok_or_else(|| error(ErrorCode::InvalidRequest, "删除的文件不能重置到该版本"))?;
-    Ok(ResolvedAction::ResetFileToRevision { commit_oid: oid, path: to.path })
+    Ok((repo, oid, to.path))
+}
+
+fn reset_file(session: &Session, req: &RunActionRequest, details_id: &str, file_id: &str) -> Result<ResolvedAction, AppError> {
+    let (_, commit_oid, path) = preview_file_reset(session, &req.repo_id, &req.query_id, details_id, file_id)?;
+    Ok(ResolvedAction::ResetFileToRevision { commit_oid, path })
 }
 
 impl Session {
@@ -263,25 +270,37 @@ impl Session {
 
     /// Captures the read generations a tag-details call must still match when
     /// it finishes, so a refresh that publishes meanwhile cannot leak stale
-    /// details.
+    /// details. A graph query tag is bound by that query's generation too.
     pub(crate) fn begin_tag_details(&self, req: &TagDetailsRequest) -> Result<(TagDetailsLease, crate::git::Repo, ResolvedRef), AppError> {
         self.live()?;
         id(&req.request_id, 64)?;
         let repo = self.repo_binding(&req.repo_id)?;
-        let tag = self.resolve_ref(&req.repo_id, &req.query_id, &req.ref_id)?;
+        let (tag, graph_generation) = if req.query_id.starts_with("graph_") {
+            let q = self.graph.query.as_ref().filter(|q| q.result.query_id == req.query_id)
+                .ok_or_else(|| error(ErrorCode::StaleSession, "Query identifier is no longer active"))?;
+            (resolve_native(&ActionQuery::Graph(q), &req.ref_id)?, self.graph.generation)
+        } else {
+            (self.resolve_ref(&req.repo_id, &req.query_id, &req.ref_id)?, 0)
+        };
         // Refresh keeps the old query binding until publication but advances the
         // history generation immediately. Accepting that old binding would let a
         // tag read capture the new generation and finish after the refresh
         // publishes, leaking details for the replaced snapshot.
         if self.history_pending.is_some() { return Err(error(ErrorCode::Busy, "History is loading")); }
         if tag.kind != RefType::Tag { return Err(error(ErrorCode::InvalidRef, "引用不是标签")); }
-        Ok((TagDetailsLease { epoch: self.epoch, history_generation: self.history_generation }, repo, tag))
+        Ok((TagDetailsLease { epoch: self.epoch, history_generation: self.history_generation, graph_generation, query_id: req.query_id.clone() }, repo, tag))
     }
 
     pub(crate) fn check_tag_details(&self, lease: &TagDetailsLease) -> Result<(), AppError> {
         self.live()?;
         if self.epoch != lease.epoch || self.history_generation != lease.history_generation {
             return Err(error(ErrorCode::StaleRequest, "标签详情属于旧仓库状态"));
+        }
+        if lease.graph_generation != 0 {
+            if !self.graph.query.as_ref().is_some_and(|q| q.result.query_id == lease.query_id
+                && self.graph.generation == lease.graph_generation) {
+                return Err(error(ErrorCode::StaleRequest, "标签详情属于旧图快照"));
+            }
         }
         Ok(())
     }
@@ -329,7 +348,7 @@ impl Session {
                 oid: displayed(q, &repo, oid)?, parent_index: *parent_index, record_origin: *record_origin, no_commit: *no_commit,
             },
             Action::Revert { oid, parent_index } => ResolvedAction::Revert { oid: displayed(q, &repo, oid)?, parent_index: *parent_index },
-            Action::DropCommit { oid } => ResolvedAction::DropCommit { oid: displayed(q, &repo, oid)? },
+            Action::DropCommit { oid } => ResolvedAction::DropCommit { oid: displayed(q, &repo, oid)?, head: q.snapshot().head.clone() },
             Action::ResetBranch { oid, mode } => ResolvedAction::ResetBranch {
                 oid: displayed(q, &repo, oid)?, mode: *mode, head: q.snapshot().head.clone(),
             },
@@ -362,7 +381,7 @@ impl Session {
             Action::StashBranch { stash_id, branch_name } => {
                 ResolvedAction::StashBranch { stash: resolve_stash(&q, stash_id)?, branch_name: branch_name.clone() }
             }
-            Action::ResetUncommitted { mode } => ResolvedAction::ResetUncommitted { mode: *mode },
+            Action::ResetUncommitted { mode } => ResolvedAction::ResetUncommitted { mode: *mode, head: q.snapshot().head.clone() },
             Action::CleanUntracked { directories } => ResolvedAction::CleanUntracked { directories: *directories },
             Action::ResetFileToRevision { details_id, file_id } => {
                 if !matches!(q, ActionQuery::Graph(_)) { return Err(error(ErrorCode::InvalidRequest, "detailsId/fileId 只在图查询中有效")); }

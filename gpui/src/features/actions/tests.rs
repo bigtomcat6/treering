@@ -268,7 +268,7 @@ impl Harness {
         ContextTarget {
             repo_epoch,
             graph_revision,
-            commit_oid: oid.to_owned(),
+            target: crate::app_state::RowTarget::Commit { oid: oid.to_owned() },
             raw_ref: None,
             position: point(px(10.0), px(10.0)),
         }
@@ -394,6 +394,10 @@ fn commit_and_ref_menus_use_only_the_approved_first_batch(cx: &mut TestAppContex
             copy::MENU_CHERRY_PICK,
             copy::MENU_REVERT,
             copy::MENU_RESET,
+            copy::MENU_DROP_COMMIT,
+            copy::MENU_COPY_COMMIT_HASH,
+            copy::MENU_COPY_SHORT_HASH,
+            copy::MENU_COPY_SUBJECT,
         ]
     );
 
@@ -412,6 +416,8 @@ fn commit_and_ref_menus_use_only_the_approved_first_batch(cx: &mut TestAppContex
             copy::MENU_DELETE,
             copy::MENU_MERGE,
             copy::MENU_REBASE,
+            copy::MENU_COPY_BRANCH_NAME,
+            copy::MENU_SELECT_IN_FILTER,
         ]
     );
 }
@@ -1137,6 +1143,7 @@ fn preview_preparation_never_requires_worktree_status(cx: &mut TestAppContext) {
             &fixture.repo,
             &options,
             &harness.commit_target(&head, cx),
+            None,
             None,
             Default::default(),
         )

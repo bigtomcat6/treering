@@ -363,7 +363,13 @@ pub struct BranchOption { pub ref_id: String, pub name: String, pub r#type: Bran
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct GitCommitNode {
     pub hash: String, pub parent_hashes: Vec<String>, pub author: String, pub email: String,
+    /// Escaped display form of the first commit-message line; safe for UI text.
     pub message: String,
+    /// Exact UTF-8 bytes of the first commit-message line when valid UTF-8;
+    /// `None` otherwise. `#[serde(skip)]` keeps the existing history wire shape
+    /// unchanged; clipboard copy reads this only from a locally produced result.
+    #[serde(skip)]
+    pub subject_utf8: Option<String>,
     #[serde(with = "safe_number")]
     pub date: i64,
     pub refs: Vec<GitRef>,

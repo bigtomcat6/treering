@@ -6,7 +6,7 @@ use crate::{exec::{CancelToken, OpOutput, OpPolicy, UserEnv}, git::{GitExec, Rep
 use crate::exec::OpRunner;
 
 mod branch;
-mod checks;
+pub(crate) mod checks;
 mod commit;
 mod merge;
 mod remote;
@@ -14,7 +14,7 @@ mod repo;
 mod stash;
 mod tag;
 
-pub use checks::{check_branch_name,check_tag_name,current_branch,has_staged_changes,head_commit,is_ancestor_of_head,parent_count,validate_new_name,verify_commit,verify_ref};
+pub use checks::{check_branch_name,check_tag_name,current_branch,has_merge_after,has_staged_changes,head_commit,is_ancestor_of_head,parent_count,validate_new_name,verify_commit,verify_ref};
 use crate::session::{ResolvedAction,ResolvedRef};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
@@ -93,6 +93,20 @@ fn step_message(out: &OpOutput) -> Option<String> {
     if out.stderr.is_empty() { lossy_message(&out.stdout) } else { lossy_message(&out.stderr) }
 }
 
+/// A step runs with the askpass grant only when the network environment carries
+/// the one marker [`UserEnv::with_askpass`] installs. The marker is never
+/// inherited from the process (it is not whitelisted), so no ordinary step can
+/// be misclassified.
+fn askpass_step(network: bool, env: &UserEnv) -> bool {
+    network && env.var("TREERING_ASKPASS").is_some_and(|value| value == "1")
+}
+
+/// Published instead of raw process text for an askpass-backed step. The step
+/// status, kind, target and internal `OpOutput` are retained for decisions;
+/// only the untrusted native text is withheld from the result.
+const WITHHELD_ASKPASS_DIAGNOSTIC: &str =
+    "Git 失败；已隐藏可能包含凭据信息的输出。请重试，或检查远程与凭据配置。";
+
 /// Runs one Git step with the action environment and the remaining budget.
 /// A step that never starts (budget already exhausted) is `cancelled` and does
 /// not count as a refresh reason.
@@ -120,6 +134,7 @@ fn step_with_env(ctx: &ActionCtx, env: &UserEnv, network: bool, kind: StepKind, 
     if ctx.cancel.is_cancelled() {
         return StepOutcome { step: ActionStep { step: kind, target, status: StepStatus::Cancelled, message: Some("已取消".into()) }, output: None, started: false };
     }
+    let credentials = askpass_step(network, env);
     let mut full = vec![OsString::from("--no-pager")];
     // `stash push` is the one fixed action that must keep Git's native pathspec
     // mode: it has no pathspec argument, and its internal `:/` cleanup must not
@@ -127,17 +142,29 @@ fn step_with_env(ctx: &ActionCtx, env: &UserEnv, network: bool, kind: StepKind, 
     if kind != StepKind::Stash {
         full.push(OsString::from("--literal-pathspecs"));
     }
+    // Replay and reset must use the original objects inspected by the strict
+    // preflight. Use the environment so Git children see the same graph too.
+    let original_objects = matches!(kind, StepKind::DropCommit | StepKind::Reset | StepKind::ResetFile)
+        .then(|| env.with_var("GIT_NO_REPLACE_OBJECTS", "1"));
+    let env = original_objects.as_ref().unwrap_or(env);
     full.extend(args.iter().cloned());
     let policy = step_policy(remaining, network);
     match ctx.ops.run_tracked(&ctx.git.path, &ctx.repo.root, &full, env, input, policy, ctx.cancel) {
         (Ok(out), _) => {
-            let (status, message) = if out.status == 0 { (StepStatus::Succeeded, None) } else { (StepStatus::Failed, step_message(&out)) };
+            let (status, message) = if out.status == 0 {
+                (StepStatus::Succeeded, None)
+            } else if credentials {
+                (StepStatus::Failed, Some(WITHHELD_ASKPASS_DIAGNOSTIC.to_owned()))
+            } else {
+                (StepStatus::Failed, step_message(&out))
+            };
             StepOutcome { step: ActionStep { step: kind, target, status, message }, output: Some(out), started: true }
         }
         (Err(e), spawned) => {
             let (status, message) = match e.code {
                 ErrorCode::Cancelled => (StepStatus::Cancelled, "已取消".to_owned()),
                 ErrorCode::Timeout => (StepStatus::Cancelled, "已超时".to_owned()),
+                _ if credentials => (StepStatus::Failed, WITHHELD_ASKPASS_DIAGNOSTIC.to_owned()),
                 _ => (StepStatus::Failed, e.message.clone()),
             };
             // Only a call that actually spawned a process may have changed the
@@ -193,10 +220,12 @@ pub fn execute(ctx: &ActionCtx, action: &ResolvedAction) -> Result<ActionResult,
 mod tests {
     use super::*;
     use crate::{
+        askpass::AskpassBroker,
         exec::{CancelToken, OpRunner},
         git::{discover_git, Budget, DiscoveryEnv},
         test_common::{git_binary, TestRepo},
     };
+    use std::path::PathBuf;
 
     #[test]
     fn network_steps_use_the_remaining_network_budget() {
@@ -327,6 +356,220 @@ mod tests {
         assert!(message.len() <= DIAGNOSTIC_BYTES);
         assert!(message.is_char_boundary(message.len()));
         assert_eq!(message.len(), DIAGNOSTIC_BYTES - 1);
+    }
+
+    fn action_ctx<'a>(
+        git: &'a GitExec,
+        env: &'a UserEnv,
+        network_env: &'a UserEnv,
+        ops: &'a OpRunner,
+        reads: &'a Runner,
+        repo: &'a Repo,
+        cancel: &'a CancelToken,
+        extras: &'a ActionExtras,
+    ) -> ActionCtx<'a> {
+        ActionCtx {
+            reads, ops, git, repo, env, network_env, cancel,
+            deadline: deadline(), write: WriteSettings::default(), extras,
+        }
+    }
+
+    fn failing_script(t: &TestRepo, body: &str) -> PathBuf {
+        t.executable(b"fixture-git", format!("#!/bin/sh\n{body}").as_bytes())
+    }
+
+    /// Native Git output from a step that ran with the askpass grant may quote
+    /// the credential prompt or an answer echoed by a failing remote. The step
+    /// keeps its status and the internal output used for decisions, but the
+    /// published step/result diagnostics must not carry that raw text.
+    #[test]
+    fn askpass_step_withholds_raw_native_output_from_the_result() {
+        let t = TestRepo::new(ObjectFormat::Sha1);
+        t.write(b"a", b"one\n");
+        t.commit("one");
+        let sentinel = "SENTINEL-STEP-RAW-OUTPUT";
+        let script = failing_script(&t, &format!("printf '%s\\n' '{sentinel}' >&2\nexit 1\n"));
+        let reads = Runner::new();
+        let env = UserEnv::for_test(&t.root, &t.root.join("gitconfig"), &git_binary());
+        let repo = t.repo(&reads, &GitExec { path: git_binary(), version: "fixture".into() });
+        let git = GitExec { path: script, version: "fixture".into() };
+        let ops = OpRunner::new();
+        let cancel = CancelToken::new();
+        let extras = ActionExtras::default();
+        let broker = AskpassBroker::start_in(&t.root, PathBuf::from("/usr/bin/true"), None).unwrap();
+        let grant = broker.grant("fixture-action").unwrap();
+        let network_env = env.with_askpass(&grant);
+        let ctx = action_ctx(&git, &env, &network_env, &ops, &reads, &repo, &cancel, &extras);
+        let outcome = net_step(&ctx, StepKind::Fetch, None, &[OsString::from("fetch")], &[]);
+        assert_eq!(outcome.step.status, StepStatus::Failed);
+        assert!(
+            outcome.output.as_ref().is_some_and(|out| String::from_utf8_lossy(&out.stderr).contains(sentinel)),
+            "the internal output must stay available to the action"
+        );
+        let message = outcome.step.message.as_deref().unwrap_or("");
+        assert!(!message.contains(sentinel), "the askpass step leaked raw output: {message}");
+        assert!(message.contains("凭据"), "the withheld message must explain why: {message}");
+        let result = finish(&[outcome]);
+        assert_eq!(result.status, ActionStatus::Failed);
+        let debug = format!("{result:?}");
+        assert!(!debug.contains(sentinel), "the result debug leaked raw output: {debug}");
+        drop(grant);
+        broker.shutdown();
+    }
+
+    /// The same failure without a credential grant keeps ordinary native
+    /// diagnostics, because no prompt or answer ever belonged to that process.
+    #[test]
+    fn non_askpass_step_keeps_safe_native_diagnostics() {
+        let t = TestRepo::new(ObjectFormat::Sha1);
+        t.write(b"a", b"one\n");
+        t.commit("one");
+        let sentinel = "SENTINEL-NON-ASKPASS";
+        let script = failing_script(&t, &format!("printf '%s\\n' '{sentinel}' >&2\nexit 1\n"));
+        let reads = Runner::new();
+        let env = UserEnv::for_test(&t.root, &t.root.join("gitconfig"), &git_binary());
+        let repo = t.repo(&reads, &GitExec { path: git_binary(), version: "fixture".into() });
+        let git = GitExec { path: script, version: "fixture".into() };
+        let ops = OpRunner::new();
+        let cancel = CancelToken::new();
+        let extras = ActionExtras::default();
+        let ctx = action_ctx(&git, &env, &env, &ops, &reads, &repo, &cancel, &extras);
+        let outcome = net_step(&ctx, StepKind::Fetch, None, &[OsString::from("fetch")], &[]);
+        assert_eq!(outcome.step.status, StepStatus::Failed);
+        let message = outcome.step.message.as_deref().unwrap_or("");
+        assert!(message.contains(sentinel), "a safe native diagnostic must stay visible: {message}");
+    }
+
+    /// A local step in the same network action never runs under the askpass
+    /// grant, so its ordinary native diagnostics stay visible.
+    #[test]
+    fn local_step_keeps_native_diagnostics_when_the_action_has_an_askpass_grant() {
+        let t = TestRepo::new(ObjectFormat::Sha1);
+        t.write(b"a", b"one\n");
+        t.commit("one");
+        let sentinel = "SENTINEL-LOCAL-STEP";
+        let script = failing_script(&t, &format!("printf '%s\\n' '{sentinel}' >&2\nexit 1\n"));
+        let reads = Runner::new();
+        let env = UserEnv::for_test(&t.root, &t.root.join("gitconfig"), &git_binary());
+        let repo = t.repo(&reads, &GitExec { path: git_binary(), version: "fixture".into() });
+        let git = GitExec { path: script, version: "fixture".into() };
+        let ops = OpRunner::new();
+        let cancel = CancelToken::new();
+        let extras = ActionExtras::default();
+        let broker = AskpassBroker::start_in(&t.root, PathBuf::from("/usr/bin/true"), None).unwrap();
+        let grant = broker.grant("fixture-action").unwrap();
+        let network_env = env.with_askpass(&grant);
+        let ctx = action_ctx(&git, &env, &network_env, &ops, &reads, &repo, &cancel, &extras);
+        let outcome = step(&ctx, StepKind::Checkout, None, &[OsString::from("status")], &[]);
+        assert_eq!(outcome.step.status, StepStatus::Failed);
+        let message = outcome.step.message.as_deref().unwrap_or("");
+        assert!(message.contains(sentinel), "a local step must keep its native diagnostic: {message}");
+        drop(grant);
+        broker.shutdown();
+    }
+
+    /// A successful askpass-granted step publishes no diagnostic, and its
+    /// native output remains only in the internal step outcome.
+    #[test]
+    fn successful_askpass_step_keeps_status_and_native_output_without_a_message() {
+        let t = TestRepo::new(ObjectFormat::Sha1);
+        t.write(b"a", b"one\n");
+        t.commit("one");
+        let sentinel = "SENTINEL-ASKPASS-SUCCESS";
+        let script = failing_script(&t, &format!("printf '%s\\n' '{sentinel}'\nexit 0\n"));
+        let reads = Runner::new();
+        let env = UserEnv::for_test(&t.root, &t.root.join("gitconfig"), &git_binary());
+        let repo = t.repo(&reads, &GitExec { path: git_binary(), version: "fixture".into() });
+        let git = GitExec { path: script, version: "fixture".into() };
+        let ops = OpRunner::new();
+        let cancel = CancelToken::new();
+        let extras = ActionExtras::default();
+        let broker = AskpassBroker::start_in(&t.root, PathBuf::from("/usr/bin/true"), None).unwrap();
+        let grant = broker.grant("fixture-action").unwrap();
+        let network_env = env.with_askpass(&grant);
+        let ctx = action_ctx(&git, &env, &network_env, &ops, &reads, &repo, &cancel, &extras);
+        let outcome = net_step(&ctx, StepKind::Fetch, None, &[OsString::from("fetch")], &[]);
+        assert_eq!(outcome.step.status, StepStatus::Succeeded);
+        assert_eq!(outcome.step.message, None);
+        assert!(
+            outcome.output.as_ref().is_some_and(|out| String::from_utf8_lossy(&out.stdout).contains(sentinel)),
+            "a successful step keeps its internal output"
+        );
+        let result = finish(&[outcome]);
+        assert_eq!(result.status, ActionStatus::Succeeded);
+        let debug = format!("{result:?}");
+        assert!(!debug.contains(sentinel), "the published result debug must not carry output: {debug}");
+        drop(grant);
+        broker.shutdown();
+    }
+
+    /// A runner-level diagnostic (the stderr overflow message quotes the first
+    /// capped bytes) is just as untrusted as ordinary stderr when the process
+    /// ran with the askpass grant.
+    #[test]
+    fn askpass_step_withholds_runner_diagnostic_text() {
+        let t = TestRepo::new(ObjectFormat::Sha1);
+        t.write(b"a", b"one\n");
+        t.commit("one");
+        let sentinel = "SENTINEL-RUNNER-DIAGNOSTIC";
+        let script = failing_script(
+            &t,
+            &format!("printf '%s\\n' '{sentinel}' >&2\n/usr/bin/head -c 300000 /dev/zero >&2\nexit 1\n"),
+        );
+        let reads = Runner::new();
+        let env = UserEnv::for_test(&t.root, &t.root.join("gitconfig"), &git_binary());
+        let repo = t.repo(&reads, &GitExec { path: git_binary(), version: "fixture".into() });
+        let git = GitExec { path: script, version: "fixture".into() };
+        let ops = OpRunner::new();
+        let cancel = CancelToken::new();
+        let extras = ActionExtras::default();
+        let broker = AskpassBroker::start_in(&t.root, PathBuf::from("/usr/bin/true"), None).unwrap();
+        let grant = broker.grant("fixture-action").unwrap();
+        let network_env = env.with_askpass(&grant);
+        let ctx = action_ctx(&git, &env, &network_env, &ops, &reads, &repo, &cancel, &extras);
+        let outcome = net_step(&ctx, StepKind::Fetch, None, &[OsString::from("fetch")], &[]);
+        assert_eq!(outcome.step.status, StepStatus::Failed);
+        let message = outcome.step.message.as_deref().unwrap_or("");
+        assert!(!message.contains(sentinel), "the runner diagnostic leaked raw output: {message}");
+        assert!(!message.contains("动作进程输出超出上限"), "raw runner text leaked: {message}");
+        assert!(message.contains("凭据"), "the withheld message must explain why: {message}");
+        drop(grant);
+        broker.shutdown();
+    }
+
+    #[test]
+    fn askpass_step_keeps_cancel_and_timeout_messages() {
+        let t = TestRepo::new(ObjectFormat::Sha1);
+        t.write(b"a", b"one\n");
+        t.commit("one");
+        let script = failing_script(&t, "exit 1\n");
+        let reads = Runner::new();
+        let env = UserEnv::for_test(&t.root, &t.root.join("gitconfig"), &git_binary());
+        let repo = t.repo(&reads, &GitExec { path: git_binary(), version: "fixture".into() });
+        let git = GitExec { path: script, version: "fixture".into() };
+        let ops = OpRunner::new();
+        let extras = ActionExtras::default();
+        let broker = AskpassBroker::start_in(&t.root, PathBuf::from("/usr/bin/true"), None).unwrap();
+        let grant = broker.grant("fixture-action").unwrap();
+        let network_env = env.with_askpass(&grant);
+
+        let cancel = CancelToken::new();
+        cancel.cancel();
+        let ctx = action_ctx(&git, &env, &network_env, &ops, &reads, &repo, &cancel, &extras);
+        let outcome = net_step(&ctx, StepKind::Fetch, None, &[OsString::from("fetch")], &[]);
+        assert_eq!(outcome.step.status, StepStatus::Cancelled);
+        assert_eq!(outcome.step.message.as_deref(), Some("已取消"));
+
+        let cancel = CancelToken::new();
+        let ctx = ActionCtx {
+            reads: &reads, ops: &ops, git: &git, repo: &repo, env: &env, network_env: &network_env,
+            cancel: &cancel, deadline: Instant::now(), write: WriteSettings::default(), extras: &extras,
+        };
+        let outcome = net_step(&ctx, StepKind::Fetch, None, &[OsString::from("fetch")], &[]);
+        assert_eq!(outcome.step.status, StepStatus::Cancelled);
+        assert_eq!(outcome.step.message.as_deref(), Some("已超时"));
+        drop(grant);
+        broker.shutdown();
     }
 
     #[test]

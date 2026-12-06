@@ -16,6 +16,9 @@ pub mod data {
 pub mod jobs {
     pub use treering::jobs::*;
 }
+pub mod widgets {
+    pub use treering::widgets::*;
+}
 pub mod view {
     pub use treering::view::*;
 }
@@ -29,9 +32,9 @@ use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use gpui::{Modifiers, TestAppContext, point, px};
 use treering::jobs::Jobs;
 use treering::view::WindowView;
-use gpui::{Modifiers, TestAppContext, point, px};
 
 const MOUNTED_TEST: &str = "mounted_toolbar_shortcuts_and_settings_use_isolated_store";
 
@@ -146,8 +149,42 @@ fn settle_graph(
     panic!("mounted graph did not load");
 }
 
+fn selected_raw_refs(
+    state: &gpui::Entity<treering::app_state::AppState>,
+    cx: &gpui::VisualTestContext,
+) -> Vec<Vec<u8>> {
+    state.read_with(cx, |state, _| {
+        // The path-only fallback carries exact raw refs in the legacy query;
+        // a session-backed window carries retained ids in the v2 request.
+        if let Some(branches) = state.graph_query().branches.clone() {
+            return branches;
+        }
+        let treering::app_state::GraphSelectionRequest::Branches { ref_ids, .. } =
+            state.graph_request().selection.clone()
+        else {
+            return Vec::new();
+        };
+        let Some(core) = state.core_graph() else {
+            return Vec::new();
+        };
+        let native = state.native_refs().to_vec();
+        ref_ids
+            .iter()
+            .filter_map(|id| {
+                core.refs
+                    .iter()
+                    .position(|reference| &reference.ref_id == id)
+                    .and_then(|index| native.get(index))
+                    .map(|reference| reference.raw_name.clone())
+            })
+            .collect()
+    })
+}
+
 fn click(cx: &mut gpui::VisualTestContext, selector: &'static str) {
-    let bounds = cx.debug_bounds(selector).unwrap_or_else(|| panic!("missing {selector}"));
+    let bounds = cx
+        .debug_bounds(selector)
+        .unwrap_or_else(|| panic!("missing {selector}"));
     cx.simulate_click(
         point(bounds.origin.x + px(4.0), bounds.origin.y + px(10.0)),
         Modifiers::none(),
@@ -161,9 +198,8 @@ fn mounted_toolbar_shortcuts_and_settings_use_isolated_store(cx: &mut TestAppCon
         return;
     }
     let (root, [base, side, parent, head]) = fixture_repo();
-    let (window_view, cx) = cx.add_window_view(|window, cx| {
-        WindowView::new(root.clone(), Jobs::default(), window, cx)
-    });
+    let (window_view, cx) =
+        cx.add_window_view(|window, cx| WindowView::new(root.clone(), Jobs::default(), window, cx));
     let state = window_view.read_with(cx, |view, _| view.state());
     settle_graph(&state, cx);
 
@@ -177,7 +213,10 @@ fn mounted_toolbar_shortcuts_and_settings_use_isolated_store(cx: &mut TestAppCon
         state.read_with(cx, |state, _| state.selected_oid().unwrap().to_owned())
     };
     assert_eq!(selected(cx), head);
-    assert_eq!(state.read_with(cx, |state, _| state.graph().unwrap().layout.lanes), 2);
+    assert_eq!(
+        state.read_with(cx, |state, _| state.graph().unwrap().layout.lanes),
+        2
+    );
 
     // The graph owns focus initially. Cmd/Ctrl+Up must follow the parent, not
     // let the graph's plain arrow handler move one row.
@@ -215,6 +254,8 @@ fn mounted_toolbar_shortcuts_and_settings_use_isolated_store(cx: &mut TestAppCon
 
     // Use the real mounted picker and GraphView's production query worker, not
     // a seeded graph or handcrafted publication. Check OIDs and the lane golden.
+    // Each iteration first returns to All so a single exact branch root is
+    // asserted; the multi-select accumulation is covered separately below.
     for (raw, selector, rows, selection) in [
         (
             "refs/heads/main",
@@ -229,52 +270,95 @@ fn mounted_toolbar_shortcuts_and_settings_use_isolated_store(cx: &mut TestAppCon
             side.as_str(),
         ),
     ] {
-        let revision = state.read_with(cx, |state, _| state.graph_revision());
+        click(cx, "find-branch-toggle");
+        click(cx, "find-branch-option-all");
         click(cx, "find-branch-toggle");
         click(cx, selector);
-        state.read_with(cx, |state, _| {
-            assert_eq!(state.graph_query().branches, Some(vec![raw.as_bytes().to_vec()]));
-            assert!(state.graph_revision() > revision);
-        });
+        click(cx, "find-branch-done");
         settle_graph(&state, cx);
+        let selected_raw = selected_raw_refs(&state, cx);
+        assert_eq!(selected_raw, vec![raw.as_bytes().to_vec()]);
         state.read_with(cx, |state, _| {
             let actual = state.graph().unwrap();
-            assert_eq!(actual.commits.iter().map(|c| c.hash.as_str()).collect::<Vec<_>>(), rows);
+            assert_eq!(
+                actual
+                    .commits
+                    .iter()
+                    .map(|c| c.hash.as_str())
+                    .collect::<Vec<_>>(),
+                rows
+            );
             assert_eq!(actual.layout.lanes, 1);
-            assert_eq!(actual.layout.rows.iter().map(|row| row.node_column).collect::<Vec<_>>(), vec![0; rows.len()]);
+            assert_eq!(
+                actual
+                    .layout
+                    .rows
+                    .iter()
+                    .map(|row| row.node_column)
+                    .collect::<Vec<_>>(),
+                vec![0; rows.len()]
+            );
         });
         assert_eq!(selected(cx), selection);
     }
 
+    // Multi-select: start from All, check main, then add side without
+    // clearing. The request carries both exact branch identities and the graph
+    // paints their union.
+    click(cx, "find-branch-toggle");
+    click(cx, "find-branch-option-all");
+    click(cx, "find-branch-toggle");
+    click(cx, "find-branch-option-refs/heads/main");
+    click(cx, "find-branch-option-refs/heads/side");
+    click(cx, "find-branch-done");
+    settle_graph(&state, cx);
+    let both = selected_raw_refs(&state, cx);
+    assert_eq!(
+        both,
+        vec![b"refs/heads/main".to_vec(), b"refs/heads/side".to_vec()],
+        "multi-select must keep both exact branches in the request"
+    );
+    state.read_with(cx, |state, _| {
+        let actual = state.graph().unwrap();
+        let hashes: Vec<&str> = actual.commits.iter().map(|c| c.hash.as_str()).collect();
+        for expected in [head.as_str(), parent.as_str(), side.as_str(), base.as_str()] {
+            assert!(
+                hashes.contains(&expected),
+                "{expected} missing from the multi-branch graph"
+            );
+        }
+    });
+
     let home = std::env::var_os("HOME").expect("child HOME");
     #[cfg(target_os = "macos")]
-    let find_dir = Path::new(&home)
-        .join("Library/Application Support/io.github.bigtomcat6.treering-find");
-    #[cfg(target_os = "linux")]
-    let find_dir = std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .expect("child XDG_DATA_HOME")
-        .join("io.github.bigtomcat6.treering-find");
-    let settings = find_dir.join("preferences-v1.json");
-    let contents = fs::read_to_string(&settings).expect("find preferences written to isolated store");
-    assert!(
-        contents.contains("\"regex\":true"),
-        "confirmed regex option missing from {contents}"
-    );
-    assert!(
-        find_dir.join("settings.lock").exists(),
-        "the stable writer lock must live beside the find settings"
-    );
-
-    #[cfg(target_os = "macos")]
-    let app_dir = Path::new(&home).join("Library/Application Support/io.github.bigtomcat6.treering");
+    let app_dir =
+        Path::new(&home).join("Library/Application Support/io.github.bigtomcat6.treering");
     #[cfg(target_os = "linux")]
     let app_dir = std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
         .expect("child XDG_DATA_HOME")
         .join("io.github.bigtomcat6.treering");
+    let settings = app_dir.join("preferences-v1.json");
+    let contents = fs::read_to_string(&settings)
+        .expect("find preferences written to the one application store");
     assert!(
-        !app_dir.exists(),
-        "find must never create or touch the application store"
+        contents.contains("\"regex\":true"),
+        "confirmed regex option missing from {contents}"
+    );
+
+    // The earlier find-specific store is deliberately left untouched: the
+    // unified preferences file above is the only authority, and this fresh
+    // isolated HOME never creates the legacy directory.
+    #[cfg(target_os = "macos")]
+    let legacy_find_dir =
+        Path::new(&home).join("Library/Application Support/io.github.bigtomcat6.treering-find");
+    #[cfg(target_os = "linux")]
+    let legacy_find_dir = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .expect("child XDG_DATA_HOME")
+        .join("io.github.bigtomcat6.treering-find");
+    assert!(
+        !legacy_find_dir.exists(),
+        "find must not create, migrate or read the previous find-specific store"
     );
 }

@@ -2,6 +2,7 @@ mod common;
 use common::{TestRepo, TestService};
 use treering_core::{
     git::{DiscoveryEnv, Runner},
+    service::Service,
     types::*,
 };
 use serde_json::{json, Value};
@@ -18,11 +19,11 @@ fn bind(dir: &std::path::Path) -> TestService {
     s
 }
 
-fn get(s: &TestService) -> SettingsResult {
+fn get(s: &Service) -> SettingsResult {
     s.get_settings(GetSettingsRequest { request_id: "g".into() }).unwrap()
 }
 
-fn update(s: &TestService, patch: PreferencesPatch) -> Result<SettingsResult, AppError> {
+fn update(s: &Service, patch: PreferencesPatch) -> Result<SettingsResult, AppError> {
     s.update_settings(UpdateSettingsRequest { request_id: "u".into(), changes: patch })
 }
 
@@ -48,6 +49,22 @@ fn not_bound_is_not_configured() {
     }).unwrap_err();
     assert_eq!(update.code, ErrorCode::NotConfigured);
     assert_eq!(s.data_dir().unwrap_err().code, ErrorCode::NotConfigured);
+}
+
+#[test]
+fn browse_preferences_are_readable_but_cannot_be_saved() {
+    let temp = TestRepo::empty();
+    let writer = bind(&temp.root);
+    update(&writer, patch_timeline(Some(CommitOrder::Topo), None, None)).unwrap();
+    let path = temp.root.join("preferences-v1.json");
+    let before = std::fs::read(&path).unwrap();
+    let browse = Service::new(Runner::new(), env());
+    browse.bind_data_dir_read_only(temp.root.clone()).unwrap();
+    assert_eq!(get(&browse).preferences.timeline.commit_order, CommitOrder::Topo);
+    let result = update(&browse, patch_timeline(Some(CommitOrder::Date), None, None));
+    assert_eq!(std::fs::read(&path).unwrap(), before, "browsing must not change preferences");
+    assert_eq!(result.unwrap_err().code, ErrorCode::PermissionDenied);
+    assert_eq!(get(&browse).preferences.timeline.commit_order, CommitOrder::Topo);
 }
 
 #[test]
@@ -411,9 +428,9 @@ fn clock_handle_follows_set_clock() {
 #[test]
 fn about_before_and_after_bootstrap() {
     let s = service();
-    // `platform` is the fixed documented macOS arm64 release label, not the CI
-    // host; Linux is only a compile/test platform, not a supported release.
-    let platform = "macOS arm64";
+    // The label names the compile target, not the CI host: release builds are
+    // macOS arm64 and hosted Linux CI reports its actual Linux target.
+    let platform = expected_platform_label();
     let before = s.get_about(AboutRequest { request_id: "about".into() }).unwrap();
     assert_eq!(before.app_version, env!("CARGO_PKG_VERSION"));
     assert_eq!(before.platform, platform);
@@ -429,6 +446,18 @@ fn about_before_and_after_bootstrap() {
     assert_eq!(after.platform, platform);
     assert_eq!(after.git_version, boot.git_version);
     assert_eq!(after.display_git_path, boot.display_git_path);
+}
+
+/// The intentional public label for this build target. A hard-coded macOS
+/// label must fail on every non-macOS target.
+fn expected_platform_label() -> &'static str {
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("macos", "aarch64") => "macOS arm64",
+        ("macos", "x86_64") => "macOS x86_64",
+        ("linux", "x86_64") => "Linux x86_64",
+        ("linux", "aarch64") => "Linux arm64",
+        (os, arch) => panic!("About has no documented platform label for {os} {arch}"),
+    }
 }
 
 #[test]

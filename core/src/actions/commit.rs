@@ -13,7 +13,7 @@ pub(crate) fn execute(ctx: &ActionCtx, action: &ResolvedAction) -> Result<Action
             cherry_pick(ctx, oid, *parent_index, *record_origin, *no_commit)
         }
         ResolvedAction::Revert { oid, parent_index } => revert(ctx, oid, *parent_index),
-        ResolvedAction::DropCommit { oid } => drop_commit(ctx, oid),
+        ResolvedAction::DropCommit { oid, head } => drop_commit(ctx, oid, head),
         ResolvedAction::ResetBranch { oid, mode, head } => reset(ctx, oid, *mode, head),
         _ => Err(fail(ErrorCode::NotConfigured, "该动作尚未实现")),
     }
@@ -70,8 +70,11 @@ fn revert(ctx: &ActionCtx, oid: &str, parent_index: Option<u8>) -> Result<Action
     Ok(finish(&outcomes))
 }
 
-fn drop_commit(ctx: &ActionCtx, oid: &str) -> Result<ActionResult, AppError> {
+fn drop_commit(ctx: &ActionCtx, oid: &str, head: &HeadState) -> Result<ActionResult, AppError> {
     checks::verify_commit(ctx, oid)?;
+    // The drop rewrites whatever HEAD is now; bind the exact full HEAD OID and
+    // attached branch from the snapshot, not a re-read.
+    checks::verify_head(ctx, head)?;
     if checks::head_commit(ctx)?.is_none() {
         return Err(fail(ErrorCode::InvalidRequest, "HEAD 无提交，无法丢弃提交"));
     }
@@ -82,6 +85,11 @@ fn drop_commit(ctx: &ActionCtx, oid: &str) -> Result<ActionResult, AppError> {
     }
     if !checks::is_ancestor_of_head(ctx, oid)? {
         return Err(fail(ErrorCode::InvalidRequest, "只能丢弃 HEAD 的祖先提交"));
+    }
+    // A plain rebase replay flattens merges and can lose their merge-only
+    // changes. Refuse rather than silently changing what the range means.
+    if checks::has_merge_after(ctx, oid)? {
+        return Err(fail(ErrorCode::InvalidRequest, "丢弃提交会改写其后的合并提交，无法安全重放"));
     }
     let onto = format!("{oid}^");
     let mut args = vec![OsString::from("rebase")];
@@ -97,7 +105,12 @@ fn reset(ctx: &ActionCtx, oid: &str, mode: ResetMode, head: &HeadState) -> Resul
     // user saw when the action was bound to the snapshot.
     checks::verify_head(ctx, head)?;
     let name = match mode { ResetMode::Soft => "soft", ResetMode::Mixed => "mixed", ResetMode::Hard => "hard" };
-    let args = vec![OsString::from("reset"), OsString::from(format!("--{name}")), OsString::from(oid), OsString::from("--")];
+    let mut args = vec![OsString::from("reset"), OsString::from(format!("--{name}"))];
+    if mode == ResetMode::Hard {
+        args.push("--no-recurse-submodules".into());
+        checks::verify_hard_reset_destination(ctx, oid)?;
+    }
+    args.extend([OsString::from(oid), OsString::from("--")]);
     let outcomes = vec![step(ctx, StepKind::Reset, Some(oid.to_owned()), &args, &[])];
     Ok(finish(&outcomes))
 }
