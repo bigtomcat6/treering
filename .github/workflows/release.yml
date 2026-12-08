@@ -246,7 +246,7 @@ jobs:
           persist-credentials: false
 
       - name: Download the unsigned app archive
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: macos-app-${{ needs.validate.outputs.version }}
           path: ${{ runner.temp }}/unsigned
@@ -298,13 +298,13 @@ jobs:
           persist-credentials: false
 
       - name: Download the Linux package
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: linux-package-${{ needs.validate.outputs.version }}
           path: ${{ runner.temp }}/incoming/linux
 
       - name: Download the signed macOS package
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: macos-release-${{ needs.validate.outputs.version }}
           path: ${{ runner.temp }}/incoming/macos
@@ -353,7 +353,7 @@ jobs:
           persist-credentials: false
 
       - name: Download the assets that came back from the release
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-downloaded-${{ needs.validate.outputs.version }}
           path: ${{ runner.temp }}/release
@@ -390,7 +390,7 @@ jobs:
           persist-credentials: false
 
       - name: Download the assets that came back from the release
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-downloaded-${{ needs.validate.outputs.version }}
           path: ${{ runner.temp }}/release
@@ -443,7 +443,7 @@ jobs:
           persist-credentials: false
 
       - name: Download the assets that came back from the release
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-downloaded-${{ needs.validate.outputs.version }}
           path: ${{ runner.temp }}/release
